@@ -1,0 +1,15 @@
+.vault-sync-diagnostics .vault-sync-report {
+  width: 100%;
+  min-height: 12em;
+  font-family: var(--font-monospace);
+  font-size: var(--font-smaller);
+}
+
+.vault-sync-diagnostics .vault-sync-status {
+  color: var(--text-muted);
+}
+
+/* The list of test releases to delete, one per line. */
+.vault-sync-diagnostics .setting-item-description {
+  white-space: pre-line;
+}

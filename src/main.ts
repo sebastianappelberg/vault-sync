@@ -1,0 +1,157 @@
+import { apiVersion, Platform, Plugin, PluginSettingTab, requestUrl, Setting, type App } from "obsidian";
+import { httpOver, type Http } from "./github/http";
+import { DiagnosticsModal, PROTOCOL_ACTION } from "./diagnostics/modal";
+import type { DiagnosticsHost, DiagnosticsSecrets } from "./diagnostics/runner";
+import { DiagnosticsSession } from "./diagnostics/session";
+import { DEFAULT_SETTINGS, SECRET_IDS, type VaultSyncSettings } from "./settings";
+
+/** `requestUrl` as the GitHub code's Http: never throws on an HTTP status. */
+export const obsidianHttp: Http = httpOver(requestUrl);
+
+function defaultDeviceName(): string {
+  if (Platform.isAndroidApp) return Platform.isTablet ? "Android tablet" : "Android phone";
+  if (Platform.isIosApp) return Platform.isTablet ? "iPad" : "iPhone";
+  if (Platform.isMacOS) return "Mac";
+  if (Platform.isWin) return "Windows PC";
+  return "Computer";
+}
+
+export default class VaultSyncPlugin extends Plugin {
+  override settings: VaultSyncSettings = { ...DEFAULT_SETTINGS };
+  diagnosticsModal: DiagnosticsModal | null = null;
+  /** Lives as long as the plugin, so a run outlasts its dialog and there is never more than one. */
+  readonly diagnostics = new DiagnosticsSession((progress) => this.diagnosticsHost(progress));
+  protocolReceivedAt: string | null = null;
+  private protocolRegistered = false;
+  /** Keys typed this session, used when secret storage is missing. */
+  private readonly memorySecrets = new Map<string, string>();
+
+  override async onload(): Promise<void> {
+    await this.loadSettings();
+    if (!this.settings.deviceName) this.settings.deviceName = defaultDeviceName();
+
+    this.addCommand({
+      id: "run-diagnostics",
+      name: "Run diagnostics",
+      callback: () => this.openDiagnostics(),
+    });
+
+    try {
+      this.registerObsidianProtocolHandler(PROTOCOL_ACTION, () => {
+        this.protocolReceivedAt = new Date().toISOString();
+        if (this.diagnosticsModal) this.diagnosticsModal.protocolReceived();
+        else this.openDiagnostics();
+      });
+      this.protocolRegistered = true;
+    } catch (error) {
+      console.error("Vault Sync: couldn't register the obsidian:// handler", error);
+    }
+
+    this.addSettingTab(new VaultSyncSettingTab(this.app, this));
+  }
+
+  openDiagnostics(): void {
+    if (this.diagnosticsModal) return;
+    this.diagnosticsModal = new DiagnosticsModal(this.app, this);
+    this.diagnosticsModal.open();
+  }
+
+  async loadSettings(): Promise<void> {
+    this.settings = { ...DEFAULT_SETTINGS, ...((await this.loadData()) as Partial<VaultSyncSettings> | null) };
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData(this.settings);
+  }
+
+  private secretStorage(): DiagnosticsSecrets | null {
+    const storage = (this.app as App & { secretStorage?: DiagnosticsSecrets }).secretStorage;
+    return storage && typeof storage.getSecret === "function" ? storage : null;
+  }
+
+  hasSecretStorage(): boolean {
+    return this.secretStorage() !== null;
+  }
+
+  /** Secrets never go into data.json: secret storage if Obsidian has it, otherwise memory only. */
+  getSecret(key: keyof typeof SECRET_IDS): string | null {
+    const id = SECRET_IDS[key];
+    return this.secretStorage()?.getSecret(id) || this.memorySecrets.get(id) || null;
+  }
+
+  setSecret(key: keyof typeof SECRET_IDS, value: string): void {
+    const id = SECRET_IDS[key];
+    this.memorySecrets.set(id, value);
+    this.secretStorage()?.setSecret(id, value);
+  }
+
+  diagnosticsHost(progress: (text: string) => void): DiagnosticsHost {
+    const adapter = this.app.vault.adapter;
+    const memory = (performance as Performance & { memory?: { jsHeapSizeLimit: number } }).memory;
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    const platform = [
+      Platform.isAndroidApp && "Android",
+      Platform.isIosApp && "iOS",
+      Platform.isDesktopApp && "desktop",
+      Platform.isTablet && "tablet",
+      Platform.isPhone && "phone",
+    ].filter(Boolean);
+    return {
+      http: obsidianHttp,
+      fetch: typeof fetch === "function" ? fetch.bind(window) : undefined,
+      files: {
+        exists: (p) => adapter.exists(p),
+        read: (p) => adapter.read(p),
+        write: (p, t) => adapter.write(p, t),
+        readBinary: (p) => adapter.readBinary(p),
+        writeBinary: (p, d) => adapter.writeBinary(p, d),
+        appendBinary: typeof adapter.appendBinary === "function" ? (p, d) => adapter.appendBinary(p, d) : undefined,
+        remove: (p) => adapter.remove(p),
+        mkdir: (p) => adapter.mkdir(p),
+      },
+      secrets: this.secretStorage(),
+      scratchDir: `${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/diagnostics`,
+      environment: {
+        Platform: platform.join(", ") || "unknown",
+        "Obsidian API": apiVersion,
+        "Plugin version": this.manifest.version,
+        "User agent": navigator.userAgent,
+        "Device memory": nav.deviceMemory ? `${nav.deviceMemory} GB (approximate)` : "not reported",
+        "JS heap limit": memory ? `${Math.round(memory.jsHeapSizeLimit / 1024 / 1024)} MB` : "not reported",
+      },
+      protocolRegistered: this.protocolRegistered,
+      now: () => Date.now(),
+      progress,
+    };
+  }
+}
+
+class VaultSyncSettingTab extends PluginSettingTab {
+  constructor(
+    app: App,
+    private readonly plugin: VaultSyncPlugin,
+  ) {
+    super(app, plugin);
+  }
+
+  override display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl("p", {
+      text: "Vault Sync is in testing: syncing isn't switched on yet. Run Diagnostics to check what this device supports.",
+    });
+    new Setting(containerEl)
+      .setName("Device name")
+      .setDesc("Used in commit messages and in the names of conflict copies.")
+      .addText((t) =>
+        t.setValue(this.plugin.settings.deviceName).onChange(async (v) => {
+          this.plugin.settings.deviceName = v.trim();
+          await this.plugin.saveSettings();
+        }),
+      );
+    new Setting(containerEl)
+      .setName("Diagnostics")
+      .setDesc("Tests uploads, downloads, files, links and secret storage on this device.")
+      .addButton((b) => b.setButtonText("Open").onClick(() => this.plugin.openDiagnostics()));
+  }
+}

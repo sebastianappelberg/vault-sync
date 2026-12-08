@@ -1,0 +1,120 @@
+# Publishes main.js, manifest.json and styles.css as a GitHub release, which is
+# what BRAT and Obsidian install from. The release tag must equal the version
+# in manifest.json (no "v" prefix).
+#
+# Either push a tag (`npm version 0.2.0 && git push --follow-tags`; .npmrc
+# makes npm tag without the "v"), or run this workflow by hand: it tags the
+# current manifest version on the commit it runs on. A version that already has
+# a release is refused, so published assets never change.
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Mark as a pre-release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# One release run at a time, so two runs never stage drafts for the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version can be released from this commit
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./manifest.json').version")
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match manifest.json version $version"
+            exit 1
+          fi
+          # Published assets are what BRAT has installed; they are never replaced. The list includes drafts.
+          drafts=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$version\") | .draft")
+          if echo "$drafts" | grep -qx false; then
+            echo "::error::Release $version is already published. Bump the version (npm version x.y.z) to release again."
+            exit 1
+          fi
+          if echo "$drafts" | grep -qx true; then
+            echo "::error::An unpublished draft of release $version is left from an earlier run. Delete that draft on the repository's Releases page, then run this workflow again for the same version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+      - name: Pin the tag to this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Create the tag on GitHub if it doesn't exist yet (a 422 means it does), then read
+          # back what it points to now, right before publishing. GitHub ignores --target for
+          # an existing tag, so the release must only be made from a tag verified to be this build.
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$GITHUB_SHA" > /dev/null 2>&1 || true
+          object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq '.object.type + " " + .object.sha')
+          type=${object%% *}
+          sha=${object#* }
+          # An annotated tag points to a tag object; follow it to the commit.
+          while [ "$type" = "tag" ]; do
+            object=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object.type + " " + .object.sha')
+            type=${object%% *}
+            sha=${object#* }
+          done
+          if [ "$type" != "commit" ] || [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $VERSION points to $type $sha, but this build is $GITHUB_SHA"
+            exit 1
+          fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
+        run: |
+          # Staged as a draft, on the existing, just-verified tag, and from then on addressed only by
+          # the id GitHub returned for it: never by tag, which another draft could share.
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f "tag_name=$VERSION" -f "target_commitish=$GITHUB_SHA" -f "name=$VERSION" \
+            -F draft=true -F "prerelease=$PRERELEASE" -F generate_release_notes=true --jq .id) || {
+            echo "::error::Creating the draft of release $VERSION failed. If a draft of it appears on the Releases page, delete it, then run this workflow again for the same version."
+            exit 1
+          }
+          # Only 201 Created means the file was stored: anything else (a redirect, say, which curl
+          # doesn't follow and calls success) stops the run before the draft is published.
+          for file in main.js manifest.json styles.css; do
+            status=$(curl -sS -X POST -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --data-binary "@$file" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$file") || status="no answer"
+            if [ "$status" != "201" ]; then
+              echo "::error::Uploading $file to the draft of release $VERSION got $status, not 201, so the draft is incomplete. Delete that draft on the Releases page, then run this workflow again for the same version."
+              exit 1
+            fi
+          done
+          # Published in its own call. If the answer is lost, read the same release back before failing.
+          if ! gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false > /dev/null; then
+            draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq .draft || echo unknown)
+            if [ "$draft" != "false" ]; then
+              echo "::error::Release $VERSION was uploaded completely as a draft, but publishing it couldn't be confirmed (draft: $draft). Check it on the Releases page and publish it there."
+              exit 1
+            fi
+          fi
