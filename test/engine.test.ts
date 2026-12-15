@@ -1,0 +1,803 @@
+import { describe, expect, it, vi } from "vitest";
+import { blobSha, plan } from "../src/engine";
+import type { Snapshot } from "../src/engine";
+import { bytes, copy, file, Fixture, options } from "./engineFixture";
+
+describe("note reconciliation", () => {
+  it("uses Git blob hashes and verifies the whole pull before changing anything", async () => {
+    expect(await blobSha(bytes(""))).toBe("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+    const f = new Fixture();
+    await f.setRemote("a", "first");
+    await f.setRemote("b", "second");
+    f.blobs.set(await blobSha(bytes("second")), bytes("corrupt"));
+    await expect(f.run()).rejects.toThrow("SHA mismatch");
+    expect(f.writes).toBe(0);
+  });
+
+  it("merges independent lines, preserves BOM and CRLF, and settles without writes", async () => {
+    const f = new Fixture();
+    await f.seed("a\r\nb\r\nc");
+    f.local = [file("n.md", "\uFEFFx\r\nb\r\nc")];
+    await f.setRemote("n.md", "a\r\nb\r\nz");
+    expect((await f.run()).status).toBe("synced");
+    expect(f.local).toEqual([file("n.md", "\uFEFFx\r\nb\r\nz")]);
+    const n = f.writes;
+    await f.run();
+    expect(f.writes).toBe(n);
+  });
+
+  it("keeps the original and a numbered copy when edits conflict (F18)", async () => {
+    const f = new Fixture();
+    f.ports.vault.pathKey = path => path.toUpperCase();
+    await f.seed();
+    f.local = [file("n.md", "mine")];
+    await f.setRemote("n.md", "theirs");
+    await f.setRemote(copy.toUpperCase(), "occupied");
+    const name = copy.replace(".md", " 2.md");
+    expect((await f.run()).conflicts).toEqual([{ path: "n.md", copy: name }]);
+    expect(f.get(name)).toBe("mine");
+    expect(f.get(copy.toUpperCase())).toBe("occupied");
+    expect(f.local).toContainEqual(file("n.md", "theirs"));
+  });
+
+  it("preserves invalid UTF-8 rather than decoding replacement characters", async () => {
+    const f = new Fixture();
+    await f.seed("a\nb\nc");
+    const invalid = Uint8Array.of(255, 10, 98, 10, 99);
+    f.local = [{ kind: "file", path: "n.md", bytes: invalid }];
+    await f.setRemote("n.md", "a\nb\nz");
+    await f.run();
+    expect(f.local).toContainEqual({ kind: "file", path: copy, bytes: invalid });
+  });
+
+  it("lets edits on either side beat deletion, including moves", async () => {
+    const f = new Fixture();
+    await f.seed();
+    f.local = [file("new.md", "base")];
+    await f.setRemote("n.md", "remote edit");
+    await f.run();
+    expect(f.local).toContainEqual(file("n.md", "remote edit"));
+    expect(f.get("new.md")).toBe("base");
+    await f.setRemote("new.md", null);
+    f.local = [file("new.md", "my edit"), file("n.md", "remote edit")];
+    await f.run();
+    expect(f.get("new.md")).toBe("my edit");
+  });
+
+  it("syncs annotations independently and ignores protected paths", async () => {
+    const f = new Fixture();
+    const protectedPaths = [".LiBrArY/index.json", ".GiT/config", ".Trash/x", ".obsidian/workspace-mobile.json",
+      ".OBSIDIAN/Plugins/Vault-Sync/x", "book.PDF", "book.epub", "../x", "/x", "bad\\name"];
+    f.local = [...protectedPaths.map(p => file(p, "untouched")), file("book.md", "annotation")];
+    await f.run({ syncConfig: true });
+    expect(f.remote.entries.map(e => e.path)).toEqual(["book.md"]);
+    expect(f.local).toHaveLength(protectedPaths.length + 1);
+  });
+
+  it("uses stored empty folder spelling (F5) and defers mismatched parents (F20)", async () => {
+    const f = new Fixture();
+    f.ports.vault.pathKey = path => path.toUpperCase();
+    f.local = [{ kind: "folder", path: "empty" }, { kind: "folder", path: "Notes" }];
+    await f.setRemote("Empty", "text");
+    await f.setRemote("notes/n.md", "later");
+    expect((await f.run()).skipped).toContain("notes/n.md");
+    expect(f.local).toContainEqual(file("Empty", "text"));
+    expect(f.state?.tracked.some(t => t.path === "notes/n.md")).toBe(false);
+    f.local = f.local.filter(e => e.path !== "Notes");
+    await f.run();
+    expect(f.local).toContainEqual(file("notes/n.md", "later"));
+    expect(f.commits.size).toBe(0);
+  });
+
+  it.each(["symlink", "submodule"] as const)("holds notes under a case-variant %s (F15)", async kind => {
+    const f = new Fixture();
+    f.ports.vault.pathKey = path => path.toUpperCase();
+    f.local = [{ kind: "folder", path: "dir" }, file("dir/n.md", "keep")];
+    await f.run();
+    f.remote = { head: "blocked", entries: [{ path: "DIR", kind }] };
+    const n = f.writes;
+    expect((await f.run()).skipped).toContain("dir/n.md");
+    expect(f.local).toContainEqual(file("dir/n.md", "keep"));
+    expect(f.writes).toBe(n);
+  });
+});
+
+describe("approval sets", () => {
+  it.each(["pull", "push"] as const)("checks share, moves, head and displayed paths for %s", async direction => {
+    const sha = await blobSha(bytes("equal"));
+    const paths = ["a","b","c","d","e"];
+    const snapshot = (deleted: number, moves = 0): Snapshot => {
+      const remaining = [...paths.slice(deleted), ...["x","y"].slice(0, moves)];
+      return { ...options, pathKey: path => path, blobs: new Map([[sha, bytes("equal")]]),
+        tracked: paths.map(path => ({ path, base: sha })),
+        local: (direction === "pull" ? paths : remaining).map(p => file(p, "equal")),
+        remote: { head: "head", entries: (direction === "pull" ? remaining : paths)
+          .map(path => ({ kind: "file", path, sha })) } };
+    };
+    expect((await plan(snapshot(1))).approvals).toEqual([]);
+    expect((await plan(snapshot(3, 2))).approvals).toEqual([]);
+    const approvals = (await plan(snapshot(3, 1))).approvals;
+    expect(approvals).toEqual([{ direction, head: "head", paths: ["b", "c"] }]);
+    expect((await plan({ ...snapshot(3, 1), approvals })).approvals).toEqual([]);
+    expect((await plan({ ...snapshot(3), approvals })).approvals).toHaveLength(1);
+    expect((await plan({ ...snapshot(3, 1), approvals: [{ direction, head: "old", paths }] })).approvals).toHaveLength(1);
+  });
+});
+
+describe("recovery", () => {
+  it("checks ancestry after a lost reply and pulls a subsequent revert", async () => {
+    const f = new Fixture();
+    await f.seed();
+    f.local = [file("n.md", "change")];
+    const publish = f.ports.git.publish;
+    f.ports.git.publish = async id => { await publish(id); throw Error("offline"); };
+    await expect(f.run()).rejects.toThrow("offline");
+    expect(f.state?.pending?.kind).toBe("push");
+    await f.setRemote("n.md", "base");
+    const contains = f.ports.git.contains;
+    f.ports.git.contains = async () => { throw Error("unknown"); };
+    await expect(f.run()).rejects.toThrow("unknown");
+    expect(f.state?.pending?.kind).toBe("push");
+    f.ports.git.contains = contains;
+    await f.run();
+    expect(f.local).toEqual([file("n.md", "base")]);
+    expect(f.commits.size).toBe(1);
+  });
+
+  it.each([true, false])("preserves uncertain bytes across a remote revert (landed=%s)", async landed => {
+    const f = new Fixture();
+    await f.seed();
+    await f.setRemote("n.md", "change");
+    const replace = f.ports.vault.replace;
+    f.ports.vault.replace = async (...args) => {
+      if (landed) await replace(...args);
+      throw Error("stop");
+    };
+    await expect(f.run()).rejects.toThrow("stop");
+    f.ports.vault.replace = replace;
+    await f.setRemote("n.md", "base");
+    await f.run();
+    expect(f.get("n.md")).toBe("base");
+    if (landed) expect(f.get(copy)).toBe("change");
+  });
+
+  it("rescans after a refused CAS and a moving branch", async () => {
+    const f = new Fixture();
+    await f.seed();
+    await f.setRemote("n.md", "theirs");
+    const replace = f.ports.vault.replace;
+    f.ports.vault.replace = vi.fn(replace).mockImplementationOnce(async () => {
+      f.local = [file("n.md", "mine")];
+      return false;
+    });
+    const publish = f.ports.git.publish;
+    f.ports.git.publish = vi.fn(publish).mockImplementationOnce(async id => {
+      await f.setRemote("other", "concurrent");
+      return publish(id);
+    });
+    expect((await f.run()).status).toBe("synced");
+    expect(f.get(copy)).toBe("mine");
+    expect(f.get("other")).toBe("concurrent");
+    expect(f.get("n.md")).toBe("theirs");
+  });
+});
+
+describe("file and folder collisions", () => {
+  it.each([true, false])("holds the entire conversion if a book blocks it (local folder=%s)", async folder => {
+    const f = new Fixture();
+    if (folder) {
+      f.local = [{ path: "x", kind: "folder" }, file("x/a", "a"), file("x/b.pdf", "book")];
+      await f.setRemote("x", "remote");
+    } else {
+      f.local = [file("x", "local")];
+      await f.setRemote("x/a", "a");
+      await f.setRemote("x/b.pdf", "book");
+    }
+    const before = structuredClone(f.local);
+    const outcome = await f.run();
+    expect(outcome.status).toBe("synced");
+    expect(outcome.skipped).toContain("x/a");
+    expect(f.local).toEqual(before);
+    expect(f.commits.size).toBe(0);
+  });
+
+  it.each([true, false])("keeps a populated folder and relocates the file (local folder=%s)", async folder => {
+    const f = new Fixture();
+    if (folder) {
+      f.local = [{ path: "x", kind: "folder" }, file("x/a", "child")];
+      await f.setRemote("x", "contents");
+    } else {
+      f.local = [file("x", "contents")];
+      await f.setRemote("x/a", "child");
+    }
+    const result = await f.run();
+    expect(result.status).toBe("synced");
+    expect(f.get("x/a")).toBe("child");
+    expect(f.get(result.conflicts[0]!.copy)).toBe("contents");
+    expect(f.local).toContainEqual(file(result.conflicts[0]!.copy, "contents"));
+  });
+});
+
+describe("additional safety boundaries", () => {
+  it("uses a conflict copy for an invalid combined JSON document", async () => {
+    const f = new Fixture();
+    const base = '[\n1,\n2,\n3\n]';
+    f.local = [file("n.json", base)];
+    await f.run();
+    f.local = [file("n.json", base.replace("1,", "1"))];
+    await f.setRemote("n.json", base.replace("3", "4"));
+    const outcome = await f.run();
+    expect(outcome.conflicts).toHaveLength(1);
+    expect(f.get(outcome.conflicts[0]!.copy)).toBe(base.replace("1,", "1"));
+  });
+
+  it.each(["move", "edit", "delete"])(
+    "replans before replacing the original after a conflict copy %s while main advances",
+    async operation => {
+      const f = new Fixture();
+      await f.seed();
+      f.local = [file("n.md", "mine")];
+      await f.setRemote("n.md", "first remote edit");
+      const tree = f.ports.git.tree;
+      let interrupted = false;
+      f.ports.git.tree = async () => {
+        const observed = await tree();
+        const pending = f.state?.pending;
+        if (!interrupted && pending?.kind === "local" && pending.action.copy === copy) {
+          interrupted = true;
+          expect(f.local).toContainEqual(file(copy, "mine"));
+          // The head response is in flight. One owner operation, plus ordinary Git changes.
+          f.local = f.local.filter(e => e.path !== copy);
+          if (operation === "move") f.local.push(file("moved.md", "mine"));
+          if (operation === "edit") f.local.push(file(copy, "owner edit"));
+          await f.setRemote("n.md", "latest remote edit");
+          await f.setRemote(copy, "another device");
+        }
+        return observed;
+      };
+      const replace = f.ports.vault.replace;
+      const originals: (Uint8Array | null)[] = [];
+      f.ports.vault.replace = async (path, expected, next) => {
+        if (path === "n.md") originals.push(next);
+        return replace(path, expected, next);
+      };
+
+      const result = await f.run();
+      expect(interrupted).toBe(true);
+      expect(originals).toEqual([bytes("latest remote edit")]);
+      expect(result.status).toBe("synced");
+      expect(f.get("n.md")).toBe("latest remote edit");
+      expect(f.get(copy)).toBe("another device");
+      const saved = result.conflicts.filter(c => c.path === "n.md");
+      expect(saved).toHaveLength(1);
+      expect(f.get(saved[0]!.copy)).toBe("mine");
+      if (operation === "move") expect(f.get("moved.md")).toBe("mine");
+      if (operation === "edit") {
+        const edited = result.conflicts.find(c => c.path === copy);
+        expect(f.get(edited!.copy)).toBe("owner edit");
+      }
+      const writes = f.writes;
+      await f.run();
+      expect(f.writes).toBe(writes);
+    },
+  );
+
+  it("rescues the original if the owner edits its copy during the CAS", async () => {
+    const f = new Fixture();
+    await f.seed();
+    f.local = [file("n.md", "mine")];
+    await f.setRemote("n.md", "theirs");
+    const replace = f.ports.vault.replace;
+    f.ports.vault.replace = async (...args) => {
+      if (args[0] === "n.md") f.local = f.local.map(e => e.path === copy ? file(copy, "edited copy") : e);
+      return replace(...args);
+    };
+    expect((await f.run()).status).toBe("synced");
+    expect(f.get("n.md")).toBe("theirs");
+    expect(f.get(copy)).toBe("edited copy");
+    expect(f.get(copy.replace(".md", " 2.md"))).toBe("mine");
+  });
+
+  it("does not mistake an interrupted removal for permission to remove under a submodule", async () => {
+    const f = new Fixture();
+    f.ports.vault.pathKey = path => path.toUpperCase();
+    await f.seed();
+    await f.setRemote("n.md", null);
+    const replace = f.ports.vault.replace;
+    f.ports.vault.replace = async () => { throw Error("stop"); };
+    await expect(f.run()).rejects.toThrow("stop");
+    f.ports.vault.replace = replace;
+    f.remote = { head: "later", entries: [{ path: "N.md", kind: "submodule" }] };
+    expect((await f.run()).skipped).toContain("n.md");
+    expect(f.local).toEqual([file("n.md", "base")]);
+    expect(f.commits.size).toBe(0);
+  });
+
+  it("does not apply even unrelated additions until the owner approves", async () => {
+    const f = new Fixture();
+    for (const p of ["a","b","c","d","e"]) await f.setRemote(p, p);
+    await f.run();
+    await f.setRemote("a", null);
+    await f.setRemote("b", "new");
+    await f.setRemote("f", "added");
+    const n = f.writes;
+    const outcome = await f.run();
+    expect(outcome.status).toBe("approval");
+    expect(f.writes).toBe(n);
+    expect((await f.run({ approvals: outcome.approvals })).status).toBe("synced");
+    expect(f.local).toContainEqual(file("f", "added"));
+  });
+
+  it("moves a large tracked note once and leaves an extra untracked copy alone", async () => {
+    const data = new Uint8Array(20 * 1024 * 1024);
+    const base = await blobSha(data);
+    const snapshot: Snapshot = {
+      ...options, pathKey: path => path, blobs: new Map([[base, data]]),
+      tracked: [{ path: "old", base }],
+      local: ["new","other"].map(path => ({ path, kind: "file", bytes: data })),
+      remote: { head: "one", entries: [{ path: "old", kind: "file", sha: base }] },
+    };
+    const work = await plan(snapshot);
+    expect(work.remote.filter(c => c.bytes).map(c => c.path)).toEqual(["new"]);
+    expect(work.initial.some(t => t.path === "other")).toBe(false);
+    expect(work.remote).toContainEqual({ path: "old", bytes: null });
+    // Restart immediately after saving initial, before publication.
+    const restarted = await plan({ ...snapshot, local: [...snapshot.local].reverse(), tracked: work.initial });
+    expect(restarted.remote.filter(c => c.bytes).map(c => c.path)).toEqual(["new"]);
+    expect(restarted.initial).toEqual(work.initial);
+  });
+});
+
+it("holds an old path until the moved note can be published past a symlink", async () => {
+  const f = new Fixture();
+  await f.seed();
+  f.local = [file("new.md", "base")];
+  f.remote.entries.push({ kind: "symlink", path: "new.md" });
+  expect((await f.run()).skipped.sort()).toEqual(["n.md", "new.md"]);
+  const n = f.writes;
+  await f.run();
+  expect(f.writes).toBe(n);
+  expect(f.get("n.md")).toBe("base");
+  await f.setRemote("new.md", null);
+  await f.run();
+  expect(f.get("new.md")).toBe("base");
+  expect(f.get("n.md")).toBeUndefined();
+});
+
+describe("publication and path safety", () => {
+  it("retains intent when a timed-out update lands and is reverted after a negative ancestry check", async () => {
+    const f = new Fixture();
+    await f.seed();
+    f.local = [file("n.md", "mine")];
+    const { publish, contains } = f.ports.git;
+    f.ports.git.publish = vi.fn(publish).mockRejectedValueOnce(Error("timeout"));
+    await expect(f.run()).rejects.toThrow("timeout");
+    f.ports.git.contains = vi.fn(contains).mockImplementationOnce(async (head, commit) => {
+      const observed = await contains(head, commit);
+      expect(observed).toBe(false);
+      expect(await publish(commit)).toBe(true);
+      await f.setRemote("n.md", "base");
+      return observed;
+    });
+    expect((await f.run()).status).toBe("synced");
+    expect(f.ports.git.contains).toHaveBeenCalled();
+    expect(f.get("n.md")).toBe("base");
+    expect(f.local).toEqual([file("n.md", "base")]);
+    expect(f.commits.size).toBe(1);
+    expect(f.state?.pending).toBeUndefined();
+  });
+
+  it("reuses the original candidate when the timed-out request never arrived", async () => {
+    const f = new Fixture();
+    await f.seed();
+    f.local = [file("n.md", "mine")];
+    const publish = vi.fn(f.ports.git.publish).mockRejectedValueOnce(Error("timeout"));
+    f.ports.git.publish = publish;
+    await expect(f.run()).rejects.toThrow("timeout");
+    expect((await f.run()).status).toBe("synced");
+    expect(publish.mock.calls[1]).toEqual(publish.mock.calls[0]);
+    expect(f.get("n.md")).toBe("mine");
+    expect(f.commits.size).toBe(1);
+  });
+
+  it("keeps the folder if a remote descendant was edited during replacement", async () => {
+    const f = new Fixture();
+    f.local = [{ kind: "folder", path: "x" }, file("x/a", "a"), file("x/b", "b")];
+    await f.run();
+    f.local = [file("x", "replacement")];
+    await f.setRemote("x/b", "edited");
+    const result = await f.run();
+    expect(result.status).toBe("synced");
+    expect(f.get("x/a")).toBeUndefined();
+    expect(f.get("x/b")).toBe("edited");
+    expect(f.get(result.conflicts[0]!.copy)).toBe("replacement");
+    expect(f.local).toContainEqual(file("x/b", "edited"));
+  });
+
+  it("publishes a one-sided folder replacement when all remote descendants will be deleted", async () => {
+    const f = new Fixture();
+    f.local = [{ kind: "folder", path: "x" }, file("x/a", "a"), file("x/b/c", "c")];
+    await f.run();
+    f.local = [file("x", "replacement")];
+    const outcome = await f.run();
+    expect(outcome.status).toBe("synced");
+    expect(outcome.conflicts).toEqual([]);
+    expect(f.local).toEqual([file("x", "replacement")]);
+    expect(f.remote.entries.map(e => e.path)).toEqual(["x"]);
+    expect(f.get("x")).toBe("replacement");
+  });
+
+  it("protects a note when a Greek final sigma alias becomes a symlink", async () => {
+    const f = new Fixture();
+    f.ports.vault.pathKey = path => path.toUpperCase();
+    f.local = [file("ΟΣ.md", "keep")];
+    await f.run();
+    f.remote = { head: "blocked", entries: [{ kind: "symlink", path: "ος.md" }] };
+    expect((await f.run()).skipped).toContain("ΟΣ.md");
+    expect(f.local).toEqual([file("ΟΣ.md", "keep")]);
+  });
+
+  it("reserves equivalent conflict slots using the vault's comparison rule", async () => {
+    const f = new Fixture();
+    f.ports.vault.pathKey = path => path.toUpperCase();
+    f.local = [file("ΟΣ.md", "local")];
+    await f.setRemote("ΟΣ.md", "remote");
+    await f.setRemote("οσ (conflict 2026-01-02 Tablet).md", "occupied");
+    const result = await f.run();
+    expect(result.conflicts[0]?.copy).toBe("ΟΣ (conflict 2026-01-02 Tablet) 2.md");
+  });
+});
+
+describe("exclusions during planning and recovery", () => {
+  const config = ".obsidian/app.json";
+
+  it("forgets excluded config before an offline tree request can interrupt sync", async () => {
+    const f = new Fixture();
+    f.local = [file(config, "{}"), file("n.md", "base")];
+    await f.run({ syncConfig: true });
+    const tree = f.ports.git.tree;
+    f.ports.git.tree = vi.fn(tree).mockRejectedValueOnce(Error("offline"));
+    await expect(f.run({ syncConfig: false })).rejects.toThrow("offline");
+    const savedPaths = f.state!.tracked.map(t => t.path);
+
+    f.local = [file("n.md", "base")];
+    expect((await f.run({ syncConfig: true })).status).toBe("synced");
+    expect(f.get(config)).toBe("{}");
+    expect(f.local).toContainEqual(file(config, "{}"));
+    expect(savedPaths).toEqual(["n.md"]);
+    expect(f.commits.size).toBe(1);
+  });
+
+  async function timeoutDeletion(withNote: boolean) {
+    const f = new Fixture();
+    f.local = [file(config, "{}"), file("n.md", "base")];
+    await f.run({ syncConfig: true });
+    f.local = [file("n.md", withNote ? "mine" : "base")];
+    const publish = f.ports.git.publish;
+    f.ports.git.publish = vi.fn(publish).mockRejectedValueOnce(Error("timeout"));
+    await expect(f.run({ syncConfig: true })).rejects.toThrow("timeout");
+    expect(f.get(config)).toBe("{}");
+    return { f, publish };
+  }
+
+  it.each([false, true])("never retries excluded config deletions (mixed commit=%s)", async mixed => {
+    const { f } = await timeoutDeletion(mixed);
+    const pending = f.state!.pending!;
+    if (pending.kind !== "push") throw Error("missing candidate");
+    expect((await f.run()).status).toBe("synced");
+    expect(f.get(config)).toBe("{}");
+    expect(f.get("n.md")).toBe(mixed ? "mine" : "base");
+    expect(f.history.has(pending.commit)).toBe(false);
+    expect(f.state?.tracked.some(t => t.path === config)).toBe(false);
+    await f.run({ syncConfig: true });
+    expect(f.local).toContainEqual(file(config, "{}"));
+  });
+
+  it("recognizes a late mixed push followed by a note revert without retrying config", async () => {
+    const { f, publish } = await timeoutDeletion(true);
+    const contains = f.ports.git.contains;
+    f.ports.git.contains = vi.fn(contains).mockImplementationOnce(async (head, commit) => {
+      const observed = await contains(head, commit);
+      await publish(commit);
+      await f.setRemote("n.md", "base");
+      return observed;
+    });
+    expect((await f.run()).status).toBe("synced");
+    expect(f.ports.git.publish).toHaveBeenCalledTimes(1);
+    expect(f.get("n.md")).toBe("base");
+    expect(f.local).toEqual([file("n.md", "base")]);
+  });
+
+  it("protects vault-equivalent reserved spellings on both sides before fetching blobs", async () => {
+    const f = new Fixture();
+    f.ports.vault.pathKey = path => path.toUpperCase();
+    const plugin = ".obsidian/plugins/vault-ſync/data.json";
+    const library = ".lıbrary/index.json";
+    f.local = [file(plugin, "device state"), file(".obsidian/workſpace-mobile.json", "layout")];
+    await f.setRemote(library, "index");
+    await f.setRemote(".gıt/config", "private");
+    const before = structuredClone(f.local);
+    f.ports.git.blob = vi.fn(f.ports.git.blob);
+    expect((await f.run({ syncConfig: true })).status).toBe("synced");
+    expect(f.local).toEqual(before);
+    expect(f.ports.git.blob).not.toHaveBeenCalled();
+    expect(f.commits.size).toBe(0);
+    expect(f.writes).toBe(0);
+  });
+});
+
+describe("protected slots and tracking across interrupted plans", () => {
+  it("checks complete filenames using the vault's trailing-dot and space rules", async () => {
+    const f = new Fixture();
+    f.ports.vault.pathKey = path => path.toUpperCase().split("/").map(part => part.replace(/[. ]+$/, "")).join("/");
+    for (const path of [".obsidian/workspace.json.", "a.pdf.", "a.epub "]) {
+      await f.setRemote(path, "protected");
+    }
+    f.local = [file(".obsidian/workspace-mobile.json ", "layout"), file("b.pdf. ", "book"),
+      file("b.epub...", "book"), file("b.pdf.md", "annotation")];
+    const before = structuredClone(f.local);
+    f.ports.git.blob = vi.fn(f.ports.git.blob);
+    expect((await f.run({ syncConfig: true })).status).toBe("synced");
+    expect(f.ports.git.blob).not.toHaveBeenCalled();
+    expect(f.local).toEqual(before);
+    expect(f.remote.entries.map(e => e.path)).toEqual([
+      ".obsidian/workspace.json.", "a.pdf.", "a.epub ", "b.pdf.md",
+    ]);
+  });
+
+  async function awaitingApproval() {
+    const f = new Fixture();
+    f.local = ["a","b","c","d","e",".obsidian/app.json"].map(p => file(p, p));
+    await f.run({ syncConfig: true });
+    await f.setRemote("a", null);
+    await f.setRemote("b", null);
+    return f;
+  }
+
+  it("drops excluded bases even if an unrelated pull needs approval", async () => {
+    const f = await awaitingApproval();
+    const config = ".obsidian/app.json";
+    const pending = await f.run({ syncConfig: false });
+    expect(pending.status).toBe("approval");
+    expect(f.local).toContainEqual(file("a", "a"));
+    f.local = f.local.filter(e => e.path !== config);
+    expect((await f.run({ syncConfig: true, approvals: pending.approvals })).status).toBe("synced");
+    expect(f.get(config)).toBe(config);
+    expect(f.local).toContainEqual(file(config, config));
+  });
+
+  it("drops config bases when a pending push is abandoned by restoring deleted notes", async () => {
+    const f = new Fixture();
+    const config = ".obsidian/app.json";
+    const notes = ["a", "b", "c", "d", "e"].map(path => file(path, path));
+    f.local = [...notes, file(config, "{}")];
+    await f.run({ syncConfig: true });
+    f.local = f.local.slice(2);
+    const pending = await f.run({ syncConfig: false });
+    expect(pending.status).toBe("approval");
+    expect(pending.approvals).toEqual([{ direction: "push", head: f.remote.head, paths: ["a", "b"] }]);
+    expect(f.state?.tracked.some(t => t.path === config)).toBe(false);
+
+    // Remove config locally and restore the notes instead of approving the push.
+    f.local = notes;
+    expect((await f.run({ syncConfig: true })).status).toBe("synced");
+    expect(f.get(config)).toBe("{}");
+    expect(f.local).toContainEqual(file(config, "{}"));
+    expect(f.commits.size).toBe(1);
+  });
+
+  it("remembers a new note that grows past the threshold while awaiting approval", async () => {
+    const f = await awaitingApproval();
+    f.local.push(file("new.md", "small"));
+    const pending = await f.run({ syncConfig: true });
+    expect(pending.status).toBe("approval");
+    expect(f.get("new.md")).toBeUndefined();
+    const data = new Uint8Array(20 * 1024 * 1024);
+    f.local = f.local.filter(e => e.path !== "new.md");
+    f.local.push({ path: "new.md", kind: "file", bytes: data });
+    expect((await f.run({ syncConfig: true, approvals: pending.approvals })).status).toBe("synced");
+    expect(f.remote.entries).toContainEqual({ path: "new.md", kind: "file", sha: await blobSha(data) });
+  });
+
+  it("transfers one oversized move after the first destination is vacated", async () => {
+    const f = new Fixture();
+    await f.seed();
+    const data = new Uint8Array(20 * 1024 * 1024);
+    const base = await blobSha(data);
+    f.local = [{ kind: "file", path: "n.md", bytes: data }];
+    expect((await f.run()).status).toBe("synced");
+    expect(f.remote.entries).toEqual([{ kind: "file", path: "n.md", sha: base }]);
+
+    f.remote = { head: "obstructed", entries: [...f.remote.entries, { kind: "symlink", path: "blocked" }] };
+    f.local = [{ kind: "file", path: "blocked", bytes: data }];
+    expect((await f.run()).skipped.sort()).toEqual(["blocked", "n.md"]);
+    expect(f.remote.head).toBe("obstructed");
+    f.local = [{ kind: "file", path: "ok.md", bytes: data }];
+    expect((await f.run()).status).toBe("synced");
+    expect(f.remote.entries).toEqual([
+      { kind: "symlink", path: "blocked" }, { kind: "file", path: "ok.md", sha: base },
+    ]);
+    const writes = f.writes;
+    expect((await f.run()).status).toBe("synced");
+    expect(f.writes).toBe(writes);
+  });
+});
+
+describe("local note identity across blocked moves", () => {
+  it("publishes the blocked bytes at a clear path after pulling a remote edit at the source", async () => {
+    const f = new Fixture();
+    const data = new Uint8Array(20 * 1024 * 1024);
+    const sha = await blobSha(data);
+    f.state = { tracked: [{ path: "old.md", base: sha }] };
+    await f.setRemote("old.md", "remote edit");
+    f.remote.entries.push({ kind: "symlink", path: "blocked.md" });
+    f.local = [{ kind: "file", path: "blocked.md", bytes: data }];
+    expect((await f.run()).skipped).toContain("blocked.md");
+    expect(f.local).toContainEqual(file("old.md", "remote edit"));
+    f.local = f.local.map(e => e.path === "blocked.md" ? { ...e, path: "clear.md" } : e);
+    expect((await f.run()).status).toBe("synced");
+    expect(f.get("old.md")).toBe("remote edit");
+    expect(f.remote.entries).toContainEqual({ kind: "file", path: "clear.md", sha });
+    expect(f.remote.entries).toContainEqual({ kind: "symlink", path: "blocked.md" });
+    const writes = f.writes;
+    await f.run();
+    expect(f.writes).toBe(writes);
+  });
+
+  it("matches a new note that grew while blocked to only one destination across restarts", async () => {
+    const data = new Uint8Array(20 * 1024 * 1024);
+    const snapshot: Snapshot = {
+      ...options, pathKey: path => path, blobs: new Map(), tracked: [],
+      local: [file("blocked", "small")],
+      remote: { head: "one", entries: [{ kind: "submodule", path: "blocked" }] },
+    };
+    const first = await plan(snapshot);
+    const grown = await plan({ ...snapshot, tracked: first.initial,
+      local: [{ kind: "file", path: "blocked", bytes: data }] });
+    expect(grown.remote).toEqual([]);
+    expect(grown.initial).toEqual([{ path: "blocked", localSha: await blobSha(data) }]);
+    const moved: Snapshot = { ...snapshot, tracked: grown.initial,
+      local: ["new", "other"].map(path => ({ kind: "file", path, bytes: data })) };
+    const work = await plan(moved);
+    expect(work.remote.map(c => c.path)).toEqual(["new"]);
+    const restarted = await plan({ ...moved, tracked: work.initial, local: [...moved.local].reverse() });
+    expect(restarted.remote.map(c => c.path)).toEqual(["new"]);
+  });
+
+  it.each(["k.md", "z.md"])(
+    "consumes a blocked move returning to a tracked path before considering duplicate %s", async duplicate => {
+      const data = new Uint8Array(20 * 1024 * 1024);
+      const base = await blobSha(data);
+      const inventory = (path: string) => [duplicate, path].map(name =>
+        ({ kind: "file" as const, path: name, bytes: data }));
+      const snapshot: Snapshot = {
+        ...options, pathKey: path => path, blobs: new Map([[base, data]]),
+        tracked: [{ path: "n.md", base }], local: inventory("n.md"),
+        remote: { head: "one", entries: [{ kind: "file", path: "n.md", sha: base },
+          { kind: "symlink", path: "blocked.md" }] },
+      };
+      const before = await plan(snapshot);
+      expect(before.remote).toEqual([]);
+      const held = await plan({ ...snapshot, tracked: before.initial, local: inventory("blocked.md") });
+      expect(held.skipped.sort()).toEqual(["blocked.md", "n.md"]);
+      const returned = await plan({ ...snapshot, tracked: held.initial });
+      expect(returned.remote.map(c => c.path)).toEqual([]);
+      expect(returned.initial).toEqual(before.initial);
+    });
+
+  it("does not multiply move matches when both the source and blocked destination disappear", async () => {
+    const data = new Uint8Array(20 * 1024 * 1024);
+    const base = await blobSha(data);
+    const snapshot: Snapshot = {
+      ...options, pathKey: path => path, blobs: new Map([[base, data]]), tracked: [{ path: "old", base }],
+      local: [{ kind: "file", path: "blocked", bytes: data }],
+      remote: { head: "one", entries: [{ kind: "file", path: "old", sha: base },
+        { kind: "symlink", path: "blocked" }] },
+    };
+    const held = await plan(snapshot);
+    const moved = await plan({ ...snapshot, tracked: held.initial,
+      local: ["new", "other"].map(path => ({ kind: "file", path, bytes: data })) });
+    expect(moved.remote.map(c => c.path)).toEqual(["old", "new"]);
+    expect(moved.remote[0]!.bytes).toBeNull();
+  });
+
+  it.each([".trash/copy.md", ".library/cache", "book.pdf"])(
+    "propagates a note deletion despite identical preexisting bytes at %s", async path => {
+      const f = new Fixture();
+      f.local = [file(path, "same"), file("n.md", "same")];
+      await f.run();
+      expect(f.get("n.md")).toBe("same");
+      f.local = [file(path, "same")];
+      const result = await f.run();
+      expect(result.skipped).toEqual([]);
+      expect(f.get("n.md")).toBeUndefined();
+      expect(f.local).toEqual([file(path, "same")]);
+      expect(f.state?.tracked).toEqual([]);
+      const writes = f.writes;
+      await f.run();
+      expect(f.writes).toBe(writes);
+    });
+});
+
+describe("one-to-one oversized move allocation", () => {
+  it("returns a blocked note over a remote edit without publishing its preexisting duplicate", async () => {
+    const f = new Fixture();
+    await f.seed();
+    const data = new Uint8Array(20 * 1024 * 1024);
+    const sha = await blobSha(data);
+    const note = { kind: "file" as const, path: "n.md", bytes: data };
+    const duplicate = { ...note, path: "z.md" };
+    f.local = [note, duplicate];
+    expect((await f.run()).status).toBe("synced");
+    expect(f.remote.entries).toEqual([{ kind: "file", path: "n.md", sha }]);
+
+    f.local = [{ ...note, path: "blocked.md" }, duplicate];
+    await f.setRemote("n.md", "remote edit");
+    const link = { kind: "symlink" as const, path: "blocked.md" };
+    f.remote.entries.push(link);
+    expect((await f.run()).skipped).toEqual(["blocked.md"]);
+    expect(f.local).toContainEqual(file("n.md", "remote edit"));
+    expect(f.get("n.md")).toBe("remote edit");
+
+    f.local = [duplicate, note];
+    expect((await f.run()).status).toBe("synced");
+    expect(f.remote.entries).toEqual([link, { kind: "file", path: "n.md", sha }]);
+    const writes = f.writes;
+    expect((await f.run()).status).toBe("synced");
+    expect(f.writes).toBe(writes);
+    expect(f.state?.tracked.map(t => t.path)).toEqual(["n.md"]);
+    expect([...f.commits.values()].map(c => c.changes.map(change => change.path)))
+      .toEqual([["n.md"], ["n.md"]]);
+  }, 20000);
+
+  it.each([
+    { missing: 1, previous: ["different"], admitted: [] },
+    { missing: 1, previous: ["unchanged"], admitted: ["a"] },
+    { missing: 2, previous: ["empty", "different"], admitted: [] },
+    { missing: 3, previous: ["different", "unchanged", "empty"], admitted: ["a"] },
+    { missing: 3, previous: ["different"], admitted: ["a", "y"] },
+    { missing: 1, previous: ["different", "different"], admitted: [] },
+  ])("matches $missing missing sources against $previous before excess duplicates", async ({ missing, previous, admitted }) => {
+    const data = new Uint8Array(20 * 1024 * 1024);
+    const sha = await blobSha(data);
+    const other = await blobSha(bytes("other"));
+    const sources = Array.from({ length: missing }, (_, i) => ({ path: "source" + i, localSha: sha }));
+    const slots = previous.map((state, i) => ({
+      path: "m" + i,
+      localSha: state === "empty" ? null : state === "unchanged" ? sha : other,
+    }));
+    const candidates = ["z", "a", "y"];
+    const local = [...candidates, ...slots.map(t => t.path)].map(path =>
+      ({ kind: "file" as const, path, bytes: data }));
+    const snapshot: Snapshot = {
+      ...options, pathKey: path => path, blobs: new Map(), remote: { head: "one", entries: [] },
+      tracked: [...slots, ...sources], local,
+    };
+    for (const reverse of [false, true]) {
+      const work = await plan(reverse ? { ...snapshot, local: [...local].reverse(),
+        tracked: [...snapshot.tracked].reverse() } : snapshot);
+      expect(work.remote.map(c => c.path)).toEqual([...slots.map(t => t.path), ...admitted].sort());
+    }
+  });
+
+  it("reserves tracked arrivals only against missing sources with the same bytes", async () => {
+    const a = new Uint8Array(20 * 1024 * 1024);
+    const b = a.slice();
+    b[0] = 1;
+    const shaA = await blobSha(a);
+    const shaB = await blobSha(b);
+    const work = await plan({
+      ...options, pathKey: path => path, blobs: new Map(), remote: { head: "one", entries: [] },
+      tracked: [
+        { path: "missing-a", localSha: shaA }, { path: "missing-b", localSha: shaB },
+        { path: "destination", localSha: shaB }, { path: "unchanged", localSha: shaB },
+      ],
+      local: [
+        { kind: "file", path: "candidate-a", bytes: a }, { kind: "file", path: "candidate-b", bytes: b },
+        { kind: "file", path: "extra-b", bytes: b },
+        { kind: "file", path: "destination", bytes: a }, { kind: "file", path: "unchanged", bytes: b },
+      ],
+    });
+    expect(work.remote.map(c => c.path)).toEqual(["candidate-b", "destination", "unchanged"]);
+  });
+});
