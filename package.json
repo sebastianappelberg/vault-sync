@@ -1,7 +1,7 @@
 {
   "name": "vault-sync",
-  "version": "0.1.0",
-  "description": "Obsidian plugin: sync a vault through a private GitHub repository, with large files as release assets.",
+  "version": "0.2.0",
+  "description": "Test manual note sync through a private GitHub repository. Use disposable vaults only. PDF and EPUB transfers are excluded.",
   "private": true,
   "type": "module",
   "main": "main.js",
