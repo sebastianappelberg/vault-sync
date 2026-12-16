@@ -1,0 +1,30 @@
+# Manual sync test on disposable data only
+
+1. Use two new, empty vaults with default settings on current Obsidian desktop and Android (internal shared storage under `/storage/emulated/0/`). Disable all other sync tools. Copy the production `main.js`, `manifest.json` and `styles.css` to each vault's `.obsidian/plugins/vault-sync/` and enable the plugin.
+2. Create a dedicated private GitHub repository with a README on `main`. Give each device a fine-grained key scoped to that repository with Contents read and write. Keep Diagnostics on a different test repository and key.
+3. In Vault Sync settings give each device a distinct name. Enter `owner/repository` and its sync key and choose **Verify and connect**. This creates an unreferenced empty Git blob to check write permission. Check that no note moved and no key appears in plugin settings. Without secret storage, repeat setup with the same repository after restarting.
+4. On desktop add a nested note, a PDF and an EPUB. Run **Vault Sync: Sync now** on desktop, then Android. Check the README and note on both devices, and that books, hidden files and settings stayed off GitHub. Edit on Android while offline, try syncing, reconnect and retry. Sync desktop and check the pending update. Keep a backup, copy the GitHub version into place manually and retry.
+5. Change the same line differently on both devices. Sync desktop then Android. Check GitHub's version at the original path and the Android edit in a named conflict copy on Android and GitHub. Restart and sync again.
+6. Sync ten small notes. Remove five on desktop. Cancel the bulk push prompt and verify GitHub still has them. Retry and approve after reviewing paths. On Android review the pull prompt. The plugin must leave removals pending. Back up the notes and move the unchanged ones outside the vault manually, then retry. Edit one instead to check that an edit survives deletion.
+7. On Android sync a new desktop note and then a second version. Restart and sync again. Check that the unchanged note causes no prompt. Restore the earlier text manually and cancel the rollback prompt. Verify GitHub still has the second version. Repeat with a missing conflict copy. Approve only intentional local changes. If uncertain, keep a backup and restore the intended file from GitHub before retrying.
+8. Edit different, separated lines of a shared note on desktop and Android. Sync desktop first. On Android approve your intentional edit and check both edits survive the merge. Go offline and open **Vault Sync → Recovery versions → Inspect**. Check that you can select the original text and the merged text and save each separately. Try downloading a copy and compare the bytes.
+9. On GitHub add a file named `X`. Before pulling it, create `X/n.md` on Android and sync. Check that the notice identifies the remote conflict copy and that both files appear on GitHub.
+10. Open **Run diagnostics** and check its separate setup. Revoke test keys and discard the test data after testing.
+
+## Limits
+
+Manual sync covers visible notes and small attachments. Use small vaults without links, custom configuration directories or other writers. The engine reads eligible files into memory and checks full snapshots. New files of 20 MiB or more normally stay out of Git. Already tracked notes can grow. No library transfer runs.
+
+Keep the vault root fixed. Desktop reads use verified file handles and automatic pulls can only create new files at the root. A root create requires hard links on the vault filesystem. It publishes a complete, closed staging file without overwriting an occupied name. Directory sync runs on non-Windows systems. After interruption inspect any hidden `.vault-sync-*` staging file and back it up before moving it outside the vault. Existing desktop files and nested creates pause because a moving link could redirect a path-based write. Back up your version under another name and check all parent folders before copying the GitHub version into place manually.
+
+Android updates to existing files need plain UTF-8 without a BOM for atomic text updates. For a blocked binary update save both versions outside the vault, put the chosen bytes at the path and keep the other under a new name. For a blocked folder removal check all its contents first. A blocked change pauses the batch. Never clear app storage or switch vault contents during recovery. The journal lives in device IndexedDB. Changing repositories creates fresh bases, re-entering the same connection's key preserves recovery state.
+
+Conflict notices can repeat if interrupted before acknowledgement. A relocation notice is shown only once the commit is confirmed on main.
+
+## Recovering an uncertain write
+
+A successful read or later sync cannot prove that a vault write survived a power cut. After sync writes a path, any different local contents or deletion can require confirmation, including a deliberate new edit. Unchanged files and ordinary remote updates need no extra confirmation. Approve only changes you recognize. Bulk safeguards still apply.
+
+If unsure, cancel. Back up the current file separately and inspect **Recovery versions** in settings, even offline. Compare your device, GitHub, the saved pre-write version and the intended write. An observed device version may be incomplete. Save any needed versions under separate names before restoring your chosen contents and running sync again. Text selection is for inspection and copying. Use a download for exact bytes where supported by the device.
+
+Recovery retains distinct file contents locally in IndexedDB for the connection, even after publication. This consumes storage and can include deleted or sensitive text. A failed journal save stops sync. Save needed copies before changing repositories or clearing storage. If the journal itself is missing, inspect both sides and make backups. **Verify and connect** offers an explicit fresh start. Cancel to leave the connection alone. Starting fresh loses previous deletion history and may create extra copies.

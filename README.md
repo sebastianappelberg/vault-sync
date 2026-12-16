@@ -1,8 +1,8 @@
 # Vault Sync
 
-An Obsidian plugin that keeps one vault in sync across devices through a private GitHub repository. Notes are stored as ordinary Git files. PDFs and EPUBs are stored as release assets listed in `.library/index.json`. It's free and needs no server: GitHub is the only service.
+An Obsidian plugin for manually syncing notes through a private GitHub repository.
 
-**Status: in testing.** Syncing isn't switched on yet. This version has the **Run diagnostics** command, which checks what a device supports. See [docs/device-test-checklist.md](docs/device-test-checklist.md).
+**Testing only.** Use **Sync now** with [disposable vaults and a dedicated repository](docs/manual-sync.md). Library transfer is unavailable. **Run diagnostics** has its own [device checklist](docs/device-test-checklist.md).
 
 ## Install with BRAT
 
@@ -22,8 +22,7 @@ npm run dev     # rebuild on change
 - `src/github/`: the HTTP adapter over Obsidian's `requestUrl`, redaction, and the URL for the pre-filled key page.
 - `src/diagnostics/`: the on-device checks.
 - `test/`: tests against in-memory files and a fake GitHub, plus the release workflow's publish step run against stand-ins for `gh` and `curl`.
-
-The sync engine isn't in this version. It's being built separately; see the design document's Progress section.
+- `src/engine/` and `src/sync/`: reconciliation, device storage, vault access and manual sync.
 
 ## Releasing
 

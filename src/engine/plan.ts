@@ -1,6 +1,6 @@
 import { blobSha, merge, same } from "./content";
 import { note, parents, Slots } from "./paths";
-import type { Approval, Change, LocalAction, Plan, SHA, Snapshot, Tracked } from "./types";
+import type { BulkApproval, Change, LocalAction, Plan, SHA, Snapshot, Tracked } from "./types";
 
 function countMove(pool: Map<SHA, number>, sha: SHA): boolean {
   const count = pool.get(sha) ?? 0;
@@ -9,8 +9,8 @@ function countMove(pool: Map<SHA, number>, sha: SHA): boolean {
   return true;
 }
 
-async function guard(s: Snapshot, direction: Approval["direction"], files: Map<string, SHA>,
-  changes: Change[]): Promise<Approval[]> {
+async function guard(s: Snapshot, direction: BulkApproval["direction"], files: Map<string, SHA>,
+  changes: Change[]): Promise<BulkApproval[]> {
   if (files.size < 5) return [];
   const added = new Map<SHA, number>();
   for (const { path, bytes } of changes) {

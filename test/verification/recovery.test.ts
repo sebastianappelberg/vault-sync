@@ -63,7 +63,8 @@ it("restarts at every durable boundary and Git request in a conflict, folder pul
   });
   expect(new Set(hits.filter(h => h.fault === "stop").map(h => h.point.operation))).toEqual(
     new Set(["save", "replace", "removeEmptyFolder", "createBlob", "createTree", "createCommit", "publish"]));
-  expect(counts(hits)).toEqual([40, 27, 27, 0]);
+  // Includes stops immediately before and after acknowledging the conflict notice.
+  expect(counts(hits)).toEqual([42, 27, 27, 0]);
 }, 15000);
 
 it("uses ancestry when a publication is interrupted and main subsequently reverts", async () => {

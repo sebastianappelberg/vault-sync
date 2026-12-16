@@ -1,0 +1,63 @@
+import { reconcile, type Approval, type Outcome, type Vault } from "../engine";
+import { GitHub } from "../github/git";
+import type { Http } from "../github/http";
+import { SyncError } from "./error";
+import { activate, connection, Journal, MissingJournal } from "./store";
+import type { App } from "obsidian";
+
+export class Manual {
+  private busy = false;
+  constructor(private app: Pick<App, "loadLocalStorage" | "saveLocalStorage">, private http: Http) {}
+
+  async exclusive(task: () => Promise<void>) {
+    if (this.busy) throw new SyncError("Sync already running.");
+    this.busy = true;
+    try {
+      await navigator.locks.request("vault-sync-manual", { ifAvailable: true }, async lock => {
+        if (!lock) throw new SyncError("Sync already running.");
+        await task();
+      });
+    } finally { this.busy = false; }
+  }
+
+  async setup(name: string, key: string, saveKey: () => void, resetMissing?: string) {
+    const git = await GitHub.connect(this.http, name, key);
+    const previous = connection(this.app);
+    if (resetMissing !== undefined && resetMissing !== previous?.generation)
+      throw new SyncError("Device journal missing or connection changed. Review the current connection again.");
+    if (previous) {
+      try {
+        const state = await new Journal(previous).load();
+        if (previous.id === git.repositoryId && previous.name.toLowerCase() === git.name.toLowerCase()) {
+          saveKey();
+          return;
+        }
+        if (state.pending || state.retained?.length || state.reports?.length)
+          throw new SyncError("Finish the interrupted sync before switching repositories.");
+      } catch (error) {
+        if (!(error instanceof MissingJournal) || resetMissing !== previous.generation) throw error;
+      }
+    }
+    saveKey();
+    await activate(this.app, git.name, git.repositoryId);
+  }
+
+  async run(vault: Vault, key: string, device: string, report: (outcome: Outcome) => void,
+    approve: (repository: string, changes: Approval[]) => Promise<boolean>) {
+    const target = connection(this.app);
+    if (!target || !key) throw new SyncError("Open Vault Sync settings to connect a repository and enter your sync key.");
+    const git = await GitHub.connect(this.http, target.name, key, target.id);
+    const store = new Journal(target);
+    const date = new Date().toISOString().slice(0, 10);
+    let approvals: Approval[] = [];
+    while (true) {
+      const result = await reconcile({ git, vault, store }, { device, date, approvals, visibleOnly: true,
+        onConflict: conflict => report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] }),
+      });
+      report(result);
+      if (result.status !== "approval") return;
+      if (!await approve(target.name, result.approvals)) return;
+      approvals = [...approvals, ...result.approvals];
+    }
+  }
+}

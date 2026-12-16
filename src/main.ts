@@ -1,3 +1,5 @@
+import { Manual } from "./sync/manual";
+import { setup, syncNow } from "./sync/ui";
 import { apiVersion, Platform, Plugin, PluginSettingTab, requestUrl, Setting, type App } from "obsidian";
 import { httpOver, type Http } from "./github/http";
 import { DiagnosticsModal, PROTOCOL_ACTION } from "./diagnostics/modal";
@@ -17,6 +19,7 @@ function defaultDeviceName(): string {
 }
 
 export default class VaultSyncPlugin extends Plugin {
+  readonly manual = new Manual(this.app, obsidianHttp);
   override settings: VaultSyncSettings = { ...DEFAULT_SETTINGS };
   diagnosticsModal: DiagnosticsModal | null = null;
   /** Lives as long as the plugin, so a run outlasts its dialog and there is never more than one. */
@@ -28,6 +31,7 @@ export default class VaultSyncPlugin extends Plugin {
 
   override async onload(): Promise<void> {
     await this.loadSettings();
+    this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void syncNow(this) });
     if (!this.settings.deviceName) this.settings.deviceName = defaultDeviceName();
 
     this.addCommand({
@@ -137,9 +141,7 @@ class VaultSyncSettingTab extends PluginSettingTab {
   override display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl("p", {
-      text: "Vault Sync is in testing: syncing isn't switched on yet. Run Diagnostics to check what this device supports.",
-    });
+    setup(containerEl, this.plugin);
     new Setting(containerEl)
       .setName("Device name")
       .setDesc("Used in commit messages and in the names of conflict copies.")

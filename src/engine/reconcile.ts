@@ -1,7 +1,7 @@
 import { blobSha, same } from "./content";
 import { note, parents, Slots, type PathRules } from "./paths";
 import { plan } from "./plan";
-import type { Git, LocalAction, LocalEntry, Options, Outcome, Ports, SHA, State, Tracked, Tree } from "./types";
+import type { Approval, Backup, Conflict, Git, LocalAction, LocalEntry, Options, Outcome, Ports, Publication, SHA, State, Tracked, Tree } from "./types";
 
 function update(state: State, delta: Tracked[]): State {
   const next = new Map(state.tracked.map(t => [t.path, t]));
@@ -11,6 +11,112 @@ function update(state: State, delta: Tracked[]): State {
 
 function holds(local: LocalEntry[], path: string, bytes: Uint8Array): boolean {
   return local.some(e => e.path === path && e.kind === "file" && same(e.bytes, bytes));
+}
+
+// Queue in the same commit as the effect. A crash during notification
+// can repeat a message but cannot consume it before the UI receives it.
+function enqueue(state: State, conflict: Conflict): State {
+  return { ...state, reports: [...(state.reports ?? []), conflict] };
+}
+
+async function deliver(ports: Ports, options: Options, outcome: Outcome, state: State): Promise<State> {
+  if (!state.reports?.length) return state;
+  for (const conflict of state.reports) {
+    if (!outcome.conflicts.includes(conflict)) outcome.conflicts.push(conflict);
+    await options.onConflict?.(conflict);
+  }
+  if (!options.onConflict) return state;
+  const { reports, ...rest } = state;
+  await ports.store.save(rest);
+  return rest;
+}
+
+// Bytes and intent commit together before touching the vault. Keep these
+// snapshots independent of tracking, even if a later head reverts a merge.
+function archive(state: State, path: string, sha: SHA | null, bytes: Uint8Array | null, source: Backup["source"]): State {
+  if (!bytes || !sha || state.backups?.some(b => b.path === path && b.sha === sha)) return state;
+  return { ...state, backups: [...(state.backups ?? []), { path, sha, bytes, source }] };
+}
+
+function remember(ports: Ports, state: State, path: string, current: SHA | null): State {
+  if (!ports.vault.buffered) return state;
+  return { ...state, effects: [...(state.effects ?? []).filter(e => e.path !== path), { path, current }] };
+}
+
+// Only a confirmed publication advances bases and releases its notices.
+function confirmed(state: State, publication: Publication, rules: PathRules): State {
+  const after = publication.after.filter(t => note(t.path, rules));
+  let next = update(state, after);
+  const landed = new Map(after.map(t => [t.path, t.base]));
+  if (next.effects) next.effects = next.effects.map(effect => {
+    const current = landed.get(effect.path);
+    return current === undefined ? effect : { ...effect, current };
+  });
+  for (const conflict of publication.reports ?? []) next = enqueue(next, conflict);
+  return next;
+}
+
+async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], remote: Tree, options: Options) {
+  const approvals: Approval[] = [];
+  const entries = new Map(local.map(e => [e.path, e]));
+  const upstream = new Map(remote.entries.filter(e => e.kind === "file").map(e => [e.path, e.sha]));
+  let next = state;
+  for (const { path, current } of state.effects ?? []) {
+    const entry = entries.get(path);
+    if (entry && entry.kind !== "file" && entry.kind !== "folder") continue;
+    const bytes = entry?.kind === "file" ? entry.bytes : null;
+    const observed = bytes && await blobSha(bytes);
+    if (observed === current) continue;
+    // Unfamiliar bytes may be a genuine edit or a torn write of any shape.
+    // Preserve both possibilities. A grant cannot follow a changed snapshot.
+    next = archive(next, path, observed, bytes, "Observed on device");
+    const head = remote.head;
+    const approved = options.approvals?.some(a => a.direction === "rollback" &&
+      a.head === head && a.expected === current && a.observed === observed && a.paths.includes(path));
+    if (!approved) approvals.push({ direction: "rollback", head, observed, expected: current, paths: [path] });
+    else if ((upstream.get(path) ?? null) === observed) next = remember(ports, next, path, observed);
+  }
+  if (next !== state) await ports.store.save(next);
+  return { state: next, approvals };
+}
+
+// A read-back proves visibility only. Keep the displaced bytes in strict
+// storage across every later save, including interrupted-push recovery.
+function protect(ports: Ports, state: State, action: LocalAction, sha: SHA | null): State {
+  const { path, copy, expected } = action;
+  if (!ports.vault.buffered || !copy || !expected || !sha) return state;
+  return { ...state, retained: [...(state.retained ?? []), { path, copy, bytes: expected, sha }] };
+}
+
+async function restore(ports: Ports, rules: Options & PathRules, state: State, local: LocalEntry[],
+  remote: Tree, outcome: Outcome): Promise<State> {
+  if (!state.retained?.length) return state;
+  const slots = new Slots(p => ports.vault.pathKey(p), [...local, ...remote.entries]);
+  const retained = [];
+  for (const item of state.retained) {
+    if (remote.entries.some(e => e.kind === "file" && e.path === item.copy && e.sha === item.sha)) {
+      // Only release the full bytes. The independent effect record
+      // still guards a missing copy even after successful publication.
+      continue;
+    }
+    if (holds(local, item.copy, item.bytes)) {
+      retained.push(item);
+      continue;
+    }
+    const copy = slots.conflict(item.path, rules);
+    const action: LocalAction = { kind: "replace", path: copy, expected: null, bytes: item.bytes, after: [] };
+    ports.vault.preflight?.([action]);
+    state = archive(update(state, [{ path: copy }]), copy, item.sha, item.bytes, "Intended write");
+    state = remember(ports, state, copy, item.sha);
+    await ports.store.save(state);
+    if (!await ports.vault.replace(copy, null, item.bytes)) throw new Error("Conflict rescue obstructed");
+    retained.push({ ...item, copy });
+    local.push({ kind: "file", path: copy, bytes: item.bytes });
+    state = enqueue(state, { path: item.path, copy });
+  }
+  state = { ...state, retained };
+  await ports.store.save(state);
+  return deliver(ports, rules, outcome, state);
 }
 
 async function recover(ports: Ports, rules: Options & PathRules, state: State, outcome: Outcome): Promise<State> {
@@ -28,7 +134,7 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
         // Its first request could still win a race against a fresh note-only
         // push. Watch the permitted transitions until main leaves this parent.
         const after = pending.after.filter(t => note(t.path, rules));
-        if (after.length) next.watch = { parent: pending.parent, commit: pending.commit, after };
+        if (after.length || pending.reports?.length) next.watch = { parent: pending.parent, commit: pending.commit, after, reports: pending.reports };
         await store.save(next);
         return next;
       }
@@ -42,7 +148,7 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
         landed = await git.contains(latest.head, pending.commit);
       }
     }
-    if (landed) next = update(settled, pending.after.filter(t => note(t.path, rules)));
+    if (landed) next = confirmed(settled, pending, rules);
   } else if (pending.action.kind === "replace") {
     const { path, copy, expected, after } = pending.action;
     const base = settled.tracked.find(t => t.path === path)?.base;
@@ -50,23 +156,37 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
     const uncertain: SHA[] = [];
     if (base) uncertain.push(base);
     if (pending.afterHash && pending.afterHash === after[0]?.base) uncertain.push(pending.afterHash);
-    next = update(settled, [{ path, uncertain }]);
+    next = remember(ports, update(settled, [{ path, uncertain }]), path, pending.afterHash);
+    if (vault.buffered) {
+      next = archive(next, path, pending.beforeHash, expected, "Before write");
+      next = archive(next, path, pending.afterHash, pending.action.bytes, "Intended write");
+    }
     if (copy && expected) {
-      const local = await vault.scan();
-      if (!holds(local, path, expected) && !holds(local, copy, expected)) {
+      const local = await vault.scan(state.tracked);
+      if (holds(local, copy, expected)) {
+        next = protect(ports, next, pending.action, pending.beforeHash);
+        next = enqueue(next, { path, copy });
+      } else if (!holds(local, path, expected)) {
         const slots = new Slots(path => vault.pathKey(path), [...local, ...tree.entries]);
         const rescue = slots.conflict(path, rules);
         // Keep the original intent and bytes until the rescue has landed.
-        const saved = update(settled, [{ path: rescue }]);
+        vault.preflight?.([{ kind: "replace", path: rescue, expected: null, bytes: expected, after: [] }]);
+        let saved = update(settled, [{ path: rescue }]);
+        if (vault.buffered) {
+          saved = remember(ports, saved, rescue, pending.beforeHash);
+          saved = archive(saved, rescue, pending.beforeHash, expected, "Intended write");
+        }
         await store.save({ ...saved, pending });
         if (!await vault.replace(rescue, null, expected)) throw new Error("Conflict rescue obstructed");
         next = update(next, [{ path: rescue, localSha: pending.beforeHash }]);
-        outcome.conflicts.push({ path, copy: rescue });
+        next = protect(ports, next, { ...pending.action, copy: rescue }, pending.beforeHash);
+        if (vault.buffered) next = archive(next, rescue, pending.beforeHash, expected, "Intended write");
+        next = enqueue(remember(ports, next, rescue, pending.beforeHash), { path, copy: rescue });
       }
     }
   }
   await store.save(next);
-  return next;
+  return deliver(ports, rules, outcome, next);
 }
 
 async function verified(git: Git, remote: Tree, local: LocalEntry[], state: State, options: PathRules) {
@@ -126,21 +246,27 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     state = { ...state, tracked };
     await store.save(state);
   }
+  state = await deliver(ports, rules, outcome, state);
   state = await recover(ports, rules, state, outcome);
   if (state.pending) return outcome;
   let refusals = 0;
   passes: for (let pass = 0; pass < 16; pass++) {
-    const local = await vault.scan();
+    const local = await vault.scan(state.tracked);
     const remote = await git.tree();
+    state = await restore(ports, rules, state, local, remote, outcome);
+    const review = await reviewEffects(ports, state, local, remote, rules);
+    state = review.state;
+    if (review.approvals.length) return { ...outcome, status: "approval", approvals: review.approvals };
     if (state.watch && remote.head !== state.watch.parent) {
       const { watch, ...rest } = state;
-      const after = watch.after.filter(t => note(t.path, rules));
-      state = await git.contains(remote.head, watch.commit) ? update(rest, after) : rest;
+      state = await git.contains(remote.head, watch.commit) ? confirmed(rest, watch, rules) : rest;
       await store.save(state);
+      state = await deliver(ports, rules, outcome, state);
     }
     const blobs = await verified(git, remote, local, state, rules);
     const work = await plan({ ...rules, local, remote, blobs, tracked: state.tracked });
     outcome.skipped = work.skipped;
+    if (!work.approvals.length) vault.preflight?.(work.local);
     if (JSON.stringify(state.tracked) !== JSON.stringify(work.initial)) {
       state = { ...state, tracked: work.initial };
       await store.save(state);
@@ -148,12 +274,16 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     if (work.approvals.length) return { ...outcome, status: "approval", approvals: work.approvals };
     for (const action of work.local) {
       const { path, bytes, expected, copy } = action;
-      const covered = async () => !copy || !!expected && holds(await vault.scan(), copy, expected);
+      const covered = async () => !copy || !!expected && holds(await vault.scan(state.tracked), copy, expected);
       const pending = {
         kind: "local" as const, action,
         beforeHash: expected && await blobSha(expected),
         afterHash: bytes && await blobSha(bytes),
       };
+      if (vault.buffered) {
+        state = archive(state, path, pending.beforeHash, expected, "Before write");
+        state = archive(state, path, pending.afterHash, bytes, "Intended write");
+      }
       await store.save({ ...state, pending });
       // A copy may have changed during the journal save or the head request.
       // Check it last, then use the post-CAS check for races inside replace.
@@ -172,17 +302,18 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
         state = await recover(ports, rules, { ...state, pending }, outcome);
         continue passes;
       }
-      state = update(state, action.after);
+      state = protect(ports, update(state, action.after), action, pending.beforeHash);
+      state = remember(ports, state, path, pending.afterHash);
+      if (copy) state = enqueue(state, { path, copy });
       await store.save(state);
-      // Only report the copy that actually protected the replacement.
-      if (copy) outcome.conflicts.push({ path, copy });
+      state = await deliver(ports, rules, outcome, state);
     }
     if (!work.remote.length) {
       if (work.local.length || (await git.tree()).head !== remote.head ||
-          !current(local, [], await vault.scan())) continue;
+          !current(local, [], await vault.scan(state.tracked))) continue;
       return { ...outcome, status: "synced" };
     }
-    const fresh = async () => current(local, work.local, await vault.scan()) && (await git.tree()).head === remote.head;
+    const fresh = async () => current(local, work.local, await vault.scan(state.tracked)) && (await git.tree()).head === remote.head;
     if (!await fresh()) continue;
     const existing = new Set(remote.entries.filter(e => e.kind === "file").map(e => e.path));
     const removed = work.remote.filter(c => !c.bytes).length;
@@ -194,6 +325,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     const pending = {
       kind: "push" as const, parent: remote.head, commit,
       paths: work.remote.map(c => c.path), after: work.published,
+      reports: work.conflicts.filter(c => !work.local.some(a => a.path === c.copy)),
     };
     await store.save({ ...state, pending });
     if (!await fresh()) {
@@ -205,11 +337,9 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
       if (++refusals >= 5) break;
       continue;
     }
-    state = update(state, work.published);
+    state = confirmed(state, pending, rules);
     await store.save(state);
-    for (const conflict of work.conflicts) {
-      if (!work.local.some(a => a.path === conflict.copy)) outcome.conflicts.push(conflict);
-    }
+    state = await deliver(ports, rules, outcome, state);
   }
   return outcome;
 }

@@ -1,0 +1,169 @@
+declare function require(module: "fs"): { promises: NonNullable<ConstructorParameters<typeof Notes>[1]> };
+import { Modal, Notice, Platform, Setting } from "obsidian";
+import type VaultSyncPlugin from "../main";
+import type { Approval } from "../engine";
+import { SyncError } from "./error";
+import { connection, Journal, MissingJournal } from "./store";
+import { Notes } from "./vault";
+
+// Read-only and available offline. Never replace the uncertain file from
+// this view. The owner can compare versions and save a separate copy.
+async function recovery(plugin: VaultSyncPlugin, path?: string) {
+  try {
+    const target = connection(plugin.app);
+    if (!target) throw new SyncError("No device journal is connected.");
+    const { backups = [] } = await new Journal(target).load();
+    const modal = new Modal(plugin.app);
+    modal.setTitle("Recovery versions for " + target.name);
+    const urls: string[] = [];
+    modal.onClose = () => urls.forEach(url => URL.revokeObjectURL(url));
+    const versions = backups.filter(b => !path || b.path === path).reverse();
+    modal.contentEl.createEl("p", { text: versions.length
+      ? "Save each version you need separately. Compare the intended write with your device and GitHub before editing the original. Downloads preserve exact bytes."
+      : "No recorded versions for this selection." });
+    for (const version of versions) {
+      const section = modal.contentEl.createEl("details");
+      section.createEl("summary", { text: version.path + " · " + version.source + " · " + version.sha.slice(0, 12) });
+      section.ontoggle = () => {
+        if (!section.open || section.childElementCount > 1) return;
+        const url = URL.createObjectURL(new Blob([version.bytes.slice().buffer], { type: "application/octet-stream" }));
+        urls.push(url);
+        const link = section.createEl("a", { text: "Download copy", href: url });
+        link.download = version.sha.slice(0, 12) + "-" + version.path.split("/").pop();
+        try {
+          const value = new TextDecoder("utf-8", { fatal: true }).decode(version.bytes);
+          const preview = section.createEl("textarea");
+          preview.readOnly = true;
+          preview.rows = 10;
+          preview.value = value;
+          section.createEl("button", { text: "Select text" }).onclick = () => { preview.focus(); preview.select(); };
+        } catch { section.createEl("p", { text: "Binary version. Use the download link." }); }
+      };
+    }
+    modal.open();
+  } catch (error) { new Notice(failure(error), 10000); }
+}
+
+function confirmChanges(plugin: VaultSyncPlugin, repo: string, changes: Approval[]) {
+  return new Promise<boolean>(resolve => {
+    const modal = new Modal(plugin.app);
+    modal.setTitle("Review changes on " + repo);
+    for (const change of changes) {
+      modal.contentEl.createEl("p", { text: change.direction === "rollback"
+        ? "A previous sync write might be incomplete. " +
+          (change.observed === null ? "The file is missing." : "Local contents differ from the last recorded version.") +
+          " Approve only intentional edits or deletions. If unsure, inspect recovery versions, cancel and save separate copies before retrying."
+        : change.direction === "push"
+        ? "Delete on GitHub (main)" : "Replace or remove on this device" });
+      for (const text of change.paths) {
+        modal.contentEl.createEl("div", { text });
+        if (change.direction === "rollback") {
+          modal.contentEl.createEl("small", { text: `Local ${change.observed?.slice(0, 12) ?? "missing"} · expected ${change.expected?.slice(0, 12) ?? "absent"} · main ${change.head.slice(0, 12)}` });
+          new Setting(modal.contentEl).addButton(b => b.setButtonText("Inspect recovery versions").onClick(() => recovery(plugin, text)));
+        }
+      }
+    }
+    new Setting(modal.contentEl)
+      .addButton(b => b.setButtonText("Cancel").onClick(() => modal.close()))
+      .addButton(b => b.setButtonText("Approve listed changes").setWarning().onClick(() => {
+        resolve(true);
+        modal.close();
+      }));
+    modal.onClose = () => resolve(false);
+    modal.open();
+  });
+}
+
+function confirmReset(plugin: VaultSyncPlugin, repo: string) {
+  return new Promise<boolean>(resolve => {
+    const modal = new Modal(plugin.app);
+    modal.setTitle("Missing device journal");
+    modal.contentEl.createEl("p", { text: `Inspect and back up your vault and GitHub first. Interrupted work and previous bases cannot be recovered. Starting fresh with ${repo} may restore deletions or create conflict copies. No notes change until Sync now.` });
+    new Setting(modal.contentEl)
+      .addButton(b => b.setButtonText("Cancel").onClick(() => modal.close()))
+      .addButton(b => b.setButtonText("I checked both — start fresh").setWarning().onClick(() => {
+        resolve(true);
+        modal.close();
+      }));
+    modal.onClose = () => resolve(false);
+    modal.open();
+  });
+}
+
+function failure(error: unknown) {
+  return error instanceof SyncError ? error.message :
+    "Sync stopped. Check network, storage space, file access and current Obsidian version. Retry Sync now to recover.";
+}
+
+export async function syncNow(plugin: VaultSyncPlugin) {
+  const lines = new Set<string>();
+  let status = "Sync paused. No bulk approval granted.";
+  try {
+    await plugin.manual.exclusive(async () => {
+      new Notice("Checking vault and GitHub…");
+      if (!Platform.isDesktopApp && !Platform.isAndroidApp) throw new SyncError("Desktop and Android only.");
+      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null);
+      await plugin.manual.run(vault, plugin.getSecret("syncKey") ?? "", plugin.settings.deviceName || "Device", result => {
+        for (const { path, copy } of result.conflicts) {
+          const message = `Conflict at ${path} saved as ${copy}`;
+          // Deliver immediately, before the journal acknowledges the report.
+          if (!lines.has(message)) new Notice(message, 0);
+          lines.add(message);
+        }
+        for (const path of result.skipped) lines.add("Skipped obstructed path " + path);
+        if (result.status === "synced") status = result.skipped.length ? "Finished with skipped paths." : "Notes synced.";
+        if (result.status === "retry") status = "Sync incomplete. Check for changes or branch protection and retry.";
+      }, (repo, changes) => confirmChanges(plugin, repo, changes));
+    });
+  } catch (error) { status = failure(error); }
+  if (!lines.size && status === "Notes synced.") new Notice(status);
+  else {
+    const modal = new Modal(plugin.app);
+    modal.setTitle("Vault Sync");
+    for (const text of [status, ...lines]) modal.contentEl.createEl("p", { text });
+    modal.open();
+  }
+}
+
+export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
+  if (typeof plugin.app.loadLocalStorage !== "function") {
+    container.createEl("p", { text: "Update Obsidian to use manual sync." });
+    return;
+  }
+  const existing = connection(plugin.app);
+  let name = existing?.name ?? "", key = "";
+  const label = container.createEl("p", { text: existing ? "Connected to " + name : "Manual note sync is disconnected." });
+  new Setting(container).setName("Disposable private repository")
+    .setDesc("Initialize main with a README. Sync now exchanges vault files including attachments and deletions. PDF, EPUB and dot-prefixed files and folders (including .obsidian) are excluded.")
+    .addText(t => t.setPlaceholder("owner/repository").setValue(name).onChange(v => { name = v.trim(); }));
+  new Setting(container).setName("Separate sync key")
+    .setDesc("Fine-grained GitHub key for this repository only, with Contents read and write. " +
+      (plugin.hasSecretStorage() ? "Saved in Obsidian secret storage." : "Re-enter after restarting. Held in memory only."))
+    .addText(t => {
+      t.inputEl.type = "password";
+      t.onChange(v => { key = v.trim(); });
+      new Setting(container).setName("Connect this test vault")
+        .setDesc("Checks access with an empty Git blob. Changing repositories starts with no shared history. No notes move until Sync now.")
+        .addButton(b => b.setButtonText("Verify and connect").onClick(async () => {
+          const token = key, repo = name;
+          try {
+            const connect = (generation?: string) => plugin.manual.exclusive(() =>
+              plugin.manual.setup(repo, token, () => plugin.setSecret("syncKey", token), generation));
+            try { await connect(); }
+            catch (error) {
+              if (!(error instanceof MissingJournal)) throw error;
+              if (!await confirmReset(plugin, repo)) return;
+              await connect(error.generation);
+            }
+            key = "";
+            t.setValue("");
+            label.setText("Connected to " + connection(plugin.app)!.name);
+            new Notice("Connected. Run Sync now when ready.");
+          } catch (error) { new Notice(failure(error), 10000); }
+        }));
+    });
+  new Setting(container).setName("Recovery versions")
+    .setDesc("View saved file contents offline. Save needed copies before changing repositories or clearing device storage.")
+    .addButton(b => b.setButtonText("Inspect").onClick(() => recovery(plugin)));
+  new Setting(container).setName("Manual note sync").addButton(b => b.setButtonText("Sync now").onClick(() => syncNow(plugin)));
+}

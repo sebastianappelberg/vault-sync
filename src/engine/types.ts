@@ -9,10 +9,14 @@ export type RemoteEntry =
 export interface Tree { head: SHA; entries: RemoteEntry[] }
 export interface Change { path: string; bytes: Uint8Array | null }
 export interface Vault {
+  /** Keep an independent durable copy until publication on buffered filesystems. */
+  buffered?: boolean;
+  /** Reject unsupported operations before starting an intent or making copies. */
+  preflight?(actions: LocalAction[]): void;
   /** Pure normalized spelling, preserving filename structure and equal exactly for the same vault slot. */
   pathKey(path: string): string;
   /** Complete snapshot including folders and obstructions. Throw on incomplete scan. */
-  scan(): Promise<LocalEntry[]>;
+  scan(tracked?: Tracked[]): Promise<LocalEntry[]>;
   /** Atomic, durable, exact spelling including parents. Create missing parents.
    * False means stale (including wrong spelling or occupied slot), no change. */
   replace(path: string, expected: Uint8Array | null, next: Uint8Array | null): Promise<boolean>;
@@ -40,12 +44,22 @@ export interface LocalAction extends Change {
   after: Tracked[];
   copy?: string; // must hold expected bytes before and after the operation
 }
-interface Publication { parent: SHA; commit: SHA; after: Tracked[] }
+export interface Publication { parent: SHA; commit: SHA; after: Tracked[]; reports?: Conflict[] }
+export interface Backup {
+  path: string;
+  sha: SHA;
+  bytes: Uint8Array;
+  source: "Before write" | "Intended write" | "Observed on device";
+}
 export type Pending =
   | { kind: "local"; action: LocalAction; beforeHash: SHA | null; afterHash: SHA | null }
   | (Publication & { kind: "push"; paths: string[] });
 export interface State {
   tracked: Tracked[];
+  reports?: Conflict[];
+  effects?: { path: string; current: SHA | null }[];
+  backups?: Backup[];
+  retained?: (Conflict & { bytes: Uint8Array; sha: SHA })[];
   pending?: Pending;
   /** Check ancestry for a superseded mixed push, but never retry it. */
   watch?: Publication;
@@ -55,11 +69,14 @@ export interface Store {
   save(state: State): Promise<void>; // atomic durable snapshot including binary fields
 }
 export interface Ports { vault: Vault; git: Git; store: Store }
-export interface Approval { direction: "pull" | "push"; head: SHA; paths: string[] }
+export interface BulkApproval { direction: "pull" | "push"; head: SHA; paths: string[] }
+export type Approval = BulkApproval | { direction: "rollback"; expected: SHA | null; observed: SHA | null; head: SHA; paths: string[] };
 export interface Options {
   device: string;
+  onConflict?(conflict: Conflict): void;
   date: string; // YYYY-MM-DD
   syncConfig?: boolean;
+  visibleOnly?: boolean;
   approvals?: Approval[];
 }
 export interface Snapshot extends Options {
@@ -78,7 +95,7 @@ export interface Plan {
   published: Tracked[]; // delta on confirmed publication
   conflicts: Conflict[];
   skipped: string[];
-  approvals: Approval[]; // outstanding
+  approvals: BulkApproval[]; // outstanding
 }
 export interface Outcome {
   status: "synced" | "approval" | "retry";

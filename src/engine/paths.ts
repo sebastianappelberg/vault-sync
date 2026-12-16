@@ -6,7 +6,7 @@ export function parents(path: string): string[] {
   return result;
 }
 
-export type PathRules = Pick<Snapshot, "syncConfig" | "pathKey">;
+export type PathRules = Pick<Snapshot, "syncConfig" | "visibleOnly" | "pathKey">;
 
 export function note(path: string, rules: PathRules): boolean {
   // Reserved names are always case-insensitive, even on a case-sensitive
@@ -14,6 +14,7 @@ export function note(path: string, rules: PathRules): boolean {
   const matches = (name: string, reserved: string) =>
     name.toLowerCase() === reserved || rules.pathKey(name) === rules.pathKey(reserved);
   const parts = path.split("/");
+  if (rules.visibleOnly && parts.some(p => p.startsWith("."))) return false;
   if (parts.some(p => !p || p === "." || p === ".." || /[\\\x00-\x1f:]/.test(p)
     || [".library", ".git", ".trash"].some(name => matches(p, name)))) return false;
   // Normalize whole components before inspecting their shape. A vault may
@@ -54,7 +55,7 @@ export class Slots {
   conflict(path: string, options: Options, label = options.device): string {
     const dot = path.lastIndexOf(".");
     const split = dot > path.lastIndexOf("/") + 1 ? dot : path.length;
-    const safe = label.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim() || "Device";
+    const safe = label.replace(/[\\/:*?"<>|\x00-\x1f\uFFFD]/g, "_").trim() || "Device";
     const stem = `${path.slice(0, split)} (conflict ${options.date} ${safe})`;
     for (let n = 1; ; n++) {
       const candidate = stem + (n === 1 ? "" : " " + n) + path.slice(split);

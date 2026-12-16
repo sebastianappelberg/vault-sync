@@ -1,0 +1,153 @@
+import { blobSha, type Git, type Change, type Tree, type RemoteEntry } from "../engine";
+import { API, apiHeaders, parseRepository, type Http } from "./http";
+import { SyncError } from "../sync/error";
+
+function check(valid: unknown): asserts valid {
+  if (!valid) throw new SyncError("Incomplete or unexpected GitHub response. Sync stopped.");
+}
+function sha(value: unknown): string {
+  check(typeof value === "string" && /^[a-f0-9]{40}$/.test(value));
+  return value;
+}
+function encode(bytes: Uint8Array): string {
+  let result = "";
+  for (let i = 0; i < bytes.length; i += 24576)
+    result += btoa(String.fromCharCode(...bytes.subarray(i, i + 24576)));
+  return result;
+}
+
+interface Listing extends Tree {
+  root: string;
+  leaves: Map<string, string>;
+}
+
+/** One client per run. Only immutable objects are cached. */
+export class GitHub implements Git {
+  private snapshot?: Listing;
+  private constructor(private http: Http, readonly name: string, private token: string, private id?: number) {}
+
+  static async connect(http: Http, input: string, token: string, expectedId?: number) {
+    const repo = parseRepository(input);
+    if (!repo || /^\.+$/.test(repo.repo) || !token)
+      throw new SyncError("Enter owner/repository and a separate sync key.");
+    const git = new GitHub(http, repo.owner + "/" + repo.repo, token, expectedId);
+    await git.identity();
+    // permissions.push describes the user. Probe Contents write with an
+    // unreferenced empty blob before any vault mutation or note upload.
+    await git.upload(new Uint8Array());
+    await git.tree();
+    return git;
+  }
+  get repositoryId() { return this.id!; }
+
+  private async request(path: string, method = "GET", data?: unknown) {
+    const response = await this.http({
+      url: API + "/repos/" + this.name + path, method, headers: apiHeaders(this.token),
+      ...(data ? { body: JSON.stringify(data), contentType: "application/json" } : {}),
+    });
+    if (method === "PATCH" && [409, 422].includes(response.status)) return null;
+    if (response.status !== (method === "POST" ? 201 : 200))
+      throw new SyncError(`GitHub HTTP ${response.status}. Check the repository, main, Contents write permission and rate limits.`);
+    const value = JSON.parse(response.text);
+    check(value && typeof value === "object");
+    return value;
+  }
+
+  private async identity() {
+    const meta = await this.request("");
+    if (meta.private !== true || meta.archived !== false || meta.permissions?.push !== true ||
+        meta.full_name?.toLowerCase() !== this.name.toLowerCase() || !Number.isSafeInteger(meta.id) ||
+        (this.id !== undefined && this.id !== meta.id))
+      throw new SyncError("Expected the same writable private repository. Check access and repository identity.");
+    this.id = meta.id;
+  }
+
+  private async listing(head: string): Promise<Listing> {
+    const commit = await this.request("/git/commits/" + head);
+    check(commit.sha === head);
+    const root = sha(commit.tree.sha);
+    const result = await this.request("/git/trees/" + root + "?recursive=1");
+    check(result.sha === root && result.truncated === false && Array.isArray(result.tree));
+    const entries: RemoteEntry[] = [], leaves = new Map<string, string>(), seen = new Set<string>();
+    for (const { path, type, mode, sha: hash } of result.tree) {
+      check(typeof path === "string" && !seen.has(path) && !path.includes("\uFFFD") &&
+        path.split("/").every(p => p && p !== "." && p !== ".."));
+      seen.add(path);
+      sha(hash);
+      if (type === "tree" && mode === "040000") entries.push({ path, kind: "folder" });
+      else {
+        leaves.set(path, mode + hash);
+        if (type === "blob" && (mode === "100644" || mode === "100755"))
+          entries.push({ path, kind: "file", sha: hash });
+        else if (type === "blob" && mode === "120000") entries.push({ path, kind: "symlink" });
+        else if (type === "commit" && mode === "160000") entries.push({ path, kind: "submodule" });
+        else check(false);
+      }
+    }
+    for (const path of seen) {
+      const parent = path.slice(0, path.lastIndexOf("/"));
+      if (path.includes("/")) check(seen.has(parent) && !leaves.has(parent));
+    }
+    return { head, entries, root, leaves };
+  }
+
+  async tree() {
+    const ref = await this.request("/git/ref/heads/main");
+    check(ref.ref === "refs/heads/main" && ref.object.type === "commit");
+    const head = sha(ref.object.sha);
+    if (this.snapshot?.head !== head) this.snapshot = await this.listing(head);
+    return this.snapshot;
+  }
+
+  async blob(hash: string) {
+    const result = await this.request("/git/blobs/" + sha(hash));
+    check(result.sha === hash && result.encoding === "base64");
+    const bytes = Uint8Array.from(atob(result.content), c => c.charCodeAt(0));
+    check(bytes.length === result.size);
+    return bytes; // reconcile checks the Git hash
+  }
+
+  private async upload(bytes: Uint8Array) {
+    const result = await this.request("/git/blobs", "POST", { encoding: "base64", content: encode(bytes) });
+    check(result.sha === await blobSha(bytes));
+    return result.sha as string;
+  }
+
+  async prepare(parent: string, changes: Change[], message: string) {
+    await this.identity();
+    const base = this.snapshot;
+    check(base?.head === parent);
+    const expected = new Map(base.leaves);
+    const tree = [];
+    for (const { path, bytes } of changes) {
+      const mode = expected.get(path)?.slice(0, 6) ?? "100644";
+      check(mode === "100644" || mode === "100755");
+      const hash = bytes ? await this.upload(bytes) : null;
+      if (hash) expected.set(path, mode + hash);
+      else check(expected.delete(path));
+      tree.push({ path, mode, type: "blob", sha: hash });
+    }
+    const root = sha((await this.request("/git/trees", "POST", { base_tree: base.root, tree })).sha);
+    const result = await this.request("/git/commits", "POST", { message, tree: root, parents: [parent] });
+    check(result.parents.length === 1 && result.parents[0].sha === parent);
+    const candidate = await this.listing(sha(result.sha));
+    check(candidate.root === root && expected.size === candidate.leaves.size);
+    for (const [path, value] of expected) check(candidate.leaves.get(path) === value);
+    return candidate.head;
+  }
+
+  async publish(commit: string) {
+    await this.identity();
+    const result = await this.request("/git/refs/heads/main", "PATCH", { sha: sha(commit), force: false });
+    if (!result) return false;
+    check(result.ref === "refs/heads/main" && result.object.sha === commit);
+    return true;
+  }
+
+  async contains(head: string, commit: string) {
+    if (head === commit) return true;
+    const comparison = await this.request(`/compare/${sha(commit)}...${sha(head)}?per_page=1`);
+    check(comparison.base_commit.sha === commit && ["ahead", "behind", "diverged", "identical"].includes(comparison.status));
+    return sha(comparison.merge_base_commit.sha) === commit;
+  }
+}

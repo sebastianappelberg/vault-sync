@@ -62,7 +62,7 @@ export function device(input: Snapshot, clock = new Schedule(), shared?: Git) {
   };
   return {
     clock, git, vault, store, options, ports,
-    run: (approvals?: Approval[]) => reconcile(ports, { ...options, approvals }),
+    run: (approvals?: Approval[]) => reconcile(ports, { ...options, approvals, onConflict: () => {} }),
     async preview(approvals?: Approval[]) {
       const remote = tree(git);
       const { tracked } = store.inspect();
