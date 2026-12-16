@@ -178,7 +178,7 @@ function host(limitMB: number, files = new MemoryFiles()) {
       const m = new Map<string, string>();
       return { setSecret: (k, v) => void m.set(k, v), getSecret: (k) => m.get(k) ?? null, listSecrets: () => [...m.keys()] };
     })(),
-    scratchDir: ".obsidian/plugins/vault-sync/diagnostics",
+    scratchDir: ".obsidian/plugins/forge-vault-sync/diagnostics",
     environment: { Platform: "test" },
     protocolRegistered: true,
     now: () => (t += 10),
@@ -229,7 +229,7 @@ describe("diagnostics", () => {
     expect(text).toContain("Largest upload that worked: 2 MB");
     expect(text).toContain("Out of memory");
     expect(text).toContain("Test releases left on GitHub");
-    expect(text).toMatch(/o\/test: draft "Vault Sync diagnostics \(safe to delete\)" tagged vault-sync-diagnostics-\S+ \(release 100\)/);
+    expect(text).toMatch(/o\/test: draft "Forge Vault Sync diagnostics \(safe to delete\)" tagged forge-vault-sync-diagnostics-\S+ \(release 100\)/);
     expect(text).not.toContain("FAKE_TOKEN_123");
   });
 
@@ -296,7 +296,7 @@ describe("redact", async () => {
 
 describe("draft releases left on GitHub", () => {
   const options = { owner: "o", repo: "test", token: "FAKE_TOKEN_123", sizesMB: [1] };
-  const draftsPath = ".obsidian/plugins/vault-sync/diagnostics/drafts.json";
+  const draftsPath = ".obsidian/plugins/forge-vault-sync/diagnostics/drafts.json";
 
   it("lists a draft whose creation answer was lost, without its id", async () => {
     const { h, gh } = host(10);
@@ -405,7 +405,7 @@ describe("draft releases left on GitHub", () => {
     await new DiagnosticsRunner(h).run(options);
     await new DiagnosticsRunner(h).run(options);
     expect(tags).toHaveLength(2);
-    expect(tags[0]).toMatch(/^vault-sync-diagnostics-1000-[0-9a-f]{12}$/);
+    expect(tags[0]).toMatch(/^forge-vault-sync-diagnostics-1000-[0-9a-f]{12}$/);
     expect(tags[1]).not.toBe(tags[0]);
   });
 
@@ -496,7 +496,7 @@ describe("diagnostics reports and records, fourth review", () => {
 
   it("describes a secret mismatch without quoting the value", async () => {
     const { h } = host(10);
-    h.secrets = { setSecret: () => {}, getSecret: () => "someone-elses-secret", listSecrets: () => ["vault-sync-diagnostics"] };
+    h.secrets = { setSecret: () => {}, getSecret: () => "someone-elses-secret", listSecrets: () => ["forge-vault-sync-diagnostics"] };
     const report = await new DiagnosticsRunner(h).run(options);
     const check = report.checks.find((c) => c.name === "set, get and list a secret")!;
     expect(check).toMatchObject({ ok: false, detail: "read back a different value" });

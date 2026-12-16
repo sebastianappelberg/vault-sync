@@ -4,14 +4,14 @@ This takes about 10 minutes per device. Do it on the Android tablet first. A com
 
 ## Once: a throwaway test repository
 
-1. On GitHub, create a new **private** repository, for example `vault-sync-test`. Tick **Add a README**. Don't use your vault's repository.
+1. On GitHub, create a new **private** repository, for example `forge-vault-sync-test`. Tick **Add a README**. Don't use your vault's repository.
 
 ## On the device
 
 2. **Install BRAT.** Go to Settings → Community plugins → turn off Restricted mode if asked → Browse → search for "BRAT" → Install → Enable.
-3. **Add Vault Sync.** Run the command palette → **BRAT: Add a beta plugin for testing** → enter the plugin repository (`owner/vault-sync`) → Add. Then enable **Vault Sync** under Community plugins.
-4. **Open Diagnostics.** Go to Settings → Vault Sync → Diagnostics → **Open**, or use the command palette → **Vault Sync: Run diagnostics**.
-5. Enter the **test repository** as `owner/vault-sync-test`.
+3. **Add Forge Vault Sync.** Run the command palette → **BRAT: Add a beta plugin for testing** → enter the plugin repository (`owner/vault-sync`) → Add. Then enable **Forge Vault Sync** under Community plugins.
+4. **Open Diagnostics.** Go to Settings → Forge Vault Sync → Diagnostics → **Open**, or use the command palette → **Forge Vault Sync: Run diagnostics**.
+5. Enter the **test repository** as `owner/forge-vault-sync-test`.
 6. Tap **Create test key**. GitHub's new-key page opens. **Before changing anything**, note what is already filled in: the name, the 7-day expiry, and **Contents: Read and write** under Repository permissions.
    - Under **Repository access**, choose **Only select repositories** and pick the test repository.
    - Tap **Generate token**, copy the key, go back to Obsidian and paste it into **Test key**.
@@ -22,7 +22,7 @@ This takes about 10 minutes per device. Do it on the Android tablet first. A com
 
 ## Afterwards
 
-10. Diagnostics never deletes anything on GitHub. It lists the draft releases it made under **Test releases to delete on GitHub**. Open the test repository's **Releases** page, delete each draft named "Vault Sync diagnostics (safe to delete)", then tap **Forget it**, which only clears the list. (Deleting the whole test repository does the same.)
+10. Diagnostics never deletes anything on GitHub. It lists the draft releases it made under **Test releases to delete on GitHub**. Open the test repository's **Releases** page, delete each draft named "Forge Vault Sync diagnostics (safe to delete)", then tap **Forget it**, which only clears the list. (Deleting the whole test repository does the same.)
 11. Delete the test key on GitHub, or let it expire after 7 days.
 
 The report contains no key, only the device type, the Obsidian version, the results and timings.

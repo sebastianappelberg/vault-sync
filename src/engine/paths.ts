@@ -26,7 +26,7 @@ export function note(path: string, rules: PathRules): boolean {
   if (!rules.syncConfig) return false;
   const [, child, plugin] = parts;
   if (!child) return true;
-  if (matches(child, "plugins") && plugin && matches(plugin, "vault-sync")) return false;
+  if (matches(child, "plugins") && plugin && matches(plugin, "forge-vault-sync")) return false;
   const workspace = /^workspace.*\.json$/i;
   return !workspace.test(child) && !workspace.test(rules.pathKey(child));
 }

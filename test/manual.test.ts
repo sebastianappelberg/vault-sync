@@ -344,7 +344,7 @@ test("missing journal requires explicit reset of the verified generation", async
   const a = await device(await server());
   const old = connection(a.app)!;
   await new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open("vault-sync-v1");
+    const request = indexedDB.open("forge-vault-sync-v1");
     request.onsuccess = () => {
       const db = request.result;
       const tx = db.transaction("journal", "readwrite");
@@ -388,7 +388,7 @@ test("desktop link swaps at open cannot leak bytes or redirect creates or replac
     // The injected link now occupies the private staging name. The
     // failed exclusive open must not clean up a file it never owned.
     const [stage] = await fs.readdir(root);
-    expect(stage).toMatch(/^\.vault-sync-/);
+    expect(stage).toMatch(/^\.forge-vault-sync-/);
     expect(await fs.readlink(join(root, stage!))).toBe(outside);
     await fs.unlink(join(root, stage!));
     const normal = new Notes(host as unknown as Vault, fs);

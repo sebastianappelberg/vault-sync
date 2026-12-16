@@ -75,7 +75,7 @@ describe("independent content oracle", () => {
 
   it("keeps protected files private and drops disabled config bases", () => {
     const local = files({ ".Git/x": "1", ".Trash/y": "2", ".LIBRARY/index.json": "3",
-      ".obsidian/plugins/Vault-Sync/x": "4", ".obsidian/workspace-mobile.json": "5", ".obsidian/a": "6" });
+      ".obsidian/plugins/Forge-Vault-Sync/x": "4", ".obsidian/workspace-mobile.json": "5", ".obsidian/a": "6" });
     const off = expected(fixture({ local, bases: local }));
     expect(off.bases.size).toBe(0);
     expect(off.remote.size).toBe(0);

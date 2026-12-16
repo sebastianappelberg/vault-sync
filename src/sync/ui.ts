@@ -119,7 +119,7 @@ export async function syncNow(plugin: VaultSyncPlugin) {
   if (!lines.size && status === "Notes synced.") new Notice(status);
   else {
     const modal = new Modal(plugin.app);
-    modal.setTitle("Vault Sync");
+    modal.setTitle("Forge Vault Sync");
     for (const text of [status, ...lines]) modal.contentEl.createEl("p", { text });
     modal.open();
   }

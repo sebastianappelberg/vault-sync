@@ -34,7 +34,7 @@ export function excluded(path: string, config = false) {
   const p = vaultKey(path, true).toLowerCase();
   return /^(\.library|\.git|\.trash)(\/|$)/.test(p) ||
     (!config && /^\.obsidian(\/|$)/.test(p)) ||
-    /^\.obsidian\/(workspace[^/]*\.json$|plugins\/vault-sync(\/|$))/.test(p) ||
+    /^\.obsidian\/(workspace[^/]*\.json$|plugins\/forge-vault-sync(\/|$))/.test(p) ||
     /\.(pdf|epub)$/.test(p);
 }
 

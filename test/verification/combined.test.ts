@@ -138,7 +138,7 @@ it("drops config bases while awaiting approval and restores config from main", a
 
 it("syncs only annotations between devices without touching books, config aliases or the index", async () => {
   const protectedFiles = files({ "a.pdf.": "pdf", "a.epub ": "epub", ".obsidian/workspace.json.": "private",
-    "b.pdf": "real pdf", "b.epub": "real epub", ".obsidian/plugins/vault-sync/data.json": "secret" });
+    "b.pdf": "real pdf", "b.epub": "real epub", ".obsidian/plugins/forge-vault-sync/data.json": "secret" });
   const input = fixture({ ignoresCase: true, config: true, local: new Map(protectedFiles).set("note.md", bytes("first")),
     remote: files({ ".library/index.json": "index", ".obsidian/workspace.json.": "other" }) });
   const pc = device(input);

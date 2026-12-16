@@ -5,7 +5,7 @@ import { parseSizes } from "../settings";
 import type VaultSyncPlugin from "../main";
 import { describeDraft, formatReport } from "./runner";
 
-export const PROTOCOL_ACTION = "vault-sync-diagnostics";
+export const PROTOCOL_ACTION = "forge-vault-sync-diagnostics";
 
 export class DiagnosticsModal extends Modal {
   private token = "";
@@ -25,8 +25,8 @@ export class DiagnosticsModal extends Modal {
 
   override onOpen(): void {
     const { contentEl } = this;
-    contentEl.addClass("vault-sync-diagnostics");
-    this.titleEl.setText("Vault Sync diagnostics");
+    contentEl.addClass("forge-vault-sync-diagnostics");
+    this.titleEl.setText("Forge Vault Sync diagnostics");
     contentEl.createEl("p", {
       text:
         "Tests what this device can do, using a throwaway GitHub repository (not your vault). " +
@@ -40,7 +40,7 @@ export class DiagnosticsModal extends Modal {
       .setDesc("owner/name of an empty private repository made for this test.")
       .addText((t) =>
         t
-          .setPlaceholder("owner/vault-sync-test")
+          .setPlaceholder("owner/forge-vault-sync-test")
           .setValue(settings.diagnosticsRepo)
           .onChange(async (v) => {
             settings.diagnosticsRepo = v.trim();
@@ -59,8 +59,8 @@ export class DiagnosticsModal extends Modal {
           const repo = parseRepository(settings.diagnosticsRepo);
           window.open(
             keyTemplateUrl({
-              name: "Vault Sync diagnostics",
-              description: `Throwaway key for Vault Sync diagnostics. Under Repository access choose Only select repositories and pick ${repo?.repo ?? "the test repository"}.`,
+              name: "Forge Vault Sync diagnostics",
+              description: `Throwaway key for Forge Vault Sync diagnostics. Under Repository access choose Only select repositories and pick ${repo?.repo ?? "the test repository"}.`,
               ...(repo ? { owner: repo.owner } : {}),
               expiresIn: 7,
               permissions: { contents: "write" },
@@ -93,7 +93,7 @@ export class DiagnosticsModal extends Modal {
         .setCta()
         .onClick(() => this.run());
     });
-    this.status = contentEl.createEl("p", { cls: "vault-sync-status" });
+    this.status = contentEl.createEl("p", { cls: "forge-vault-sync-status" });
     this.leftoverSetting = new Setting(contentEl)
       .setName("Test releases to delete on GitHub")
       .addButton((b) =>
@@ -107,7 +107,7 @@ export class DiagnosticsModal extends Modal {
     linkPara.appendText("After the run, tap this link to test the obsidian:// handler: ");
     linkPara.createEl("a", { text: "open test link", href: link });
 
-    this.output = contentEl.createEl("textarea", { cls: "vault-sync-report" });
+    this.output = contentEl.createEl("textarea", { cls: "forge-vault-sync-report" });
     this.output.readOnly = true;
     new Setting(contentEl)
       .addButton((b) => b.setButtonText("Copy report").onClick(() => void this.copy()))
@@ -132,7 +132,7 @@ export class DiagnosticsModal extends Modal {
     this.leftoverSetting?.settingEl.toggle(!session.busy && session.hasDrafts);
     if (this.leftoverSetting) {
       const list = session.draftsUnreadable
-        ? `The list of test releases ${session.draftsUnreadable}. Delete every "Vault Sync diagnostics" draft in the test repository's Releases page, then tap Forget it.`
+        ? `The list of test releases ${session.draftsUnreadable}. Delete every "Forge Vault Sync diagnostics" draft in the test repository's Releases page, then tap Forget it.`
         : session.drafts.map(describeDraft).join("\n");
       this.leftoverSetting.setDesc(
         `${list}\nDelete these on the test repository's Releases page, then tap Forget it. Forget it only clears this list; it deletes nothing on GitHub.`,
@@ -162,7 +162,7 @@ export class DiagnosticsModal extends Modal {
 
   private async saveNote(): Promise<void> {
     if (!this.output?.value) return;
-    const path = `Vault Sync diagnostics ${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;
+    const path = `Forge Vault Sync diagnostics ${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;
     await this.app.vault.create(path, this.output.value);
     new Notice(`Saved ${path}`);
   }

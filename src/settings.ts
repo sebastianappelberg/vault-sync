@@ -18,4 +18,4 @@ export function parseSizes(text: string): number[] {
 }
 
 /** Secret ids for app.secretStorage (lowercase letters, digits and dashes). */
-export const SECRET_IDS = { syncKey: "vault-sync-notes-key", diagnosticsKey: "vault-sync-diagnostics-key" } as const;
+export const SECRET_IDS = { syncKey: "forge-vault-sync-notes-key", diagnosticsKey: "forge-vault-sync-diagnostics-key" } as const;

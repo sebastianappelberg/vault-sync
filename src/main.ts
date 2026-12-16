@@ -48,7 +48,7 @@ export default class VaultSyncPlugin extends Plugin {
       });
       this.protocolRegistered = true;
     } catch (error) {
-      console.error("Vault Sync: couldn't register the obsidian:// handler", error);
+      console.error("Forge Vault Sync: couldn't register the obsidian:// handler", error);
     }
 
     this.addSettingTab(new VaultSyncSettingTab(this.app, this));

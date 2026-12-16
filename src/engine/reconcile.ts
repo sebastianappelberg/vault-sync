@@ -319,7 +319,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     const removed = work.remote.filter(c => !c.bytes).length;
     const added = work.remote.filter(c => c.bytes && !existing.has(c.path)).length;
     const updated = work.remote.length - removed - added;
-    const message = `Vault Sync from ${options.device}: ${updated} updated, ${added} added, ${removed} deleted\n\n`
+    const message = `Forge Vault Sync from ${options.device}: ${updated} updated, ${added} added, ${removed} deleted\n\n`
       + work.remote.map(c => c.path).join("\n");
     const commit = await git.prepare(remote.head, work.remote, message);
     const pending = {

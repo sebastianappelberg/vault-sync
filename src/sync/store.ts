@@ -13,7 +13,7 @@ export interface Connection {
   id: number;
   generation: string;
 }
-const slot = "vault-sync:connection-v1";
+const slot = "forge-vault-sync:connection-v1";
 type Local = Pick<App, "loadLocalStorage" | "saveLocalStorage">;
 
 export function connection(app: Local): Connection | null {
@@ -38,7 +38,7 @@ export class Journal implements Store {
 
   private async transaction(state?: State): Promise<State> {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const open = indexedDB.open("vault-sync-v1", 1);
+      const open = indexedDB.open("forge-vault-sync-v1", 1);
       open.onupgradeneeded = () => open.result.createObjectStore("journal");
       open.onerror = () => reject(open.error);
       open.onsuccess = () => resolve(open.result);

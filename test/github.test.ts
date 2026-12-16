@@ -6,7 +6,7 @@ describe("key template URL", () => {
   it("pre-fills name, owner, expiry and Contents: read and write", () => {
     const url = new URL(syncKeyUrl("someone", "notes", "Tablet"));
     expect(url.origin + url.pathname).toBe("https://github.com/settings/personal-access-tokens/new");
-    expect(url.searchParams.get("name")).toBe("Vault Sync Tablet");
+    expect(url.searchParams.get("name")).toBe("Forge Vault Sync Tablet");
     expect(url.searchParams.get("target_name")).toBe("someone");
     expect(url.searchParams.get("expires_in")).toBe("366");
     expect(url.searchParams.get("contents")).toBe("write");

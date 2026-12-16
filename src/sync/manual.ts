@@ -13,7 +13,7 @@ export class Manual {
     if (this.busy) throw new SyncError("Sync already running.");
     this.busy = true;
     try {
-      await navigator.locks.request("vault-sync-manual", { ifAvailable: true }, async lock => {
+      await navigator.locks.request("forge-vault-sync-manual", { ifAvailable: true }, async lock => {
         if (!lock) throw new SyncError("Sync already running.");
         await task();
       });
@@ -45,7 +45,7 @@ export class Manual {
   async run(vault: Vault, key: string, device: string, report: (outcome: Outcome) => void,
     approve: (repository: string, changes: Approval[]) => Promise<boolean>) {
     const target = connection(this.app);
-    if (!target || !key) throw new SyncError("Open Vault Sync settings to connect a repository and enter your sync key.");
+    if (!target || !key) throw new SyncError("Open Forge Vault Sync settings to connect a repository and enter your sync key.");
     const git = await GitHub.connect(this.http, target.name, key, target.id);
     const store = new Journal(target);
     const date = new Date().toISOString().slice(0, 10);

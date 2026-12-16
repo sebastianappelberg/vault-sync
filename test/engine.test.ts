@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { blobSha, plan } from "../src/engine";
+import { note } from "../src/engine/paths";
 import type { Snapshot } from "../src/engine";
 import { bytes, copy, file, Fixture, options } from "./engineFixture";
 
@@ -67,7 +69,7 @@ describe("note reconciliation", () => {
   it("syncs annotations independently and ignores protected paths", async () => {
     const f = new Fixture();
     const protectedPaths = [".LiBrArY/index.json", ".GiT/config", ".Trash/x", ".obsidian/workspace-mobile.json",
-      ".OBSIDIAN/Plugins/Vault-Sync/x", "book.PDF", "book.epub", "../x", "/x", "bad\\name"];
+      ".OBSIDIAN/Plugins/Forge-Vault-Sync/x", "book.PDF", "book.epub", "../x", "/x", "bad\\name"];
     f.local = [...protectedPaths.map(p => file(p, "untouched")), file("book.md", "annotation")];
     await f.run({ syncConfig: true });
     expect(f.remote.entries.map(e => e.path)).toEqual(["book.md"]);
@@ -511,7 +513,7 @@ describe("exclusions during planning and recovery", () => {
   it("protects vault-equivalent reserved spellings on both sides before fetching blobs", async () => {
     const f = new Fixture();
     f.ports.vault.pathKey = path => path.toUpperCase();
-    const plugin = ".obsidian/plugins/vault-ſync/data.json";
+    const plugin = ".obsidian/plugins/forge-vault-ſync/data.json";
     const library = ".lıbrary/index.json";
     f.local = [file(plugin, "device state"), file(".obsidian/workſpace-mobile.json", "layout")];
     await f.setRemote(library, "index");
@@ -799,5 +801,12 @@ describe("one-to-one oversized move allocation", () => {
       ],
     });
     expect(work.remote.map(c => c.path)).toEqual(["candidate-b", "destination", "unchanged"]);
+  });
+
+  it("excludes the plugin folder matching manifest.json id", () => {
+    const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8")) as { id: string };
+    const pluginPath = `.obsidian/plugins/${manifest.id}/data.json`;
+    expect(note(pluginPath, { syncConfig: true, visibleOnly: false, pathKey: p => p })).toBe(false);
+    expect(note(pluginPath.toUpperCase(), { syncConfig: true, visibleOnly: false, pathKey: p => p.toUpperCase() })).toBe(false);
   });
 });

@@ -37,8 +37,8 @@ export function keyTemplateUrl(t: KeyTemplate): string {
 /** The key a device needs to sync one vault repository. */
 export function syncKeyUrl(owner: string, repo: string, device: string): string {
   return keyTemplateUrl({
-    name: `Vault Sync ${device}`.slice(0, 40),
-    description: `Vault Sync for ${owner}/${repo}. Under Repository access, choose Only select repositories and pick ${repo}.`,
+    name: `Forge Vault Sync ${device}`.slice(0, 40),
+    description: `Forge Vault Sync for ${owner}/${repo}. Under Repository access, choose Only select repositories and pick ${repo}.`,
     owner,
     expiresIn: 366,
     permissions: { contents: "write" },

@@ -169,7 +169,7 @@ export class Notes implements Vault {
   // Never open the destination for writing, even with exclusive creation.
   private async publish(path: string, bytes: Uint8Array) {
     const disk = this.disk!;
-    const temp = this.absolute(".vault-sync-" + crypto.randomUUID());
+    const temp = this.absolute(".forge-vault-sync-" + crypto.randomUUID());
     try {
       const file = await disk.open(temp, "wx", 0o600);
       let identity: Identity | undefined;

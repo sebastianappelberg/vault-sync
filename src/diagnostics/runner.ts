@@ -109,7 +109,7 @@ const PROGRESS_FILE = "progress.json";
  * answer can't leave one unlisted. Progress saves never rewrite it.
  */
 const DRAFTS_FILE = "drafts.json";
-const DRAFT_NAME = "Vault Sync diagnostics (safe to delete)";
+const DRAFT_NAME = "Forge Vault Sync diagnostics (safe to delete)";
 
 /** Deterministic test bytes, so a download can be checked against what was uploaded. */
 export function testData(bytes: number, seed: number): Uint8Array {
@@ -409,7 +409,7 @@ export class DiagnosticsRunner {
       return;
     }
     try {
-      const id = "vault-sync-diagnostics";
+      const id = "forge-vault-sync-diagnostics";
       const value = `check-${this.host.now()}`;
       secrets.setSecret(id, value);
       const back = secrets.getSecret(id);
@@ -521,7 +521,7 @@ export class DiagnosticsRunner {
 
     // A tag unique to this run, listed on disk before the request: if the answer
     // is lost, the list still tells the owner which draft to look for on GitHub.
-    const tag = `vault-sync-diagnostics-${this.host.now()}-${runId()}`;
+    const tag = `forge-vault-sync-diagnostics-${this.host.now()}-${runId()}`;
     await this.mark("create draft release");
     if (!(await this.saveDrafts([...earlier, { owner, repo, tag }]))) {
       this.add(s, "create a draft release", false, "not created: couldn't list it on this device first, and without that a lost answer could leave it on GitHub unnoticed");
@@ -804,7 +804,7 @@ export class DiagnosticsRunner {
 
 export function formatReport(report: DiagnosticsReport, protocolReceived: string | null): string {
   const lines: string[] = [];
-  lines.push(`## Vault Sync diagnostics`);
+  lines.push(`## Forge Vault Sync diagnostics`);
   lines.push("");
   lines.push(`Run at ${report.startedAt}`);
   lines.push("");
