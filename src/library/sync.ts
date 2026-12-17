@@ -22,7 +22,7 @@ export interface LibraryReview {
 }
 export interface Library {
   selection: Selection;
-  vault: Pick<Notes, "root" | "inventory" | "libraryBytes" | "absent" | "createLibrary" | "mobile" | "stage" | "stageDesktop" | "staged" | "localHash">;
+  vault: Pick<Notes, "canPublish" | "publishBook" | "root" | "inventory" | "libraryBytes" | "absent" | "createLibrary" | "mobile" | "stage" | "stageDesktop" | "staged" | "localHash">;
   progress(message: string): void;
   pending(message: string): void;
   review?(change: LibraryReview): Promise<boolean>;
@@ -141,6 +141,18 @@ export async function syncLibrary(git: Git, assets: Assets, state: State, save: 
         const cache = new Chunks(target, vault.root, path, remote, await assets.verify(remote));
         const transfer = (append: (chunk: ArrayBuffer) => Promise<void>) =>
           assets.download(remote, true, append, cache);
+        if (book.test(path) && vault.canPublish(path)) {
+          await vault.publishBook(path, remote.size, remote.sha256, transfer, async () => {
+            if ((await git.tree()).head !== tree.head) throw new SyncError("Library changed. Retry sync.");
+            writes.set(path, remote.sha256);
+            protectedWrites.set(path, remote.sha256);
+            state = { ...state, libraryWrites: [...writes], libraryProtected: [...protectedWrites] };
+            await save(state);
+          });
+          await settleDownload(path, remote.sha256);
+          await cache.clear();
+          continue;
+        }
         if (!vault.mobile || remote.size > LIMIT) {
           let temp = stages.get(cache.binding);
           const verify = async (file: string) => {
@@ -161,8 +173,7 @@ export async function syncLibrary(git: Git, assets: Assets, state: State, save: 
               " independently before placement. Preserve any changed copy.");
             continue;
           }
-          // Node cannot conditionally link or unlink a checked staging
-          // inode. Leave even root files for manual placement.
+          // A named stage can be swapped. Never link or unlink it by path.
           if (!stagedCopy(path, remote.sha256)) {
             placements.push([path, remote.sha256]);
             state = { ...state, libraryPlacements: placements };

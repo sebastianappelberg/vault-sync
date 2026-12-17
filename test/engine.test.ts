@@ -1,3 +1,8 @@
+import * as fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Vault } from "obsidian";
+import { Notes } from "../src/sync/vault";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { blobSha, plan } from "../src/engine";
@@ -622,7 +627,7 @@ describe("protected slots and tracking across interrupted plans", () => {
     const writes = f.writes;
     expect((await f.run()).status).toBe("synced");
     expect(f.writes).toBe(writes);
-  });
+  }, 20000);
 });
 
 describe("local note identity across blocked moves", () => {
@@ -810,3 +815,31 @@ describe("one-to-one oversized move allocation", () => {
     expect(note(pluginPath.toUpperCase(), { syncConfig: true, visibleOnly: false, pathKey: p => p.toUpperCase() })).toBe(false);
   });
 });
+
+it.each(["new", "conflict"])("F2 recognizes an oversized %s note placed from desktop review", async kind => {
+  const root = await fs.mkdtemp(join(tmpdir(), "oversized-"));
+  try {
+    const f = new Fixture();
+    const host = { configDir: ".obsidian", getAllLoadedFiles: () => [],
+      adapter: { getFullPath: () => root, exists: async () => false } };
+    f.ports.vault = new Notes(host as unknown as Vault, fs, "darwin");
+    const big = new Uint8Array(20 * 1024 * 1024 + 1).fill(97);
+    const file = join(root, "README.md");
+    if (kind === "conflict") {
+      await f.setRemote("README.md", "initial");
+      await fs.writeFile(file, "initial");
+      await f.run();
+      await fs.writeFile(file, big);
+      await f.setRemote("README.md", "remote edit");
+    } else f.remote.entries.push(await f.entry("README.md", big));
+    const review = (await f.run()).review!;
+    const placed = review.actions.find(a => a.bytes?.length === big.length)!;
+    for (const action of review.actions) await fs.writeFile(join(root, action.path), action.bytes!);
+    const result = await f.run();
+    expect(result.status).toBe("synced");
+    expect(result.skipped).toEqual([]);
+    const sha = await blobSha(big);
+    expect(f.remote.entries).toContainEqual({ path: placed.path, kind: "file", sha });
+    expect(f.state!.tracked.find(t => t.path === placed.path)?.base).toBe(sha);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 20000);

@@ -2,17 +2,25 @@ import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Vault as Host } from "obsidian";
-import type { LocalAction, LocalEntry, Tracked, Vault } from "../engine";
-import { same } from "../engine/content";
+import type { LocalAction, LocalEntry, State, Tracked, Vault } from "../engine";
+import { blobSha, same } from "../engine/content";
 import { note, parents } from "../engine/paths";
 import { SyncError } from "./error";
+
+declare function require(module: "child_process"): {
+  spawn(command: string, args: string[], options: { env: Record<string, string>; stdio: (number | "ignore")[] }): {
+    once(event: "error", callback: (error: Error) => void): void;
+    once(event: "close", callback: (code: number | null) => void): void;
+  };
+};
+declare function require(module: "fs"): { constants: { O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number } };
+declare function require(module: "process"): { platform: string };
 
 type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "configDir">;
 interface Identity { dev: bigint; ino: bigint; isFile(): boolean; isSymbolicLink(): boolean; nlink: bigint }
 interface Disk {
-  link(source: string, target: string): Promise<void>;
-  unlink(path: string): Promise<void>;
-  open(path: string, flags: string, mode?: number): Promise<{
+  open(path: string, flags: string | number, mode?: number): Promise<{
+    fd: number;
     stat(opts: { bigint: true }): Promise<Identity>;
     read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
     readFile(): Promise<Uint8Array>;
@@ -42,7 +50,8 @@ export class Notes implements Vault {
   readonly root: string;
   readonly buffered = true;
   readonly visibleOnly = true;
-  constructor(private host: Files, private disk: Disk | null) {
+  constructor(private host: Files, private disk: Disk | null,
+    private platform = disk ? require("process").platform : "android") {
     this.root = (host.adapter as Files["adapter"] & { getFullPath(p: string): string }).getFullPath("");
     if (!this.root) throw incomplete();
     if (host.configDir !== ".obsidian") throw new SyncError("Use the default .obsidian configuration folder.");
@@ -82,11 +91,22 @@ export class Notes implements Vault {
     }
   }
 
+  manualPull({ path, expected, bytes }: LocalAction) {
+    if (!this.disk) return false;
+    if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
+    return !bytes || !!expected || !this.canPublish(path);
+  }
+
+  canPublish(path: string) {
+    return !!this.disk && this.platform === "linux" && !path.includes("/") && safe(path) && !path.startsWith(".");
+  }
+
   private desktopGuard(path: string, expected: Uint8Array | null) {
-    // The open vault root is fixed. Node provides exclusive leaf creation
-    // there, but no portable directory-relative create or conditional replace.
+    // Only the open vault root is fixed.
     if (this.disk && (expected || path.includes("/")))
       throw new SyncError(`Pending desktop pull of ${path}. Save your version under a separate name, then copy the GitHub version here manually and retry. Desktop cannot safely replace files or create through subfolders.`);
+    if (this.disk && this.platform !== "linux")
+      throw new SyncError(`Pending desktop pull of ${path}. Automatic root creation requires Linux. Copy the GitHub version to an empty name manually and retry.`);
   }
 
   private async list(dir: string): Promise<Item[]> {
@@ -174,15 +194,6 @@ export class Notes implements Vault {
     return temp;
   }
 
-  private async syncRoot() {
-    // Windows cannot open directories with fs.open. Journal evidence
-    // remains active on every platform, including after directory sync.
-    if (!/^(?:[a-z]:|\\)/i.test(this.root)) {
-      const dir = await this.disk!.open(this.root, "r");
-      try { await dir.sync(); } finally { await dir.close(); }
-    }
-  }
-
   // Android exposes no conditional rename. Stage outside the synced namespace.
   // Replay durable chunks into a new file, leaving any interrupted output alone.
   async stage(size: number, transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
@@ -210,21 +221,35 @@ export class Notes implements Vault {
     return (await this.host.adapter.stat(path))?.size === size;
   }
 
+  private async hashFile(file: Awaited<ReturnType<Disk["open"]>>, size: number) {
+    const buffer = new Uint8Array(1024 * 1024), hash = sha256.create();
+    let offset = 0;
+    for (;;) {
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+      if (offset > size) throw incomplete();
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    if (offset !== size) throw incomplete();
+    return bytesToHex(hash.digest());
+  }
+
+  async publishBook(path: string, size: number, hash: string,
+    transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
+    beforeLink: () => Promise<void>) {
+    if (!this.canPublish(path) || !/\.(pdf|epub)$/i.test(path)) throw incomplete();
+    await this.publish(path, async file => {
+      await transfer(chunk => file.writeFile(new Uint8Array(chunk)));
+      if (await this.hashFile(file, size) !== hash || !await this.absent(path)) throw incomplete();
+      await beforeLink();
+    });
+    if (await this.localHash(path, size) !== hash) throw incomplete();
+  }
+
   async localHash(path: string, size: number, git = false) {
     if (this.disk) {
-      return this.withFile(path, async file => {
-        const buffer = new Uint8Array(1024 * 1024), hash = sha256.create();
-        let offset = 0;
-        for (;;) {
-          const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
-          if (!bytesRead) break;
-          offset += bytesRead;
-          if (offset > size) throw incomplete();
-          hash.update(buffer.subarray(0, bytesRead));
-        }
-        if (offset !== size) throw incomplete();
-        return bytesToHex(hash.digest());
-      });
+      return this.withFile(path, file => this.hashFile(file, size));
     }
     // Only the local WebView resource handler. Never send credentials here.
     const url = new URL(this.host.adapter.getResourcePath(path));
@@ -247,7 +272,7 @@ export class Notes implements Vault {
     } finally { await reader.cancel(); }
   }
 
-  async scan(tracked: Tracked[] = []) {
+  async scan(tracked: Tracked[] = [], placements: State["notePlacements"] = []) {
     const entries: LocalEntry[] = [];
     const known = new Set(tracked.map(t => t.path));
     const large: Item[] = [];
@@ -275,8 +300,8 @@ export class Notes implements Vault {
     };
     await visit("");
     const seen = new Set(entries.map(e => e.path));
-    // Only missing tracked identities can turn oversized additions into
-    // notes. Keep the planner in charge of one-to-one move allocation.
+    // Check an offered oversized download even without a missing move
+    // source. A matching name alone must never admit a library attachment.
     const missing = new Set(tracked.filter(t => !seen.has(t.path))
       .map(t => t.localSha === undefined ? t.base : t.localSha).filter(Boolean));
     for (const { path, size } of large) {
@@ -285,11 +310,18 @@ export class Notes implements Vault {
         try { candidate = missing.has(await this.localHash(path, size, true)); }
         catch { throw new SyncError("Possible large note move. Reconcile from a computer before removing tracked notes."); }
       }
-      if (candidate) {
+      const offered = placements.filter(([p, sha]) => p === path && sha);
+      if (candidate || offered.length) {
         const bytes = await this.read(path);
         if (bytes.length !== size) throw incomplete();
-        entries.push({ path, kind: "file", bytes });
-      } else entries.push({ path, kind: "unmanaged" });
+        const sha = candidate ? null : await blobSha(bytes);
+        if (candidate || offered.some(([, hash]) => hash === sha)) {
+          entries.push({ path, kind: "file", bytes });
+          seen.add(path);
+          continue;
+        }
+      }
+      entries.push({ path, kind: "unmanaged" });
       seen.add(path);
     }
     // If a listing silently omitted a tracked file, never infer a deletion.
@@ -329,33 +361,35 @@ export class Notes implements Vault {
     }
   }
 
-  // Publication must be the last operation that can affect the contents.
-  // Never open the destination for writing, even with exclusive creation.
-  private async publish(path: string, bytes: Uint8Array) {
+  // Even a private named stage can be replaced by the same user between
+  // lstat and link/unlink. An unnamed inode needs no pathname cleanup.
+  private async publish(path: string, write: (file: Awaited<ReturnType<Disk["open"]>>) => Promise<void>) {
     const disk = this.disk!;
-    const temp = this.absolute(".forge-vault-sync-" + crypto.randomUUID());
     try {
-      const file = await disk.open(temp, "wx", 0o600);
-      let identity: Identity | undefined;
+      const { O_DIRECTORY, O_RDWR, O_NOFOLLOW } = require("fs").constants;
+      // Linux O_TMPFILE includes O_DIRECTORY. Node omits the high bit.
+      const file = await disk.open(this.root, 0o20000000 | O_DIRECTORY | O_RDWR | O_NOFOLLOW, 0o600);
       try {
-        try {
-          identity = await file.stat({ bigint: true });
-          await file.writeFile(bytes);
-          await file.sync();
-        } finally { await file.close(); }
-        const staged = await disk.lstat(temp, { bigint: true });
-        if (!staged.isFile() || staged.nlink !== 1n || !identity.ino ||
-            staged.dev !== identity.dev || staged.ino !== identity.ino) throw incomplete();
-        await disk.link(temp, this.absolute(path));
-      } finally {
-        if (identity?.ino) {
-          const left = await disk.lstat(temp, { bigint: true });
-          if (left.dev === identity.dev && left.ino === identity.ino) await disk.unlink(temp);
-        }
-      }
-      await this.syncRoot();
-    } catch {
-      throw new SyncError(`Desktop creation of ${path} could not be confirmed. Check for an occupied name, hard link and sync support, and hidden staging files. Review both versions before retrying.`);
+        const stat = await file.stat({ bigint: true });
+        if (!stat.isFile() || stat.nlink !== 0n) throw incomplete();
+        await write(file);
+        await file.sync();
+        // Node's link cannot dereference a proc fd. Pass the pinned inode
+        // as fd 3. -L follows only the source, -T treats the target literally.
+        // No shell, force, or further writes after publication.
+        await new Promise<void>((resolve, reject) => {
+          const child = require("child_process").spawn("/usr/bin/ln",
+            ["-LT", "--", "/proc/self/fd/3", this.absolute(path)],
+            { env: {}, stdio: ["ignore", "ignore", "ignore", file.fd] });
+          child.once("error", reject);
+          child.once("close", code => code === 0 ? resolve() : reject(new Error("Link failed")));
+        });
+      } finally { await file.close(); }
+      const dir = await disk.open(this.root, "r");
+      try { await dir.sync(); } finally { await dir.close(); }
+    } catch (error) {
+      if (error instanceof SyncError) throw error;
+      throw new SyncError(`Desktop creation of ${path} could not be confirmed. Check for an occupied name, Linux unnamed file and hard link support, /proc and /usr/bin/ln. Review both versions. For manual placement use Sync with manual pulls in settings.`);
     }
   }
 
@@ -376,7 +410,7 @@ export class Notes implements Vault {
       dir = part;
     }
     if (this.disk) {
-      await this.publish(path, next);
+      await this.publish(path, file => file.writeFile(next));
     } else if (!expected) {
       // Vault.createBinary rejects occupied slots, including conflict names.
       await this.host.createBinary(path, next.slice().buffer);

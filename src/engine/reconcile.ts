@@ -48,6 +48,10 @@ function confirmed(state: State, publication: Publication, rules: PathRules): St
   const after = publication.after.filter(t => note(t.path, rules));
   let next = update(state, after);
   const landed = new Map(after.map(t => [t.path, t.base]));
+  // A generated copy starts without an upstream blob. Once published,
+  // another placement after deletion is a stale download, not a new copy.
+  if (next.notePlacements) next.notePlacements = next.notePlacements.map(([path, sha, source]) =>
+    [path, sha, !source && sha && landed.get(path) === sha ? sha : source]);
   if (next.effects) next.effects = next.effects.map(effect => {
     const current = landed.get(effect.path);
     return current === undefined ? effect : { ...effect, current };
@@ -61,11 +65,30 @@ async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], re
   const entries = new Map(local.map(e => [e.path, e]));
   const upstream = new Map(remote.entries.filter(e => e.kind === "file").map(e => [e.path, e.sha]));
   let next = state;
-  for (const { path, current } of state.effects ?? []) {
+  const hashes = new Map<string, SHA>();
+  const bases = new Map(state.tracked.map(t => [t.path, t.base]));
+  const effects = new Map(state.effects?.map(e => [e.path, e.current]));
+  // Persist rollback evidence before the planner can adopt a manual
+  // placement as a base. Reserve only the exact bytes actually observed.
+  for (const [path, offered] of state.notePlacements ?? []) {
+    const entry = entries.get(path);
+    if (!offered || entry?.kind !== "file") continue;
+    if (!hashes.has(path)) hashes.set(path, await blobSha(entry.bytes));
+    if (hashes.get(path) !== offered) continue;
+    if (!bases.has(path)) {
+      next = update(next, [{ path, localSha: offered }]);
+      bases.set(path, undefined);
+    }
+    if (!effects.has(path) || (upstream.get(path) === offered && effects.get(path) !== offered)) {
+      next = remember(ports, next, path, offered);
+      effects.set(path, offered);
+    }
+  }
+  for (const { path, current } of next.effects ?? []) {
     const entry = entries.get(path);
     if (entry && entry.kind !== "file" && entry.kind !== "folder") continue;
     const bytes = entry?.kind === "file" ? entry.bytes : null;
-    const observed = bytes && await blobSha(bytes);
+    const observed = bytes && (hashes.get(path) ?? await blobSha(bytes));
     if (observed === current) continue;
     // Unfamiliar bytes may be a genuine edit or a torn write of any shape.
     // Preserve both possibilities. A grant cannot follow a changed snapshot.
@@ -75,6 +98,26 @@ async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], re
       a.head === head && a.expected === current && a.observed === observed && a.paths.includes(path));
     if (!approved) approvals.push({ direction: "rollback", head, observed, expected: current, paths: [path] });
     else if ((upstream.get(path) ?? null) === observed) next = remember(ports, next, path, observed);
+  }
+  // An exported snapshot can be placed long after main changed or deleted it.
+  // Never treat that exact old download as a fresh edit without review.
+  const checked = new Set<string>();
+  for (const [path, offered, source] of state.notePlacements ?? []) {
+    const entry = entries.get(path), expected = upstream.get(path) ?? null;
+    if (expected === source || expected === offered || checked.has(path)) continue;
+    if (offered === null) {
+      // The owner may have moved the previous file aside for a pull that
+      // main has since reverted. Don't propagate that gap as a deletion.
+      if (entry || bases.get(path) !== expected) continue;
+    } else {
+      if (entry?.kind !== "file" || bases.get(path) === offered) continue;
+      if (hashes.get(path) !== offered) continue;
+    }
+    checked.add(path);
+    const head = remote.head;
+    if (!options.approvals?.some(a => a.direction === "placement" && a.head === head &&
+        a.expected === expected && a.observed === offered && a.paths.includes(path)))
+      approvals.push({ direction: "placement", head, observed: offered, expected, paths: [path] });
   }
   if (next !== state) await ports.store.save(next);
   return { state: next, approvals };
@@ -162,7 +205,7 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
       next = archive(next, path, pending.afterHash, pending.action.bytes, "Intended write");
     }
     if (copy && expected) {
-      const local = await vault.scan(state.tracked);
+      const local = await vault.scan(state.tracked, state.notePlacements);
       if (holds(local, copy, expected)) {
         next = protect(ports, next, pending.action, pending.beforeHash);
         next = enqueue(next, { path, copy });
@@ -249,9 +292,10 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
   state = await deliver(ports, rules, outcome, state);
   state = await recover(ports, rules, state, outcome);
   if (state.pending) return outcome;
+  const scan = () => vault.scan(state.tracked, state.notePlacements);
   let refusals = 0;
   passes: for (let pass = 0; pass < 16; pass++) {
-    const local = await vault.scan(state.tracked);
+    const local = await scan();
     const remote = await git.tree();
     state = await restore(ports, rules, state, local, remote, outcome);
     const review = await reviewEffects(ports, state, local, remote, rules);
@@ -266,6 +310,53 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     const blobs = await verified(git, remote, local, state, rules);
     const work = await plan({ ...rules, local, remote, blobs, tracked: state.tracked });
     outcome.skipped = work.skipped;
+    const manual = !work.approvals.length && vault.manualPull
+      ? work.local.filter(action => vault.manualPull!(action)) : [];
+    if (manual.length) {
+      // Retain observations (including matching downloads) while other paths
+      // wait. Don't reserve a generated copy until it really exists.
+      const copies = new Set(work.conflicts.map(c => c.copy));
+      work.initial = work.initial.filter(t => !copies.has(t.path));
+      // Only publish independent local files, never a partial move, merge,
+      // generated copy or structural change. Replan after the normal journaled push.
+      const deleting = work.remote.some(c => !c.bytes);
+      const independent = new Set(work.remote.filter(c => !deleting && c.bytes &&
+        !work.local.some(a => a.path === c.path || a.copy === c.path) &&
+        holds(local, c.path, c.bytes)).map(c => c.path));
+      const automatic = work.local.filter(a => !manual.includes(a) && !copies.has(a.path) &&
+        !local.some(e => vault.pathKey(e.path) === vault.pathKey(a.path)));
+      if (!independent.size && !automatic.length) {
+        if ((await git.tree()).head !== remote.head || !current(local, [], await scan())) continue;
+        const placements = [...state.notePlacements ?? []];
+        const actions = [];
+        for (const action of work.local) {
+          const { path, expected, bytes } = action;
+          const source = remote.entries.find(e => e.path === path);
+          const incoming = source?.kind === "file" ? blobs.get(source.sha) : undefined;
+          const from = source?.kind === "file" ? source.sha : null;
+          if (expected) {
+            state = archive(state, path, await blobSha(expected), expected, "Before write");
+            if (!placements.some(([p, h, b]) => p === path && h === null && b === from))
+              placements.push([path, null, from]);
+          }
+          if (bytes) {
+            const sha = await blobSha(bytes);
+            state = archive(state, path, sha, bytes, "Intended write");
+            for (const offered of new Set([from ?? sha, sha])) {
+              if (!placements.some(([p, h, b]) => p === path && h === offered && b === from))
+                placements.push([path, offered, from]);
+            }
+          }
+          actions.push({ ...action, incoming });
+        }
+        await store.save({ ...state, tracked: work.initial, notePlacements: placements });
+        return { ...outcome, review: { head: remote.head, actions } };
+      }
+      work.local = automatic;
+      work.remote = work.remote.filter(c => independent.has(c.path));
+      work.published = work.published.filter(t => independent.has(t.path));
+      work.conflicts = [];
+    }
     if (!work.approvals.length) vault.preflight?.(work.local);
     if (JSON.stringify(state.tracked) !== JSON.stringify(work.initial)) {
       state = { ...state, tracked: work.initial };
@@ -274,7 +365,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     if (work.approvals.length) return { ...outcome, status: "approval", approvals: work.approvals };
     for (const action of work.local) {
       const { path, bytes, expected, copy } = action;
-      const covered = async () => !copy || !!expected && holds(await vault.scan(state.tracked), copy, expected);
+      const covered = async () => !copy || !!expected && holds(await scan(), copy, expected);
       const pending = {
         kind: "local" as const, action,
         beforeHash: expected && await blobSha(expected),
@@ -310,10 +401,10 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     }
     if (!work.remote.length) {
       if (work.local.length || (await git.tree()).head !== remote.head ||
-          !current(local, [], await vault.scan(state.tracked))) continue;
+          !current(local, [], await scan())) continue;
       return { ...outcome, status: "synced" };
     }
-    const fresh = async () => current(local, work.local, await vault.scan(state.tracked)) && (await git.tree()).head === remote.head;
+    const fresh = async () => current(local, work.local, await scan()) && (await git.tree()).head === remote.head;
     if (!await fresh()) continue;
     const existing = new Set(remote.entries.filter(e => e.kind === "file").map(e => e.path));
     const removed = work.remote.filter(c => !c.bytes).length;

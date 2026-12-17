@@ -12,11 +12,12 @@ export interface Vault {
   /** Keep an independent durable copy until publication on buffered filesystems. */
   buffered?: boolean;
   /** Reject unsupported operations before starting an intent or making copies. */
+  manualPull?(action: LocalAction): boolean;
   preflight?(actions: LocalAction[]): void;
   /** Pure normalized spelling, preserving filename structure and equal exactly for the same vault slot. */
   pathKey(path: string): string;
   /** Complete snapshot including folders and obstructions. Throw on incomplete scan. */
-  scan(tracked?: Tracked[]): Promise<LocalEntry[]>;
+  scan(tracked?: Tracked[], placements?: State["notePlacements"]): Promise<LocalEntry[]>;
   /** Atomic, durable, exact spelling including parents. Create missing parents.
    * False means stale (including wrong spelling or occupied slot), no change. */
   replace(path: string, expected: Uint8Array | null, next: Uint8Array | null): Promise<boolean>;
@@ -56,6 +57,7 @@ export type Pending =
   | (Publication & { kind: "push"; paths: string[] });
 export interface State {
   /** Multiple verified versions can await manual placement at one path. */
+  notePlacements?: [string, SHA | null, SHA | null][]; // path, offered bytes, upstream blob
   libraryPlacements?: [string, string][];
   /** Last buffered write per path, retained even after successful readback. */
   libraryProtected?: [string, string][];
@@ -79,7 +81,7 @@ export interface Store {
 }
 export interface Ports { vault: Vault; git: Git; store: Store }
 export interface BulkApproval { direction: "pull" | "push"; head: SHA; paths: string[] }
-export type Approval = BulkApproval | { direction: "rollback"; expected: SHA | null; observed: SHA | null; head: SHA; paths: string[] };
+export type Approval = BulkApproval | { direction: "rollback" | "placement"; expected: SHA | null; observed: SHA | null; head: SHA; paths: string[] };
 export interface Options {
   device: string;
   onConflict?(conflict: Conflict): void;
@@ -106,7 +108,12 @@ export interface Plan {
   skipped: string[];
   approvals: BulkApproval[]; // outstanding
 }
+export interface PullReview {
+  head: SHA;
+  actions: (LocalAction & { incoming?: Uint8Array })[];
+}
 export interface Outcome {
+  review?: PullReview;
   status: "synced" | "approval" | "retry";
   conflicts: Conflict[];
   skipped: string[];

@@ -1,11 +1,54 @@
 declare function require(module: "fs"): { promises: NonNullable<ConstructorParameters<typeof Notes>[1]> };
 import { Modal, Notice, Platform, Setting } from "obsidian";
 import type VaultSyncPlugin from "../main";
-import type { Approval } from "../engine";
+import type { Approval, PullReview } from "../engine";
 import { SyncError } from "./error";
 import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
+import { same } from "../engine/content";
 import { Notes } from "./vault";
+
+function versionView(modal: Modal, urls: string[], label: string, filename: string, bytes: Uint8Array) {
+  const section = modal.contentEl.createEl("details");
+  section.createEl("summary", { text: label });
+  section.ontoggle = () => {
+    if (!section.open || section.childElementCount > 1) return;
+    const url = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: "application/octet-stream" }));
+    urls.push(url);
+    const link = section.createEl("a", { text: "Download copy", href: url });
+    link.download = filename;
+    try {
+      const value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const preview = section.createEl("textarea");
+      preview.readOnly = true;
+      preview.rows = 10;
+      preview.value = value;
+      section.createEl("button", { text: "Select for copying" }).onclick = () => { preview.focus(); preview.select(); };
+    } catch { section.createEl("p", { text: "Binary version. Use the download link." }); }
+  };
+}
+
+function desktopReview(modal: Modal, review: PullReview) {
+  const urls: string[] = [];
+  modal.onClose = () => urls.forEach(url => URL.revokeObjectURL(url));
+  const content = modal.contentEl;
+  content.createEl("p", { text: "Snapshot of main " + review.head +
+    ". Save copies outside the vault. If either side changed, close and sync again for a fresh review." });
+  content.createEl("p", { text: "Back up the current files first. Place conflict copies before moving originals aside. " +
+    "Check folder spellings and links. Place each proposed download only at its empty listed path, then run Sync now. " +
+    "Downloads preserve exact bytes. Copying text may change line endings." });
+  for (const { path, expected, bytes, incoming, copy, kind } of review.actions) {
+    content.createEl("h4", { text: path });
+    if (copy) content.createEl("p", { text: "Preserve your device version at " + copy + " first." });
+    const show = (label: string, data: Uint8Array) =>
+      versionView(modal, urls, label + " · " + data.length + " bytes", "vault-" + crypto.randomUUID() + ".bin", data);
+    if (expected) show("Device at scan", expected);
+    if (incoming && !same(incoming, bytes)) show("GitHub original", incoming);
+    if (bytes) show(incoming ? same(incoming, bytes) ? "Place GitHub version" : "Place merged version" : "Place conflict copy", bytes);
+    else content.createEl("p", { text: kind === "removeEmptyFolder" ? "Move aside only if empty." :
+      "Pending removal. Move outside the vault only after checking for edits and saving a backup." });
+  }
+}
 
 // Read-only and available offline. Never replace the uncertain file from
 // this view. The owner can compare versions and save a separate copy.
@@ -23,23 +66,8 @@ async function recovery(plugin: VaultSyncPlugin, path?: string) {
       ? "Save each version you need separately. Compare the intended write with your device and GitHub before editing the original. Downloads preserve exact bytes."
       : "No recorded versions for this selection." });
     for (const version of versions) {
-      const section = modal.contentEl.createEl("details");
-      section.createEl("summary", { text: version.path + " · " + version.source + " · " + version.sha.slice(0, 12) });
-      section.ontoggle = () => {
-        if (!section.open || section.childElementCount > 1) return;
-        const url = URL.createObjectURL(new Blob([version.bytes.slice().buffer], { type: "application/octet-stream" }));
-        urls.push(url);
-        const link = section.createEl("a", { text: "Download copy", href: url });
-        link.download = version.sha.slice(0, 12) + "-" + version.path.split("/").pop();
-        try {
-          const value = new TextDecoder("utf-8", { fatal: true }).decode(version.bytes);
-          const preview = section.createEl("textarea");
-          preview.readOnly = true;
-          preview.rows = 10;
-          preview.value = value;
-          section.createEl("button", { text: "Select text" }).onclick = () => { preview.focus(); preview.select(); };
-        } catch { section.createEl("p", { text: "Binary version. Use the download link." }); }
-      };
+      versionView(modal, urls, version.path + " · " + version.source + " · " + version.sha.slice(0, 12),
+        version.sha.slice(0, 12) + "-" + version.path.split("/").pop(), version.bytes);
     }
     modal.open();
   } catch (error) { new Notice(failure(error), 10000); }
@@ -50,7 +78,11 @@ function confirmChanges(plugin: VaultSyncPlugin, repo: string, changes: Approval
     const modal = new Modal(plugin.app);
     modal.setTitle("Review changes on " + repo);
     for (const change of changes) {
-      modal.contentEl.createEl("p", { text: change.direction === "rollback"
+      modal.contentEl.createEl("p", { text: change.direction === "placement"
+        ? change.observed === null
+          ? "GitHub changed after a manual pull. Did you move this file aside? Cancel and restore the backup unless you intend to delete the GitHub version."
+          : "This file matches an earlier download. GitHub has changed or deleted it. Approve only if you intend to sync this old version, which may restore a deletion. Otherwise back it up and move it aside."
+        : change.direction === "rollback"
         ? "A previous sync write might be incomplete. " +
           (change.observed === null ? "The file is missing." : "Local contents differ from the last recorded version.") +
           " Approve only intentional edits or deletions. If unsure, inspect recovery versions, cancel and save separate copies before retrying."
@@ -58,7 +90,7 @@ function confirmChanges(plugin: VaultSyncPlugin, repo: string, changes: Approval
         ? "Delete on GitHub (main)" : "Replace or remove on this device" });
       for (const text of change.paths) {
         modal.contentEl.createEl("div", { text });
-        if (change.direction === "rollback") {
+        if (change.direction === "rollback" || change.direction === "placement") {
           modal.contentEl.createEl("small", { text: `Local ${change.observed?.slice(0, 12) ?? "missing"} · expected ${change.expected?.slice(0, 12) ?? "absent"} · main ${change.head.slice(0, 12)}` });
           new Setting(modal.contentEl).addButton(b => b.setButtonText("Inspect recovery versions").onClick(() => recovery(plugin, text)));
         }
@@ -140,18 +172,20 @@ function confirmRemoval(plugin: VaultSyncPlugin, paths: string[]) {
   });
 }
 
-export async function syncNow(plugin: VaultSyncPlugin) {
+export async function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
+  let review: PullReview | undefined;
   const lines = new Set<string>();
   let status = "Sync paused. No bulk approval granted.";
   try {
     await plugin.manual.exclusive(async () => {
       new Notice("Checking vault and GitHub…");
       if (!Platform.isDesktopApp && !Platform.isAndroidApp) throw new SyncError("Desktop and Android only.");
-      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null);
+      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null, manualPulls ? "manual" : undefined);
       const { selection } = preferences(plugin, connection(plugin.app)?.generation);
       let notice: Notice | undefined;
       try {
         await plugin.manual.run(vault, plugin.getSecret("syncKey") ?? "", plugin.settings.deviceName || "Device", result => {
+          review = result.review;
           for (const { path, copy } of result.conflicts) {
             const message = `Conflict at ${path} saved as ${copy}`;
             // Deliver immediately, before the journal acknowledges the report.
@@ -178,7 +212,9 @@ export async function syncNow(plugin: VaultSyncPlugin) {
   else {
     const modal = new Modal(plugin.app);
     modal.setTitle("Forge Vault Sync");
+    if (review) status = "Desktop pulls pending. Review and place files manually.";
     for (const text of [status, ...lines]) modal.contentEl.createEl("p", { text });
+    if (review) desktopReview(modal, review);
     modal.open();
   }
 }
@@ -237,5 +273,8 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
   new Setting(container).setName("Recovery versions")
     .setDesc("View saved file contents offline. Save needed copies before changing repositories or clearing device storage.")
     .addButton(b => b.setButtonText("Inspect").onClick(() => recovery(plugin)));
+  if (Platform.isDesktopApp) new Setting(container).setName("Desktop compatibility")
+    .setDesc("Sync and upload as usual. Review all note pulls and stage library downloads for manual placement.")
+    .addButton(b => b.setButtonText("Sync with manual pulls").onClick(() => syncNow(plugin, true)));
   new Setting(container).setName("Manual sync").addButton(b => b.setButtonText("Sync now").onClick(() => syncNow(plugin)));
 }
