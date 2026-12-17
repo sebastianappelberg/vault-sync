@@ -58,7 +58,10 @@ export class Assets {
 
   async ensure(path: string, bytes: Uint8Array, hash: string): Promise<RecordEntry> {
     const name = filename(path, hash);
-    for (let attempt = 0; attempt < 6; attempt++) {
+    let failure = "";
+    let refusedTarget: string | undefined;
+    // Six mutation attempts, each followed by a fresh listing, including the last.
+    for (let attempt = 0; ; attempt++) {
       const releases = await this.catalog();
       const existing = releases.find(r => r.assets.some(a => a.name === name && a.state !== "starter"));
       if (existing) {
@@ -66,28 +69,43 @@ export class Assets {
         await this.verify(entry);
         return entry;
       }
-      await this.identity();
       const last = releases[0];
       // GitHub reserves even a failed upload's name within that release.
       // Leave the starter untouched and retry under the next library tag.
       const create = !last || last.assets.length >= 1000 || last.assets.some(a => a.name === name);
       const number = last ? Number(last.tag_name.slice(8)) + 1 : 1;
       check(!create || number <= 9999);
+      const tag = "library-" + String(number).padStart(4,"0");
+      const target = create ? tag : String(last.id);
+      if (attempt === 6 || target === refusedTarget) throw new SyncError(failure);
+      await this.identity();
       this.progress(create ? "Creating library release" : "Uploading " + path);
       this.releases = undefined;
       // Re-list after every mutation, even when the response was lost.
+      let status: number | undefined;
       try {
-        await this.http(create ? {
+        const response = await this.http(create ? {
           url: API + "/repos/" + this.repo + "/releases", method: "POST", headers: apiHeaders(this.token),
-          contentType: "application/json", body: JSON.stringify({ tag_name: "library-" + String(number).padStart(4,"0"),
+          contentType: "application/json", body: JSON.stringify({ tag_name: tag,
             target_commitish: "main", make_latest: "false" }),
         } : {
           url: UPLOADS + "/repos/" + this.repo + "/releases/" + last.id + "/assets?name=" + name,
           method: "POST", headers: apiHeaders(this.token), contentType: "application/octet-stream", body: bytes.slice().buffer,
         });
-      } catch { /* only the next authenticated listing establishes success */ }
+        status = response.status;
+      } catch { /* Transport errors may contain secrets. Confirm via the listing. */ }
+      const step = create ? "Library release creation" : "Library upload";
+      const reason = status === undefined ? "No response received" : "GitHub HTTP " + status;
+      const hint = status === 401 || status === 403 || status === 404
+        ? "Check repository access and Contents read/write permission. GitHub may also limit requests."
+        : status === 413 ? "The upload was rejected as too large."
+        : status === 422 ? "Check for a conflicting release tag or asset name."
+        : "Check the connection and retry Sync now.";
+      failure = step + " unconfirmed for " + path + ". " + reason + ". " + hint;
+      // A concurrent release or starter can change the next target. Otherwise
+      // don't send the same rejected request (potentially a large file) again.
+      refusedTarget = status !== undefined && status >= 400 && status < 500 ? target : undefined;
     }
-    throw new SyncError("Library upload unconfirmed. Check release permissions, capacity and incomplete assets.");
   }
 
   async download(entry: RecordEntry, ranged: boolean, append: (chunk: ArrayBuffer) => Promise<void>, cache?: Chunks) {

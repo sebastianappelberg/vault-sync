@@ -201,3 +201,32 @@ test("failed upload with a starter retries on a new release and reuses only the 
     expect((await client().ensure("book.pdf", data, sha)).asset).toBe("library-0002/" + sha + ".pdf");
   expect(uploads).toEqual([1,2]);
 });
+
+test("confirms an upload accepted on the final attempt despite a lost response", async () => {
+  let posts = 0;
+  const assets = new Assets(async req => {
+    if (req.method === "POST") {
+      posts++;
+      throw new Error("private transport details");
+    }
+    if (!req.url.includes("/assets")) return respond(200, [release]);
+    return respond(200, posts === 6 ? [metadata] : []);
+  }, "me/test", "", async () => {}, () => {});
+  expect(await assets.ensure("book.pdf", Uint8Array.of(1,2), hash)).toEqual(record);
+  expect(posts).toBe(6);
+});
+
+test.each([true, false])("identifies rejected library operation without leaking response data (create=%s)", async create => {
+  let posts = 0;
+  const assets = new Assets(async req => {
+    if (req.method === "POST") {
+      posts++;
+      return respond(403, "private transport details");
+    }
+    return respond(200, create || req.url.includes("/assets") ? [] : [release]);
+  }, "me/test", "", async () => {}, () => {});
+  const result = assets.ensure("book.pdf", Uint8Array.of(1,2), hash);
+  await expect(result).rejects.toThrow(create ? /release creation.*book.pdf.*HTTP 403/ : /upload.*book.pdf.*HTTP 403/);
+  await expect(result).rejects.not.toThrow(/private transport details/);
+  expect(posts).toBe(1);
+});
