@@ -4,6 +4,7 @@ import { apiVersion, Platform, Plugin, PluginSettingTab, requestUrl, Setting, ty
 import { httpOver, type Http } from "./github/http";
 import { DiagnosticsModal, PROTOCOL_ACTION } from "./diagnostics/modal";
 import type { DiagnosticsHost, DiagnosticsSecrets } from "./diagnostics/runner";
+import { runMacProbe } from "./diagnostics/macProbe";
 import { DiagnosticsSession } from "./diagnostics/session";
 import { DEFAULT_SETTINGS, SECRET_IDS, type VaultSyncSettings } from "./settings";
 
@@ -155,5 +156,19 @@ class VaultSyncSettingTab extends PluginSettingTab {
       .setName("Diagnostics")
       .setDesc("Tests uploads, downloads, files, links and secret storage on this device.")
       .addButton((b) => b.setButtonText("Open").onClick(() => this.plugin.openDiagnostics()));
+    if (Platform.isDesktopApp && Platform.isMacOS) {
+      const probe = new Setting(containerEl)
+        .setName("Mac file creation probe")
+        .setDesc("Local only. Leaves a small test folder in /private/tmp. No key, network or vault files. Does not enable sync.");
+      const result = containerEl.createDiv({ cls: "forge-vault-sync-probe" });
+      probe.addButton(button => button.setButtonText("Run local probe").onClick(async () => {
+        button.setDisabled(true);
+        result.setText("Testing file creation…");
+        try {
+          result.setText(await runMacProbe() + "\nOwner ACL changes can still allow edits. Sync is unchanged.");
+        } catch { result.setText("Local probe unavailable."); }
+        finally { button.setDisabled(false); }
+      }));
+    }
   }
 }

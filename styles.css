@@ -13,3 +13,9 @@
 .forge-vault-sync-diagnostics .setting-item-description {
   white-space: pre-line;
 }
+
+.forge-vault-sync-probe {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
