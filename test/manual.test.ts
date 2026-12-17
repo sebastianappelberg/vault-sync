@@ -1,4 +1,5 @@
 import "fake-indexeddb/auto";
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { GitHub } from "../src/github/git";
 import type { Http } from "../src/github/http";
 import { Manual } from "../src/sync/manual";
 import { activate, connection, Journal } from "../src/sync/store";
-import { Notes } from "../src/sync/vault";
+import { linkHelpers, linkUnnamed, Notes } from "../src/sync/vault";
 import { respond } from "./fakeHttp";
 
 import { CHUNK, digest } from "../src/library/assets";
@@ -570,6 +571,75 @@ test.skipIf(process.platform !== "linux").each(["unsupported", "before link", "a
       } else expect(await fs.readdir(root)).toEqual([]);
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   });
+
+test.skipIf(process.platform !== "linux")("Linux unnamed publication falls back to python3 linkat and never falls through on failure", async () => {
+  const base = await fs.mkdtemp(join(tmpdir(), "link-helpers-"));
+  const root = join(base, "vault"), outside = join(base, "outside");
+  try {
+    await fs.mkdir(root);
+    await fs.mkdir(outside);
+    expect(linkHelpers(root, "note.md").map(([command]) => command)).toEqual([
+      "/usr/bin/gnuln",
+      "/usr/bin/python3",
+      "/usr/bin/ln",
+    ]);
+
+    const openTmp = async (text: string) => {
+      const { O_DIRECTORY, O_RDWR, O_NOFOLLOW } = fsConstants;
+      const file = await fs.open(root, 0o20000000 | O_DIRECTORY | O_RDWR | O_NOFOLLOW, 0o600);
+      await file.writeFile(bytes(text));
+      await file.sync();
+      return file;
+    };
+
+    const pythonHelper = (name: string, dir = root) =>
+      linkHelpers(dir, name).find(([command]) => command === "/usr/bin/python3")!;
+
+    // Falls back past a missing helper to python3 os.link(..., dst_dir_fd, follow_symlinks=True).
+    const first = await openTmp("python-fallback");
+    try {
+      await linkUnnamed(root, "note.md", first.fd, [["/nonexistent/gnuln", []], pythonHelper("note.md")]);
+    } finally { await first.close(); }
+    expect(await fs.readFile(join(root, "note.md"), "utf8")).toBe("python-fallback");
+    expect((await fs.stat(join(root, "note.md"))).nlink).toBe(1);
+
+    // Occupied regular file is not overwritten.
+    await fs.writeFile(join(root, "occupied.md"), "owner");
+    const second = await openTmp("new");
+    try {
+      await expect(linkUnnamed(root, "occupied.md", second.fd, [pythonHelper("occupied.md")])).rejects.toThrow("Link failed");
+    } finally { await second.close(); }
+    expect(await fs.readFile(join(root, "occupied.md"), "utf8")).toBe("owner");
+
+    // Racing directory symlink is not dereferenced or modified.
+    await fs.symlink(outside, join(root, "dirlink.md"));
+    const third = await openTmp("new");
+    try {
+      await expect(linkUnnamed(root, "dirlink.md", third.fd, [pythonHelper("dirlink.md")])).rejects.toThrow("Link failed");
+    } finally { await third.close(); }
+    expect(await fs.readlink(join(root, "dirlink.md"))).toBe(outside);
+    expect(await fs.readdir(outside)).toEqual([]);
+
+    // Symlinked root directory is rejected by O_NOFOLLOW.
+    const symroot = join(base, "symroot");
+    await fs.symlink(outside, symroot);
+    const fourth = await openTmp("new");
+    try {
+      await expect(linkUnnamed(symroot, "escaped.md", fourth.fd, [pythonHelper("escaped.md", symroot)])).rejects.toThrow("Link failed");
+    } finally { await fourth.close(); }
+    expect(await fs.readdir(outside)).toEqual([]);
+
+    // Non-zero exit stops immediately instead of falling through to a later working helper.
+    const fifth = await openTmp("should-not-publish");
+    try {
+      await expect(linkUnnamed(root, "stopped.md", fifth.fd, [
+        ["/usr/bin/python3", ["-I", "-c", "import sys; sys.exit(1)"]],
+        pythonHelper("stopped.md"),
+      ])).rejects.toThrow("Link failed");
+    } finally { await fifth.close(); }
+    await expect(fs.lstat(join(root, "stopped.md"))).rejects.toThrow();
+  } finally { await fs.rm(base, { recursive: true, force: true }); }
+});
 
 test("F7 ordinary restart and remote advances sync normally, deliberate edits survive review", async () => {
   const s = await server(), a = await device(s), b = await device(s);

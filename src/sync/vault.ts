@@ -46,6 +46,46 @@ function text(bytes: Uint8Array) {
 }
 const incomplete = () => new SyncError("Incomplete vault scan or unsafe path. Check storage access and file names, then retry.");
 
+const LINK_SCRIPT =
+  'import os,sys\nd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\ntry: os.link("/proc/self/fd/3",sys.argv[2],dst_dir_fd=d,follow_symlinks=True)\nfinally: os.close(d)';
+
+export type LinkHelper = readonly [command: string, args: string[]];
+
+export function linkHelpers(root: string, path: string): LinkHelper[] {
+  const dest = root + "/" + path;
+  return [
+    ["/usr/bin/gnuln", ["-LT", "--", "/proc/self/fd/3", dest]],
+    ["/usr/bin/python3", ["-I", "-c", LINK_SCRIPT, root, path]],
+    ["/usr/bin/ln", ["-LT", "--", "/proc/self/fd/3", dest]],
+  ];
+}
+
+function runLink(command: string, args: string[], fd: number): Promise<"ok" | "missing" | "failed"> {
+  return new Promise(resolve => {
+    const child = require("child_process").spawn(command, args, { env: {}, stdio: ["ignore", "ignore", "ignore", fd] });
+    let done = false;
+    const finish = (result: "ok" | "missing" | "failed") => {
+      if (done) return;
+      done = true;
+      resolve(result);
+    };
+    child.once("error", error => {
+      const code = (error as { code?: string }).code;
+      finish(code === "ENOENT" || code === "EACCES" ? "missing" : "failed");
+    });
+    child.once("close", code => finish(code === 0 ? "ok" : "failed"));
+  });
+}
+
+export async function linkUnnamed(root: string, path: string, fd: number, helpers = linkHelpers(root, path)) {
+  for (const [command, args] of helpers) {
+    const outcome = await runLink(command, args, fd);
+    if (outcome === "ok") return;
+    if (outcome === "failed") throw new Error("Link failed");
+  }
+  throw new Error("No link helper available");
+}
+
 export class Notes implements Vault {
   readonly root: string;
   readonly buffered = true;
@@ -375,21 +415,16 @@ export class Notes implements Vault {
         await write(file);
         await file.sync();
         // Node's link cannot dereference a proc fd. Pass the pinned inode
-        // as fd 3. -L follows only the source, -T treats the target literally.
+        // as fd 3. Prefer GNU ln or python3 os.link(follow_symlinks=True)
+        // because Rust uutils ln canonicalizes -L sources and fails on O_TMPFILE.
         // No shell, force, or further writes after publication.
-        await new Promise<void>((resolve, reject) => {
-          const child = require("child_process").spawn("/usr/bin/ln",
-            ["-LT", "--", "/proc/self/fd/3", this.absolute(path)],
-            { env: {}, stdio: ["ignore", "ignore", "ignore", file.fd] });
-          child.once("error", reject);
-          child.once("close", code => code === 0 ? resolve() : reject(new Error("Link failed")));
-        });
+        await linkUnnamed(this.root, path, file.fd);
       } finally { await file.close(); }
       const dir = await disk.open(this.root, "r");
       try { await dir.sync(); } finally { await dir.close(); }
     } catch (error) {
       if (error instanceof SyncError) throw error;
-      throw new SyncError(`Desktop creation of ${path} could not be confirmed. Check for an occupied name, Linux unnamed file and hard link support, /proc and /usr/bin/ln. Review both versions. For manual placement use Sync with manual pulls in settings.`);
+      throw new SyncError(`Desktop creation of ${path} could not be confirmed. Check for an occupied name, Linux unnamed file and hard link support, /proc and /usr/bin/gnuln, /usr/bin/python3 or GNU /usr/bin/ln. Review both versions. For manual placement use Sync with manual pulls in settings.`);
     }
   }
 
