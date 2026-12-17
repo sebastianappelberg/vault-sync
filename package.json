@@ -1,7 +1,7 @@
 {
   "name": "forge-vault-sync",
   "version": "0.2.1",
-  "description": "Test manual note sync through a private GitHub repository. Use disposable vaults only. PDF and EPUB transfers are excluded.",
+  "description": "Manually sync notes and optional library files through a private GitHub repository. Test with disposable vaults only.",
   "private": true,
   "type": "module",
   "main": "main.js",
@@ -23,6 +23,7 @@
     "vitest": "^5.1.1"
   },
   "dependencies": {
+    "@noble/hashes": "^2.0.1",
     "node-diff3": "^4.0.0",
     "qrcode-generator": "^2.0.4"
   }

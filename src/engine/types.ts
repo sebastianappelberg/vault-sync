@@ -55,6 +55,15 @@ export type Pending =
   | { kind: "local"; action: LocalAction; beforeHash: SHA | null; afterHash: SHA | null }
   | (Publication & { kind: "push"; paths: string[] });
 export interface State {
+  /** Multiple verified versions can await manual placement at one path. */
+  libraryPlacements?: [string, string][];
+  /** Last buffered write per path, retained even after successful readback. */
+  libraryProtected?: [string, string][];
+  libraryWrites?: [string, string][];
+  stages?: [string, string][];
+  library?: [string, string][];
+  /** Index commits that may still land from the same main head. */
+  libraryPushes?: { parent: SHA; commit: SHA; after: [string, string | null][] }[];
   tracked: Tracked[];
   reports?: Conflict[];
   effects?: { path: string; current: SHA | null }[];

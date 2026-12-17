@@ -4,6 +4,7 @@ import type VaultSyncPlugin from "../main";
 import type { Approval } from "../engine";
 import { SyncError } from "./error";
 import { connection, Journal, MissingJournal } from "./store";
+import type { LibraryReview, Selection } from "../library/sync";
 import { Notes } from "./vault";
 
 // Read-only and available offline. Never replace the uncertain file from
@@ -95,6 +96,50 @@ function failure(error: unknown) {
     "Sync stopped. Check network, storage space, file access and current Obsidian version. Retry Sync now to recover.";
 }
 
+function preferences(plugin: VaultSyncPlugin, generation?: string) {
+  const slot = "forge-vault-sync:library:" + generation;
+  const raw = plugin.app.loadLocalStorage(slot);
+  const selection: Selection = { mode: raw?.mode === "all" || raw?.mode === "chosen" ? raw.mode : "none",
+    folders: Array.isArray(raw?.folders) ? raw.folders.filter((f: unknown) => typeof f === "string") : [] };
+  return { selection, save: () => plugin.app.saveLocalStorage(slot, selection) };
+}
+
+function reviewLibraryChange(plugin: VaultSyncPlugin, change: LibraryReview) {
+  return new Promise<boolean>(resolve => {
+    const modal = new Modal(plugin.app);
+    modal.setTitle("Review a changed library download");
+    const content = modal.contentEl;
+    content.createEl("p", { text: change.path });
+    content.createEl("p", { text: "A power loss can leave a partial or missing file even after a successful sync. " +
+      "Approve only an intentional change. If unsure, cancel, back up your copy and compare with GitHub." });
+    for (const [label, hash] of [
+      ["Protected version", change.intended], ["Last synchronized", change.base], ["Device", change.local],
+      ["GitHub", change.remote], ["Main commit", change.head],
+    ]) content.createEl("p", { text: label + " · " + (hash === undefined ? "unknown" : hash ?? "missing") });
+    content.createEl("p", { text: change.local === null
+      ? "The missing file will be included in the index removal review. GitHub keeps its asset."
+      : "Sync this device version. If GitHub also changed, keep both versions." });
+    new Setting(content).addButton(b => b.setButtonText("Cancel").onClick(() => modal.close()))
+      .addButton(b => b.setButtonText(change.local === null ? "I deleted this file" : "I edited this file")
+        .setWarning().onClick(() => { resolve(true); modal.close(); }));
+    modal.onClose = () => resolve(false);
+    modal.open();
+  });
+}
+
+function confirmRemoval(plugin: VaultSyncPlugin, paths: string[]) {
+  return new Promise<boolean>(resolve => {
+    const modal = new Modal(plugin.app);
+    modal.setTitle("Remove missing library paths from main?");
+    modal.contentEl.createEl("p", { text: "Approve only intentional moves or deletions. Release assets remain on GitHub." });
+    for (const text of paths) modal.contentEl.createEl("div", { text });
+    new Setting(modal.contentEl).addButton(b => b.setButtonText("Keep entries").onClick(() => modal.close()))
+      .addButton(b => b.setButtonText("Remove entries").setWarning().onClick(() => { resolve(true); modal.close(); }));
+    modal.onClose = () => resolve(false);
+    modal.open();
+  });
+}
+
 export async function syncNow(plugin: VaultSyncPlugin) {
   const lines = new Set<string>();
   let status = "Sync paused. No bulk approval granted.";
@@ -103,17 +148,30 @@ export async function syncNow(plugin: VaultSyncPlugin) {
       new Notice("Checking vault and GitHub…");
       if (!Platform.isDesktopApp && !Platform.isAndroidApp) throw new SyncError("Desktop and Android only.");
       const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null);
-      await plugin.manual.run(vault, plugin.getSecret("syncKey") ?? "", plugin.settings.deviceName || "Device", result => {
-        for (const { path, copy } of result.conflicts) {
-          const message = `Conflict at ${path} saved as ${copy}`;
-          // Deliver immediately, before the journal acknowledges the report.
-          if (!lines.has(message)) new Notice(message, 0);
-          lines.add(message);
-        }
-        for (const path of result.skipped) lines.add("Skipped obstructed path " + path);
-        if (result.status === "synced") status = result.skipped.length ? "Finished with skipped paths." : "Notes synced.";
-        if (result.status === "retry") status = "Sync incomplete. Check for changes or branch protection and retry.";
-      }, (repo, changes) => confirmChanges(plugin, repo, changes));
+      const { selection } = preferences(plugin, connection(plugin.app)?.generation);
+      let notice: Notice | undefined;
+      try {
+        await plugin.manual.run(vault, plugin.getSecret("syncKey") ?? "", plugin.settings.deviceName || "Device", result => {
+          for (const { path, copy } of result.conflicts) {
+            const message = `Conflict at ${path} saved as ${copy}`;
+            // Deliver immediately, before the journal acknowledges the report.
+            if (!lines.has(message)) new Notice(message, 0);
+            lines.add(message);
+          }
+          for (const path of result.skipped) lines.add("Skipped obstructed path " + path);
+          if (result.status === "synced") status = result.skipped.length ? "Finished with skipped paths." : "Notes synced.";
+          if (result.status === "retry") status = "Sync incomplete. Check for changes or branch protection and retry.";
+        }, (repo, changes) => confirmChanges(plugin, repo, changes), {
+          selection, vault, review: change => reviewLibraryChange(plugin, change),
+          remove: paths => confirmRemoval(plugin, paths),
+          progress: message => {
+            notice ??= new Notice("Library", 0);
+            notice.setMessage(message);
+          },
+          pending: message => lines.add(message),
+        });
+        if (notice) status = lines.size ? "Review sync results and pending library files." : "Notes and library synced.";
+      } finally { notice?.hide(); }
     });
   } catch (error) { status = failure(error); }
   if (!lines.size && status === "Notes synced.") new Notice(status);
@@ -132,9 +190,9 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
   }
   const existing = connection(plugin.app);
   let name = existing?.name ?? "", key = "";
-  const label = container.createEl("p", { text: existing ? "Connected to " + name : "Manual note sync is disconnected." });
+  container.createEl("p", { text: existing ? "Connected to " + name : "Manual note sync is disconnected." });
   new Setting(container).setName("Disposable private repository")
-    .setDesc("Initialize main with a README. Sync now exchanges vault files including attachments and deletions. PDF, EPUB and dot-prefixed files and folders (including .obsidian) are excluded.")
+    .setDesc("Initialize main with a README. Sync now exchanges vault files including attachments and deletions. Dot-prefixed paths including .obsidian are excluded. Books require separate opt-in.")
     .addText(t => t.setPlaceholder("owner/repository").setValue(name).onChange(v => { name = v.trim(); }));
   new Setting(container).setName("Separate sync key")
     .setDesc("Fine-grained GitHub key for this repository only, with Contents read and write. " +
@@ -157,13 +215,27 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
             }
             key = "";
             t.setValue("");
-            label.setText("Connected to " + connection(plugin.app)!.name);
+            container.empty();
+            setup(container, plugin);
             new Notice("Connected. Run Sync now when ready.");
           } catch (error) { new Notice(failure(error), 10000); }
         }));
     });
+  if (existing) {
+    const { selection, save } = preferences(plugin, existing.generation);
+    new Setting(container).setName("Library on this device")
+      .setDesc("Opting in uploads existing PDFs, EPUBs and new files ≥20 MiB in scope to private GitHub releases on Sync now. Assets are retained after deletion. Android uploads books up to 20 MiB.")
+      .addDropdown(d => d.addOptions({ none: "Off", chosen: "Chosen folders", all: "All files" })
+        .setValue(selection.mode).onChange(mode => { selection.mode = mode as Selection["mode"]; save(); }));
+    new Setting(container).setName("Chosen folders")
+      .setDesc("One exact vault-relative folder per line, including subfolders. Example: Books/Work")
+      .addTextArea(t => t.setValue(selection.folders.join("\n")).onChange(value => {
+        selection.folders = value.split("\n").map(v => v.trim()).filter(Boolean);
+        save();
+      }));
+  }
   new Setting(container).setName("Recovery versions")
     .setDesc("View saved file contents offline. Save needed copies before changing repositories or clearing device storage.")
     .addButton(b => b.setButtonText("Inspect").onClick(() => recovery(plugin)));
-  new Setting(container).setName("Manual note sync").addButton(b => b.setButtonText("Sync now").onClick(() => syncNow(plugin)));
+  new Setting(container).setName("Manual sync").addButton(b => b.setButtonText("Sync now").onClick(() => syncNow(plugin)));
 }

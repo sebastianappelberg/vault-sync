@@ -53,7 +53,7 @@ export class GitHub implements Git {
     return value;
   }
 
-  private async identity() {
+  async identity() {
     const meta = await this.request("");
     if (meta.private !== true || meta.archived !== false || meta.permissions?.push !== true ||
         meta.full_name?.toLowerCase() !== this.name.toLowerCase() || !Number.isSafeInteger(meta.id) ||

@@ -1,8 +1,16 @@
 # Forge Vault Sync
 
-An Obsidian plugin for manually syncing notes through a private GitHub repository.
+An Obsidian plugin for manually syncing notes and optional library files through a private GitHub repository.
 
-**Testing only.** Use **Sync now** with [disposable vaults and a dedicated repository](docs/manual-sync.md). Library transfer is unavailable. **Run diagnostics** has its own [device checklist](docs/device-test-checklist.md).
+**Testing only.** Use **Sync now** with [disposable vaults and a dedicated repository](docs/manual-sync.md). **Run diagnostics** has its own [device checklist](docs/device-test-checklist.md).
+
+## Optional library sync
+
+**Library on this device** starts off for every new connection. Choosing **All files** or **Chosen folders** lets the next **Sync now** upload previously excluded books. Enter exact folder paths such as `Books/Work`, one per line. Selection applies in both directions. Annotation notes still sync separately.
+
+PDFs, EPUBs and new attachments of at least 20 MiB go to private releases tagged `library-0001`, `library-0002` and so on. Already tracked notes stay in Git. The Git file `.library/index.json` maps each path to `{sha256, size, asset}`, where size is in bytes and asset is `library-0001/<sha256>.pdf` or similar. Identical bytes with the same extension share an asset. Moving a file normally changes just the index. Review missing paths before approving removals. **Assets remain on GitHub**, including after index removal.
+
+Desktop and Android download in 5 MiB ranges. After an interruption or restart, **Sync now** rechecks saved ranges in device IndexedDB and fetches missing or corrupt ranges. Allow extra space for the cached bytes and staging files. Desktop uploads use whole files. Android uploads PDFs and EPUBs up to 20 MiB. Larger Android downloads and all desktop library downloads require manual placement after verification, including files at the vault root. See [device tests and recovery limits](docs/manual-sync.md#library-test) before enabling.
 
 ## Install with BRAT
 

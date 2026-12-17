@@ -3,7 +3,7 @@
   "name": "Forge Vault Sync",
   "version": "0.2.1",
   "minAppVersion": "1.5.0",
-  "description": "Test manual note sync through a private GitHub repository. Use disposable vaults only. PDF and EPUB transfers are excluded.",
+  "description": "Manually sync notes and optional library files through a private GitHub repository. Test with disposable vaults only.",
   "author": "Forge Vault Sync",
   "isDesktopOnly": false
 }

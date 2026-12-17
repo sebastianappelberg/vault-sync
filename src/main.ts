@@ -141,7 +141,7 @@ class VaultSyncSettingTab extends PluginSettingTab {
   override display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    setup(containerEl, this.plugin);
+    setup(containerEl.createDiv(), this.plugin);
     new Setting(containerEl)
       .setName("Device name")
       .setDesc("Used in commit messages and in the names of conflict copies.")

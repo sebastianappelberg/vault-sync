@@ -1,3 +1,5 @@
+import { Assets } from "../library/assets";
+import { syncLibrary, type Library } from "../library/sync";
 import { reconcile, type Approval, type Outcome, type Vault } from "../engine";
 import { GitHub } from "../github/git";
 import type { Http } from "../github/http";
@@ -43,11 +45,15 @@ export class Manual {
   }
 
   async run(vault: Vault, key: string, device: string, report: (outcome: Outcome) => void,
-    approve: (repository: string, changes: Approval[]) => Promise<boolean>) {
+    approve: (repository: string, changes: Approval[]) => Promise<boolean>, library?: Library) {
     const target = connection(this.app);
     if (!target || !key) throw new SyncError("Open Forge Vault Sync settings to connect a repository and enter your sync key.");
     const git = await GitHub.connect(this.http, target.name, key, target.id);
     const store = new Journal(target);
+    if ("libraryPaths" in vault) {
+      const { library = [], libraryWrites = [] } = await store.load();
+      vault.libraryPaths = new Set([...library, ...libraryWrites].map(([path]) => path));
+    }
     const date = new Date().toISOString().slice(0, 10);
     let approvals: Approval[] = [];
     while (true) {
@@ -55,6 +61,10 @@ export class Manual {
         onConflict: conflict => report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] }),
       });
       report(result);
+      if (result.status === "synced" && library && library.selection.mode !== "none") {
+        const assets = new Assets(this.http, git.name, key, () => git.identity(), library.progress);
+        await syncLibrary(git, assets, await store.load(), next => store.save(next), device, library, target);
+      }
       if (result.status !== "approval") return;
       if (!await approve(target.name, result.approvals)) return;
       approvals = [...approvals, ...result.approvals];

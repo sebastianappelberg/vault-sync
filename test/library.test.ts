@@ -1,0 +1,203 @@
+import "fake-indexeddb/auto";
+import { Chunks } from "../src/library/chunks";
+import { expect, test, vi } from "vitest";
+import { createHash } from "node:crypto";
+import type { Vault } from "obsidian";
+import { Assets, CHUNK, digest } from "../src/library/assets";
+import { filename, INDEX, readIndex, validate } from "../src/library/index";
+import { selected } from "../src/library/sync";
+import { blobSha, type Git } from "../src/engine";
+import { Notes } from "../src/sync/vault";
+import { respond } from "./fakeHttp";
+
+const hash = "c".repeat(64);
+const record = { sha256: hash, size: 2, asset: "library-0001/" + hash + ".pdf" };
+const release = { id: 1, tag_name: "library-0001", draft: false };
+const metadata = { id: 2, name: hash + ".pdf", state: "uploaded", digest: "sha256:" + hash, size: 2 };
+
+test("library paths, selection boundaries, provenance and duplicate keys", async () => {
+  const selection = { mode: "chosen" as const, folders: ["Books"] };
+  expect(selected(selection, "Bookshelf/a.pdf")).toBe(false);
+  expect(selected(selection, "Books/Work/a.pdf")).toBe(true);
+  for (const p of ["../a.pdf", "a/.x/b.pdf", "a\\b.pdf", "CON.pdf", "a.md", "a.pdf ", "x:/a.pdf"])
+    expect(() => validate(new Map([[p, record]]))).toThrow();
+  for (const p of ["a.pdf", "A.pdf/b.pdf", "a.PDF/b.pdf"])
+    expect(() => validate(new Map([["A.pdf", record], [p, record]]))).toThrow();
+  for (const asset of ["https://other.invalid", "library-0000/" + hash + ".pdf", "library-0001/" + hash + ".epub"])
+    expect(() => validate(new Map([["x.pdf", { ...record, asset }]]))).toThrow();
+  const field = '"x.pdf":' + JSON.stringify(record);
+  const bytes = new TextEncoder().encode("{" + field + "," + field + "}");
+  await expect(readIndex({ blob: async () => bytes } as unknown as Git, {
+    head: "", entries: [{ path: INDEX, kind: "file", sha: await blobSha(bytes) }],
+  })).rejects.toThrow();
+});
+
+test("reject starter, wrong size, wrong digest and foreign release", async () => {
+  for (const change of [{ state: "starter" }, { size: 9 }, { digest: undefined }, { digest: "sha256:no" }]) {
+    const assets = new Assets(async req => respond(200, req.url.includes("/assets") ?
+      [{ ...metadata, ...change }] : [release]), "me/test", "", async () => {}, () => {});
+    await expect(assets.verify(record)).rejects.toThrow();
+    await expect(assets.verify({ ...record, asset: record.asset.replace("0001","0002") })).rejects.toThrow();
+  }
+});
+
+test("page through 1000 assets and roll over", async () => {
+  const releases = [release], data = Uint8Array.of(1,2), sha = digest(data);
+  let uploaded = false;
+  const assets = new Assets(async req => {
+    const url = new URL(req.url);
+    if (url.pathname.endsWith("/releases")) {
+      if (req.method === "POST") releases.push({ ...release, id: 2, tag_name: JSON.parse(String(req.body)).tag_name });
+      return respond(200, releases);
+    }
+    if (url.pathname.endsWith("/1/assets")) {
+      const page = Number(url.searchParams.get("page"));
+      return respond(200, page > 10 ? [] : Array.from({length: 100}, (_,i) => ({ id: page*100+i, name: "other"+i })));
+    }
+    if (req.method === "POST") uploaded = true;
+    return respond(200, uploaded ? [{ ...metadata, name: filename("x.pdf", sha), digest: "sha256:" + sha }] : []);
+  }, "me/test", "", async () => {}, () => {});
+  expect((await assets.ensure("x.pdf", data, sha)).asset).toBe("library-0002/" + sha + ".pdf");
+});
+
+test("ignored, misaligned, short and corrupt ranges cannot publish", async () => {
+  for (const [status, range, data] of [
+    [200, "bytes 0-1/2", [1,2]], [206, "bytes 1-2/3", [1,2]], [206, "bytes 0-1/2", [1]],
+    [206, "bytes 0-1/3", [1,2]], [206, "bytes 0-1/2", [1,2]],
+  ] as const) {
+    const assets = new Assets(async req => req.headers?.Range ?
+      respond(status, Uint8Array.from(data), { "Content-Range": range }) :
+      respond(200, req.url.includes("/assets") ? [metadata] : [release]), "me/test", "", async () => {}, () => {});
+    const append = vi.fn(async () => {});
+    await expect(assets.download(record, true, append)).rejects.toThrow();
+    if (status !== 206 || range !== "bytes 0-1/2" || data.length !== 2) expect(append).not.toHaveBeenCalled();
+  }
+});
+
+test("65 MiB plus tail, crash after append, resume with fresh objects, bounded local readback", async () => {
+  const size = 13 * CHUNK + 417;
+  const chunks = (i: number) => new Uint8Array(Math.min(CHUNK, size - i*CHUNK)).fill(i);
+  const h = createHash("sha256");
+  for (let i=0; i<14; i++) h.update(chunks(i));
+  const sha = h.digest("hex");
+  const entry = { sha256: sha, size, asset: "library-0001/" + sha + ".pdf" };
+  const starts: number[] = [];
+  let peak = 0;
+  const client = () => new Assets(async req => {
+    if (!req.headers?.Range) return respond(200, req.url.includes("/assets") ?
+      [{ ...metadata, name: sha + ".pdf", size, digest: "sha256:" + sha }] : [release]);
+    const start = Number(req.headers.Range.slice(6).split("-")[0]);
+    starts.push(start);
+    const data = chunks(start / CHUNK);
+    peak = Math.max(peak, data.length);
+    return { status: 206, headers: { "content-range": "bytes " + start + "-" + (start + data.length - 1) + "/" + size },
+      arrayBuffer: data.buffer, text: "" };
+  }, "me/test", "", async () => {}, () => {});
+  const sizes = new Map<string, number>();
+  let stop = true;
+  const adapter = {
+    getFullPath: () => "/storage/emulated/0/test", getResourcePath: () => "https://localhost/local",
+    exists: async (p: string) => sizes.has(p), stat: async (p: string) => ({ size: sizes.get(p) }),
+    writeBinary: async (p: string) => sizes.set(p, 0),
+    appendBinary: async (p: string, data: ArrayBuffer) => {
+      sizes.set(p, sizes.get(p)! + data.byteLength);
+      if (stop && sizes.get(p)! > CHUNK) { stop = false; throw new Error("crash"); }
+    },
+  };
+  const vault = new Notes({ adapter, configDir: ".obsidian" } as unknown as Vault, null);
+  const run = () => {
+    const cache = new Chunks({ id: 1, generation: "tablet", name: "me/test" }, vault.root, "large.pdf", entry, 2);
+    const fresh = new Notes({ adapter, configDir: ".obsidian" } as unknown as Vault, null);
+    return fresh.stage(size, append => client().download(entry, true, append, cache), () => {});
+  };
+  await expect(run()).rejects.toThrow("crash");
+  let i = 0;
+  vi.stubGlobal("fetch", async () => new Response(new ReadableStream({
+    pull(controller) { if (i === 14) controller.close(); else controller.enqueue(chunks(i++)); },
+  })));
+  const before = performance.now(), rss = process.resourceUsage().maxRSS;
+  try {
+    const path = await run();
+    expect(sizes.get(path)).toBe(size);
+    expect(await vault.localHash(path, size)).toBe(sha);
+    console.log("Simulated range transfer + readback", Math.round(performance.now()-before), "ms, max RSS increase",
+      process.resourceUsage().maxRSS - rss, "KiB, largest append", peak);
+    expect(starts.slice(0,4)).toEqual([0, CHUNK, 2*CHUNK, 3*CHUNK]);
+    expect(starts.at(-1)).toBe(13*CHUNK);
+    expect(peak).toBe(CHUNK);
+    expect([...sizes.values()]).toEqual([2*CHUNK,size]);
+  } finally { vi.unstubAllGlobals(); }
+}, 15000);
+
+test("ranges are isolated by repository, device, vault, path, asset identity, digest and size", async () => {
+  const target = { name: "me/test", id: 1, generation: "A" };
+  const make = (repo = target, root = "/a", path = "a.pdf", entry = record, id = 2) =>
+    new Chunks(repo, root, path, entry, id);
+  await make().save(0, Uint8Array.of(7,8).buffer);
+  for (const other of [make({ ...target, id: 3 }), make({ ...target, generation: "B" }), make(target, "/b"),
+    make(target, "/a", "b.pdf"), make(target, "/a", "a.pdf", record, 4),
+    ...[{ size: 3 }, { sha256: "a".repeat(64) }, { asset: "library-0002/" + metadata.name }]
+      .map(change => make(target, "/a", "a.pdf", { ...record, ...change }))]) {
+    expect(await other.read(0,2)).toBeUndefined();
+  }
+  expect(await make().read(0,2)).toEqual(Uint8Array.of(7,8).buffer);
+  expect(await make().read(0,1)).toBeUndefined();
+  await make().clear();
+  expect(await make().read(0,2)).toBeUndefined();
+});
+
+test("corrupt cached range or changed GitHub asset ID fetches fresh bytes", async () => {
+  const data = Uint8Array.of(7,8), sha = digest(data);
+  const target = { name: "me/test", id: 8, generation: "tablet" };
+  const entry = { ...record, sha256: sha, asset: "library-0001/" + sha + ".pdf" };
+  const cache = (id: number) => new Chunks(target, "/vault", "a.pdf", entry, id);
+  await cache(2).save(0, data.buffer);
+  const db = await new Promise<IDBDatabase>(resolve => {
+    const open = indexedDB.open("forge-vault-sync-ranges");
+    open.onsuccess = () => resolve(open.result);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("chunks", "readwrite");
+    const store = tx.objectStore("chunks");
+    const key = [JSON.stringify([8, "tablet", "/vault", "a.pdf"]), 0];
+    const get = store.get(key);
+    get.onsuccess = () => store.put({ ...get.result, data: Uint8Array.of(9,9).buffer }, key);
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+  db.close();
+  const requests: string[] = [];
+  for (const id of [2,2,3]) {
+    const assets = new Assets(async req => {
+      if (!req.headers?.Range) return respond(200, req.url.includes("/assets") ?
+        [{ ...metadata, id, name: sha + ".pdf", digest: "sha256:" + sha }] : [release]);
+      requests.push(req.url.split("/").pop()!);
+      return respond(206, data, { "content-range": "bytes 0-1/2" });
+    }, "me/test", "", async () => {}, () => {});
+    await assets.download(entry, true, async bytes => { expect(bytes).toEqual(data.buffer); }, cache(id));
+  }
+  expect(requests).toEqual(["2","3"]);
+});
+
+test("failed upload with a starter retries on a new release and reuses only the verified asset", async () => {
+  const releases = [release], data = Uint8Array.of(1,2), sha = digest(data);
+  const uploads: number[] = [];
+  const client = () => new Assets(async req => {
+    const url = new URL(req.url);
+    if (url.pathname.endsWith("/releases")) {
+      if (req.method === "POST") releases.push({ ...release, id: 2, tag_name: JSON.parse(String(req.body)).tag_name });
+      return respond(200, releases);
+    }
+    const id = Number(url.pathname.split("/").at(-2));
+    if (req.method === "POST") {
+      uploads.push(id);
+      return respond(id === 1 ? 502 : 201);
+    }
+    if (req.method && req.method !== "GET") throw new Error("unexpected mutation");
+    return respond(200, uploads.includes(id) ? [{ ...metadata, id, name: sha + ".pdf",
+      state: id === 1 ? "starter" : "uploaded", digest: id === 1 ? null : "sha256:" + sha }] : []);
+  }, "me/test", "", async () => {}, () => {});
+  for (let pass = 0; pass < 2; pass++)
+    expect((await client().ensure("book.pdf", data, sha)).asset).toBe("library-0002/" + sha + ".pdf");
+  expect(uploads).toEqual([1,2]);
+});

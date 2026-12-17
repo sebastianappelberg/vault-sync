@@ -1,3 +1,6 @@
+import { sha1 } from "@noble/hashes/legacy.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Vault as Host } from "obsidian";
 import type { LocalAction, LocalEntry, Tracked, Vault } from "../engine";
 import { same } from "../engine/content";
@@ -11,6 +14,7 @@ interface Disk {
   unlink(path: string): Promise<void>;
   open(path: string, flags: string, mode?: number): Promise<{
     stat(opts: { bigint: true }): Promise<Identity>;
+    read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
     readFile(): Promise<Uint8Array>;
     writeFile(data: Uint8Array): Promise<void>;
     sync(): Promise<void>;
@@ -22,7 +26,7 @@ interface Disk {
 }
 interface Item { path: string; kind: "file" | "folder" | "symlink"; size: number }
 
-function safe(path: string) {
+export function safe(path: string) {
   return path.split("/").every(p => p && p.trim() === p && !/[.]$|[<>:"\\|?*\x00-\x1f\uFFFD]|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p));
 }
 function text(bytes: Uint8Array) {
@@ -35,7 +39,7 @@ function text(bytes: Uint8Array) {
 const incomplete = () => new SyncError("Incomplete vault scan or unsafe path. Check storage access and file names, then retry.");
 
 export class Notes implements Vault {
-  private readonly root: string;
+  readonly root: string;
   readonly buffered = true;
   readonly visibleOnly = true;
   constructor(private host: Files, private disk: Disk | null) {
@@ -55,6 +59,11 @@ export class Notes implements Vault {
   // visible. Later path swaps cannot redirect the handle.
   private async read(path: string) {
     if (!this.disk) return new Uint8Array(await this.host.adapter.readBinary(path));
+    return this.withFile(path, async file => new Uint8Array(await file.readFile()));
+  }
+
+  private async withFile<T>(path: string, use: (file: Awaited<ReturnType<Disk["open"]>>) => Promise<T>) {
+    if (!this.disk) throw incomplete();
     const file = await this.disk.open(this.absolute(path), "r");
     try {
       const actual = await file.stat({ bigint: true });
@@ -62,7 +71,7 @@ export class Notes implements Vault {
       if (!actual.isFile() || actual.nlink !== 1n || !named.isFile() || named.isSymbolicLink() ||
           !actual.ino || actual.ino !== named.ino || actual.dev !== named.dev) throw incomplete();
       await this.checkParents(path);
-      return new Uint8Array(await file.readFile());
+      return await use(file);
     } finally { await file.close(); }
   }
 
@@ -110,8 +119,138 @@ export class Notes implements Vault {
     return items;
   }
 
+  get mobile() { return !this.disk; }
+  libraryPaths = new Set<string>();
+
+  async inventory() {
+    const items: Item[] = [];
+    const visit = async (dir: string) => {
+      for (const item of await this.list(dir)) {
+        if (item.path.split("/").at(-1)!.startsWith(".")) continue;
+        items.push(item);
+        if (item.kind === "folder") await visit(item.path);
+      }
+    };
+    await visit("");
+    return items;
+  }
+
+  async absent(path: string) {
+    let dir = "";
+    for (const part of [...parents(path), path]) {
+      const matches = (await this.list(dir)).filter(i => this.pathKey(i.path) === this.pathKey(part));
+      if (!matches.length) return !await this.host.adapter.exists(part, true);
+      if (matches.length !== 1 || matches[0]!.kind !== "folder" || matches[0]!.path !== part) return false;
+      dir = part;
+    }
+    return false;
+  }
+
+  async libraryBytes(path: string, size: number) {
+    if (this.mobile) {
+      const stat = await this.host.adapter.stat(path);
+      if (!stat || stat.type !== "file" || stat.size !== size || size > 20 * 1024 * 1024) throw incomplete();
+    }
+    const bytes = await this.read(path);
+    if (bytes.length !== size) throw incomplete();
+    return bytes;
+  }
+
+  async createLibrary(path: string, bytes: Uint8Array) {
+    if (this.disk || !safe(path) || !await this.absent(path)) throw incomplete();
+    for (const dir of parents(path)) if (!await this.host.adapter.exists(dir, true)) await this.host.createFolder(dir);
+    if (!await this.absent(path)) throw incomplete();
+    await this.host.createBinary(path, bytes.slice().buffer);
+    if (!same(await this.read(path), bytes)) throw incomplete();
+  }
+
+  async stageDesktop(transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>) {
+    const temp = ".forge-vault-sync-" + crypto.randomUUID() + ".part";
+    const file = await this.disk!.open(this.absolute(temp), "wx", 0o600);
+    try {
+      await transfer(chunk => file.writeFile(new Uint8Array(chunk)));
+      await file.sync();
+    } finally { await file.close(); }
+    return temp;
+  }
+
+  private async syncRoot() {
+    // Windows cannot open directories with fs.open. Journal evidence
+    // remains active on every platform, including after directory sync.
+    if (!/^(?:[a-z]:|\\)/i.test(this.root)) {
+      const dir = await this.disk!.open(this.root, "r");
+      try { await dir.sync(); } finally { await dir.close(); }
+    }
+  }
+
+  // Android exposes no conditional rename. Stage outside the synced namespace.
+  // Replay durable chunks into a new file, leaving any interrupted output alone.
+  async stage(size: number, transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
+    progress: (message: string) => void) {
+    const adapter = this.host.adapter;
+    const temp = ".forge-vault-sync-" + crypto.randomUUID() + ".part";
+    progress("Staging " + temp);
+    if (await adapter.exists(temp, true)) throw incomplete();
+    await adapter.writeBinary(temp, new ArrayBuffer(0));
+    let offset = 0;
+    await transfer(async chunk => {
+      if ((await adapter.stat(temp))?.size !== offset) throw incomplete();
+      await adapter.appendBinary(temp, chunk);
+      offset += chunk.byteLength;
+      if ((await adapter.stat(temp))?.size !== offset) throw incomplete();
+    });
+    if (offset !== size) throw incomplete();
+
+    return temp;
+  }
+
+  async staged(path: string, size: number) {
+    if (!/^\.forge-vault-sync-[a-f0-9-]+\.part$/.test(path)) return false;
+    if (this.disk) return (await this.list("")).some(i => i.path === path && i.kind === "file" && i.size === size);
+    return (await this.host.adapter.stat(path))?.size === size;
+  }
+
+  async localHash(path: string, size: number, git = false) {
+    if (this.disk) {
+      return this.withFile(path, async file => {
+        const buffer = new Uint8Array(1024 * 1024), hash = sha256.create();
+        let offset = 0;
+        for (;;) {
+          const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+          if (offset > size) throw incomplete();
+          hash.update(buffer.subarray(0, bytesRead));
+        }
+        if (offset !== size) throw incomplete();
+        return bytesToHex(hash.digest());
+      });
+    }
+    // Only the local WebView resource handler. Never send credentials here.
+    const url = new URL(this.host.adapter.getResourcePath(path));
+    if (url.hostname !== "localhost" || !["http:", "https:", "capacitor:"].includes(url.protocol)) throw incomplete();
+    const response = await fetch(url, { redirect: "error", credentials: "omit", cache: "no-store" });
+    if (response.status !== 200 || !response.body) throw incomplete();
+    const reader = response.body.getReader();
+    const hash = git ? sha1.create().update(new TextEncoder().encode("blob " + size + "\0")) : sha256.create();
+    let count = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        count += value.length;
+        if (count > size) throw incomplete();
+        hash.update(value);
+      }
+      if (count !== size) throw incomplete();
+      return bytesToHex(hash.digest());
+    } finally { await reader.cancel(); }
+  }
+
   async scan(tracked: Tracked[] = []) {
     const entries: LocalEntry[] = [];
+    const known = new Set(tracked.map(t => t.path));
+    const large: Item[] = [];
     const visit = async (dir: string) => {
       for (const { path, kind, size } of await this.list(dir)) {
         if (kind === "symlink") entries.push({ path, kind });
@@ -120,6 +259,14 @@ export class Notes implements Vault {
           entries.push({ path, kind });
           await visit(path);
         } else {
+          if (!known.has(path) && this.libraryPaths.has(path)) {
+            entries.push({ path, kind: "unmanaged" });
+            continue;
+          }
+          if (size >= 20 * 1024 * 1024 && !known.has(path)) {
+            large.push({ path, size, kind });
+            continue;
+          }
           const bytes = await this.read(path);
           if (bytes.length !== size) throw incomplete();
           entries.push({ path, kind, bytes });
@@ -128,6 +275,23 @@ export class Notes implements Vault {
     };
     await visit("");
     const seen = new Set(entries.map(e => e.path));
+    // Only missing tracked identities can turn oversized additions into
+    // notes. Keep the planner in charge of one-to-one move allocation.
+    const missing = new Set(tracked.filter(t => !seen.has(t.path))
+      .map(t => t.localSha === undefined ? t.base : t.localSha).filter(Boolean));
+    for (const { path, size } of large) {
+      let candidate = missing.size > 0;
+      if (candidate && this.mobile) {
+        try { candidate = missing.has(await this.localHash(path, size, true)); }
+        catch { throw new SyncError("Possible large note move. Reconcile from a computer before removing tracked notes."); }
+      }
+      if (candidate) {
+        const bytes = await this.read(path);
+        if (bytes.length !== size) throw incomplete();
+        entries.push({ path, kind: "file", bytes });
+      } else entries.push({ path, kind: "unmanaged" });
+      seen.add(path);
+    }
     // If a listing silently omitted a tracked file, never infer a deletion.
     // Avoid probing through obstructions or a missing ancestor.
     const folders = new Set(entries.filter(e => e.kind === "folder").map(e => e.path));
@@ -189,12 +353,7 @@ export class Notes implements Vault {
           if (left.dev === identity.dev && left.ino === identity.ino) await disk.unlink(temp);
         }
       }
-      // Windows cannot open directories with fs.open. Journal evidence
-      // remains active on every platform, including after directory sync.
-      if (!/^(?:[a-z]:|\\)/i.test(this.root)) {
-        const dir = await disk.open(this.root, "r");
-        try { await dir.sync(); } finally { await dir.close(); }
-      }
+      await this.syncRoot();
     } catch {
       throw new SyncError(`Desktop creation of ${path} could not be confirmed. Check for an occupied name, hard link and sync support, and hidden staging files. Review both versions before retrying.`);
     }
