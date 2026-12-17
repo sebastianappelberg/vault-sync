@@ -179,7 +179,7 @@ test("corrupt cached range or changed GitHub asset ID fetches fresh bytes", asyn
   expect(requests).toEqual(["2","3"]);
 });
 
-test("failed upload with a starter retries on a new release and reuses only the verified asset", async () => {
+test.each([502, 422])("upload HTTP %i with a starter retries on a new release and reuses only the verified asset", async status => {
   const releases = [release], data = Uint8Array.of(1,2), sha = digest(data);
   const uploads: number[] = [];
   const client = () => new Assets(async req => {
@@ -191,7 +191,7 @@ test("failed upload with a starter retries on a new release and reuses only the 
     const id = Number(url.pathname.split("/").at(-2));
     if (req.method === "POST") {
       uploads.push(id);
-      return respond(id === 1 ? 502 : 201);
+      return respond(id === 1 ? status : 201);
     }
     if (req.method && req.method !== "GET") throw new Error("unexpected mutation");
     return respond(200, uploads.includes(id) ? [{ ...metadata, id, name: sha + ".pdf",
@@ -229,4 +229,22 @@ test.each([true, false])("identifies rejected library operation without leaking 
   await expect(result).rejects.toThrow(create ? /release creation.*book.pdf.*HTTP 403/ : /upload.*book.pdf.*HTTP 403/);
   await expect(result).rejects.not.toThrow(/private transport details/);
   expect(posts).toBe(1);
+});
+
+test.each([201, 422])("reports a pending upload when the final release is listed after HTTP %i", async status => {
+  const posts: string[] = [];
+  const assets = new Assets(async req => {
+    const upload = req.url.includes("/assets");
+    if (req.method === "POST") {
+      posts.push(upload ? "upload" : "create");
+      return respond(posts.length < 6 ? 502 : upload ? 201 : status);
+    }
+    if (upload) return respond(200, posts.includes("upload") ? [metadata] : []);
+    return respond(200, posts.length >= 6 ? [release] : []);
+  }, "me/test", "", async () => {}, () => {});
+  const ensure = () => assets.ensure("book.pdf", Uint8Array.of(1,2), hash);
+  await expect(ensure()).rejects.toThrow(/Library upload pending for book\.pdf.*safe to retry Sync now/i);
+  expect(posts).toEqual(Array(6).fill("create"));
+  await expect(ensure()).resolves.toEqual(record);
+  expect(posts.slice(6)).toEqual(["upload"]);
 });

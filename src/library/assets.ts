@@ -59,6 +59,7 @@ export class Assets {
   async ensure(path: string, bytes: Uint8Array, hash: string): Promise<RecordEntry> {
     const name = filename(path, hash);
     let failure = "";
+    let requestedTag: string | undefined;
     let refusedTarget: string | undefined;
     // Six mutation attempts, each followed by a fresh listing, including the last.
     for (let attempt = 0; ; attempt++) {
@@ -77,8 +78,11 @@ export class Assets {
       check(!create || number <= 9999);
       const tag = "library-" + String(number).padStart(4,"0");
       const target = create ? tag : String(last.id);
+      if (attempt === 6 && requestedTag && releases.some(r => r.tag_name === requestedTag))
+        throw new SyncError("Library upload pending for " + path + ". The release exists. It is safe to retry Sync now.");
       if (attempt === 6 || target === refusedTarget) throw new SyncError(failure);
       await this.identity();
+      requestedTag = create ? tag : undefined;
       this.progress(create ? "Creating library release" : "Uploading " + path);
       this.releases = undefined;
       // Re-list after every mutation, even when the response was lost.
