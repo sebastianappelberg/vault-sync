@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { expect, test, vi } from "vitest";
 import { digest } from "../src/library/assets";
 import { sendVerified } from "../src/sync/publication";
-import { publishWindows, windowsPath } from "../src/sync/windows";
+import { publishWindows, script as windowsScript, windowsPath } from "../src/sync/windows";
 
 const data = Uint8Array.of(0, 255, 26, 13, 10);
 const hash = digest(data);
@@ -48,6 +48,40 @@ test.each(["ok", "short", "corrupt", "journal", "occupied", "missing", "partial"
   } else expect(end).toHaveBeenCalledWith();
 });
 
+test("Windows script keeps directory locks share-read-only until rename handoff", () => {
+  expect(windowsScript).toContain(
+    "$lock = $api::CreateFileW($dir,2147483648,1,[intptr]::Zero,3,0x02200000,[intptr]::Zero)",
+  );
+  expect(windowsScript).toContain(
+    "$h = $api::CreateFileW($stage,3221291008,0,[intptr]::Zero,1,128,[intptr]::Zero)",
+  );
+  const checkBody = windowsScript.match(/function CheckDir\(\$l\)\s*\{[\s\S]*?\n  \}/)?.[0] ?? "";
+  expect(checkBody).toContain("$api::GetFileInformationByHandleEx($l,9,$tag,$tag.Length)");
+  expect(checkBody).toContain("($attr -band 0x410) -ne 16");
+  const stageIdx = windowsScript.indexOf("$h = $api::CreateFileW($stage,");
+  const readyIdx = windowsScript.indexOf("$outputStream.WriteByte(1)");
+  const commitIdx = windowsScript.indexOf("$inputStream.ReadByte() -ne 1");
+  const pubLockLine = "$pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)";
+  const pubLockIdx = windowsScript.indexOf(pubLockLine);
+  const checkPubIdx = windowsScript.indexOf("CheckDir $pubLock");
+  const disposeLockIdx = windowsScript.indexOf("$locks[-1].Dispose()");
+  const renameIdx = windowsScript.indexOf("$api::SetFileInformationByHandle($h,3,$info,$info.Length)");
+  const fileDisposeIdx = windowsScript.indexOf("$file.Dispose()");
+  const keepAlivePubIdx = windowsScript.indexOf("[GC]::KeepAlive($pubLock)");
+  expect(stageIdx).toBeGreaterThan(-1);
+  expect(readyIdx).toBeGreaterThan(stageIdx);
+  expect(commitIdx).toBeGreaterThan(readyIdx);
+  expect(windowsScript.slice(0, commitIdx)).not.toMatch(/CreateFileW\([^,]+,[^,]+,3,/);
+  expect(windowsScript.slice(stageIdx, readyIdx)).toContain("foreach ($l in $locks) { CheckDir $l }");
+  expect(windowsScript.slice(commitIdx, pubLockIdx)).toContain("foreach ($l in $locks) { CheckDir $l }");
+  expect(pubLockIdx).toBeGreaterThan(commitIdx);
+  expect(checkPubIdx).toBeGreaterThan(pubLockIdx);
+  expect(disposeLockIdx).toBeGreaterThan(checkPubIdx);
+  expect(renameIdx).toBeGreaterThan(disposeLockIdx);
+  expect(fileDisposeIdx).toBeGreaterThan(renameIdx);
+  expect(keepAlivePubIdx).toBeGreaterThan(fileDisposeIdx);
+});
+
 test.skipIf(process.platform !== "win32")("native NTFS exclusive placement and junction refusal", async () => {
   expect(windowsPath("C:\\", "file.md")).toBe(false);
   const base = await fs.mkdtemp(join(tmpdir(), "forge-"));
@@ -64,6 +98,7 @@ test.skipIf(process.platform !== "win32")("native NTFS exclusive placement and j
     await put("A/B/locked.md", async () => {
       const stage = join(dir, (await fs.readdir(dir)).find(name => name.endsWith(".part"))!);
       await expect(fs.rename(dir, join(base, "moved"))).rejects.toThrow();
+      await expect(fs.rename(join(root, "A"), join(base, "moved-a"))).rejects.toThrow();
       await expect(fs.rename(stage, join(root, "swapped"))).rejects.toThrow();
       await expect(fs.writeFile(stage, "edit")).rejects.toThrow();
     });

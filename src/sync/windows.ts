@@ -36,6 +36,13 @@ try {
   $drive = [IO.DriveInfo]::new($root.Substring(0,3))
   if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { exit 1 }
   $parts = $env:FORGE_PATH.Split('/')
+  function CheckDir($l) {
+    # FileAttributeTagInfo on the locked object, without another path lookup.
+    $tag = [byte[]]::new(8)
+    if (!$api::GetFileInformationByHandleEx($l,9,$tag,$tag.Length)) { exit 1 }
+    $attr = [BitConverter]::ToUInt32($tag,0)
+    if (($attr -band 0x410) -ne 16) { exit 1 }
+  }
   $locks = @()
   $dir = $root
   for ($i=0; $i -lt $parts.Length; $i++) {
@@ -47,20 +54,17 @@ try {
         if (!$api::CreateDirectoryW($dir,[intptr]::Zero)) { exit 1 }
       } elseif ($matchesHere.Count -ne 1 -or ![string]::Equals([IO.Path]::GetFileName($matchesHere[0]),$name)) { exit 1 }
     }
-    # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT, share read only.
+    # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT, share read only (deny write and delete/rename).
     $lock = $api::CreateFileW($dir,2147483648,1,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
     if ($lock.IsInvalid) { exit 1 }
     $locks += $lock
-    # FileAttributeTagInfo on the locked object, without another path lookup.
-    $tag = [byte[]]::new(8)
-    if (!$api::GetFileInformationByHandleEx($lock,9,$tag,$tag.Length)) { exit 1 }
-    $attr = [BitConverter]::ToUInt32($tag,0)
-    if (($attr -band 0x410) -ne 16) { exit 1 }
+    CheckDir $lock
   }
   $stage = [IO.Path]::Combine($dir,'.forge-vault-sync-'+[guid]::NewGuid().ToString()+'.part')
   # GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, CREATE_NEW.
   $h = $api::CreateFileW($stage,3221291008,0,[intptr]::Zero,1,128,[intptr]::Zero)
   if ($h.IsInvalid) { exit 1 }
+  foreach ($l in $locks) { CheckDir $l }
   $file = [IO.FileStream]::new($h,[IO.FileAccess]::ReadWrite)
   $inputStream = [Console]::OpenStandardInput()
   $outputStream = [Console]::OpenStandardOutput()
@@ -88,8 +92,16 @@ try {
   $info = [byte[]]::new($offset+6+$dest.Length)
   [BitConverter]::GetBytes([int]$dest.Length).CopyTo($info,$offset)
   $dest.CopyTo($info,$offset+4)
+  foreach ($l in $locks) { CheckDir $l }
+  # $stage is exclusively open inside $dir, keeping $dir non-empty so it cannot become a junction.
+  # Hand off only $dir's lock to share read+write (still denying delete/rename) for FileRenameInfo.
+  $pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
+  if ($pubLock.IsInvalid) { exit 1 }
+  CheckDir $pubLock
+  $locks[-1].Dispose()
   if (!$api::SetFileInformationByHandle($h,3,$info,$info.Length)) { exit 1 }
   $file.Dispose()
+  [GC]::KeepAlive($pubLock)
   [GC]::KeepAlive($locks)
   exit 0
 } catch { exit 1 }
