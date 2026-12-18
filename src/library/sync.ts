@@ -22,7 +22,7 @@ export interface LibraryReview {
 }
 export interface Library {
   selection: Selection;
-  vault: Pick<Notes, "canPublish" | "publishBook" | "root" | "inventory" | "libraryBytes" | "absent" | "createLibrary" | "mobile" | "stage" | "stageDesktop" | "staged" | "localHash">;
+  vault: Pick<Notes, "canPublish" | "publishBook" | "root" | "inventory" | "libraryBytes" | "absent" | "createLibrary" | "mobile" | "durableWrites" | "stage" | "stageDesktop" | "staged" | "localHash">;
   progress(message: string): void;
   pending(message: string): void;
   review?(change: LibraryReview): Promise<boolean>;
@@ -149,6 +149,7 @@ export async function syncLibrary(git: Git, assets: Assets, state: State, save: 
             state = { ...state, libraryWrites: [...writes], libraryProtected: [...protectedWrites] };
             await save(state);
           });
+          if (vault.durableWrites) protectedWrites.delete(path);
           await settleDownload(path, remote.sha256);
           await cache.clear();
           continue;

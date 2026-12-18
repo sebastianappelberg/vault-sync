@@ -1730,20 +1730,516 @@ test.skipIf(process.platform !== "linux").each(["transfer", "journal", "occupied
       interrupt = false;
       const result = await d.run(false, true);
       expect(await fs.readFile(join(root, "README.md"), "utf8")).toBe("initial");
-      if (["occupied", "missing", "damaged"].includes(fault)) {
+      if (fault === "occupied") {
         expect(result.pending.join()).toContain("incomplete download");
-        if (fault !== "missing") expect(await fs.readFile(book, "utf8")).toBe(fault === "occupied" ? "owner" : "corrupt!");
+        expect(await fs.readFile(book, "utf8")).toBe("owner");
+      } else if (fault === "missing") {
+        expect(result.pending.join()).not.toContain("incomplete download");
+        expect(result.pending.join()).toContain("Index removal deferred: Book.pdf");
+      } else if (fault === "damaged") {
+        expect(result.pending).toEqual([]);
+        expect(await fs.readFile(book, "utf8")).toBe("corrupt!");
+        expect(JSON.parse(s.read(".library/index.json"))["Book.pdf"].sha256).toBe(digest(bytes("corrupt!")));
       } else {
         expect(result.pending).toEqual([]);
         expect(await fs.readFile(book, "utf8")).toBe("verified");
         expect(await fs.readFile(join(root, "Book.epub"), "utf8")).toBe("epub");
         expect((await journal.load()).libraryWrites).toEqual([]);
       }
-      expect(count()).toBe(2);
-      expect(s.head).toBe(head);
+      expect(count()).toBe(fault === "damaged" ? 3 : 2);
+      if (fault === "damaged") expect(s.head).not.toBe(head);
+      else expect(s.head).toBe(head);
     } finally {
       Object.defineProperty(process, "platform", platform);
       vi.restoreAllMocks();
       await fs.rm(parent, { recursive: true, force: true });
     }
   }, 30000);
+
+test.skipIf(process.platform !== "linux")("Linux desktop durableWrites clears rollback prompts after clean note and book writes", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "durable-"));
+  try {
+    const { s, count, index } = await libraryServer(), a = await libraryDevice(s);
+    a.files.set("Book.pdf", bytes("verified"));
+    await a.sync();
+    const d = await desktop(s, root, "linux");
+    expect(d.vault.durableWrites).toBe(true);
+    expect((await d.run(false, true)).status).toBe("synced");
+    expect(await fs.readFile(join(root, "README.md"), "utf8")).toBe("initial");
+    expect(await fs.readFile(join(root, "Book.pdf"), "utf8")).toBe("verified");
+    const journal = new Journal(connection(d.app)!);
+    expect((await journal.load()).effects ?? []).toEqual([]);
+    expect((await journal.load()).libraryProtected ?? []).toEqual([]);
+
+    // Editing the pulled note and book afterward proceeds without rollback/review prompts.
+    await fs.writeFile(join(root, "README.md"), "desktop edit");
+    await fs.writeFile(join(root, "Book.pdf"), "book edit");
+    const pending: string[] = [];
+    let outcome!: Outcome;
+    const review = vi.fn(async () => false);
+    const remove = vi.fn(async () => true);
+    await new Manual(d.app, s.http).run(d.vault, "fake", "Computer", r => { outcome = r; }, async () => false, {
+      vault: d.vault, selection: { mode: "all", folders: [] },
+      pending: m => pending.push(m), progress() {}, review, remove,
+    });
+    expect(outcome.status).toBe("synced");
+    expect(outcome.approvals).toEqual([]);
+    expect(s.read("README.md")).toBe("desktop edit");
+    expect(review).not.toHaveBeenCalled();
+    expect(pending).toEqual([]);
+    expect(index()["Book.pdf"].sha256).toBe(digest(bytes("book edit")));
+    expect(count()).toBe(2);
+
+    // Deleting the synced note and book afterward proceeds without rollback/review prompts.
+    await fs.unlink(join(root, "README.md"));
+    await fs.unlink(join(root, "Book.pdf"));
+    await new Manual(d.app, s.http).run(d.vault, "fake", "Computer", r => { outcome = r; }, async () => false, {
+      vault: d.vault, selection: { mode: "all", folders: [] },
+      pending: m => pending.push(m), progress() {}, review, remove,
+    });
+    expect(outcome.status).toBe("synced");
+    expect(outcome.approvals).toEqual([]);
+    expect(s.entries().some(e => e.path === "README.md")).toBe(false);
+    expect(review).not.toHaveBeenCalled();
+    expect(remove).toHaveBeenCalledWith(["Book.pdf"]);
+    expect(index()["Book.pdf"]).toBeUndefined();
+
+    // An interrupted publishBook STILL retains libraryProtected and prompts on damage/missing.
+    const b = await libraryDevice(s);
+    b.files.set("Crash.pdf", bytes("complete"));
+    await b.sync();
+    const publishBook = d.vault.publishBook.bind(d.vault);
+    const spy = vi.spyOn(d.vault, "publishBook").mockImplementationOnce(async (path, size, hash, transfer, beforeLink) => {
+      await publishBook(path, size, hash, transfer, beforeLink);
+      throw new Error("interrupted");
+    });
+    try { await expect(d.run(false, true)).rejects.toThrow("interrupted"); }
+    finally { spy.mockRestore(); }
+    expect((await journal.load()).libraryProtected).toContainEqual(["Crash.pdf", digest(bytes("complete"))]);
+    await fs.writeFile(join(root, "Crash.pdf"), "corrupt");
+    const afterCrash = await d.run(false, true);
+    expect(afterCrash.pending.join()).toContain("incomplete download");
+    expect(index()["Crash.pdf"].sha256).toBe(digest(bytes("complete")));
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}, 30000);
+
+test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+  "root removeEmptyFolder removes only exact empty folders and handles races safely", async () => {
+    const base = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "rmdir-"));
+    const root = join(base, "vault"), outside = join(base, "outside");
+    try {
+      await fs.mkdir(root);
+      await fs.mkdir(outside);
+      const { host } = await device(await server());
+      const desktopHost = { ...host, adapter: { ...host.adapter, getFullPath: () => root,
+        exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
+      const vault = new Notes(desktopHost as unknown as Vault, fs, process.platform);
+
+      if (process.platform === "darwin" || process.platform === "linux") {
+        await fs.mkdir(join(root, "CaseProbe"));
+        const caseInsensitive = await fs.lstat(join(root, "caseprobe")).then(() => true, () => false);
+        await fs.rmdir(join(root, "CaseProbe"));
+        if (caseInsensitive) {
+          await fs.mkdir(join(root, "empty"));
+          await expect(vault.removeEmptyFolder("empty")).rejects.toThrow("could not be confirmed");
+          expect((await fs.lstat(join(root, "empty"))).isDirectory()).toBe(true);
+          return;
+        }
+      }
+
+      // Empty root folder is removed cleanly.
+      await fs.mkdir(join(root, "empty"));
+      expect(await vault.removeEmptyFolder("empty")).toBe(true);
+      await expect(fs.lstat(join(root, "empty"))).rejects.toMatchObject({ code: "ENOENT" });
+
+      // Missing folder returns false.
+      expect(await vault.removeEmptyFolder("missing")).toBe(false);
+
+      // Non-empty folder with a regular file returns false without deleting.
+      await fs.mkdir(join(root, "nonempty"));
+      await fs.writeFile(join(root, "nonempty", "a.md"), "keep");
+      expect(await vault.removeEmptyFolder("nonempty")).toBe(false);
+      expect(await fs.readFile(join(root, "nonempty", "a.md"), "utf8")).toBe("keep");
+
+      // Non-empty folder with only a hidden dotfile returns false without deleting.
+      await fs.mkdir(join(root, "dotdir"));
+      await fs.writeFile(join(root, "dotdir", ".hidden"), "secret");
+      expect(await vault.removeEmptyFolder("dotdir")).toBe(false);
+      expect(await fs.readFile(join(root, "dotdir", ".hidden"), "utf8")).toBe("secret");
+
+      // Regular file returns false without deleting.
+      await fs.writeFile(join(root, "file.md"), "keep");
+      expect(await vault.removeEmptyFolder("file.md")).toBe(false);
+      expect(await fs.readFile(join(root, "file.md"), "utf8")).toBe("keep");
+
+      // Symlink to an empty directory returns false; neither symlink nor target is deleted.
+      await fs.symlink(outside, join(root, "dirlink"));
+      expect(await vault.removeEmptyFolder("dirlink")).toBe(false);
+      expect(await fs.readlink(join(root, "dirlink"))).toBe(outside);
+      expect((await fs.lstat(outside)).isDirectory()).toBe(true);
+
+      // Symlink to a file returns false without deleting.
+      await fs.symlink(join(root, "file.md"), join(root, "filelink"));
+      expect(await vault.removeEmptyFolder("filelink")).toBe(false);
+      expect(await fs.readlink(join(root, "filelink"))).toBe(join(root, "file.md"));
+
+      // Case-mismatched folder spelling returns false without deleting.
+      await fs.mkdir(join(root, "CaseDir"));
+      expect(await vault.removeEmptyFolder("casedir")).toBe(false);
+      expect((await fs.lstat(join(root, "CaseDir"))).isDirectory()).toBe(true);
+
+      // TOCTOU race: folder swapped to a symlink right before unlinkat returns false cleanly.
+      await fs.mkdir(join(root, "raced"));
+      const racingDisk = {
+        ...fs,
+        async open(path: string, flags: string | number, mode?: number) {
+          if (path === root) {
+            await fs.rmdir(join(root, "raced"));
+            await fs.symlink(outside, join(root, "raced"));
+          }
+          return fs.open(path, flags, mode);
+        },
+      };
+      const racingVault = new Notes(desktopHost as unknown as Vault, racingDisk, process.platform);
+      expect(await racingVault.removeEmptyFolder("raced")).toBe(false);
+      expect(await fs.readlink(join(root, "raced"))).toBe(outside);
+      expect((await fs.lstat(outside)).isDirectory()).toBe(true);
+
+      // TOCTOU race: folder populated right before unlinkat returns false cleanly.
+      await fs.mkdir(join(root, "filled"));
+      const fillingDisk = {
+        ...fs,
+        async open(path: string, flags: string | number, mode?: number) {
+          if (path === root) await fs.writeFile(join(root, "filled", "new.md"), "owner");
+          return fs.open(path, flags, mode);
+        },
+      };
+      const fillingVault = new Notes(desktopHost as unknown as Vault, fillingDisk, process.platform);
+      expect(await fillingVault.removeEmptyFolder("filled")).toBe(false);
+      expect(await fs.readFile(join(root, "filled", "new.md"), "utf8")).toBe("owner");
+
+      // TOCTOU race: case-only rename right before unlinkat returns false cleanly without deleting.
+      await fs.mkdir(join(root, "Notes"));
+      const renameDisk = {
+        ...fs,
+        async open(path: string, flags: string | number, mode?: number) {
+          if (path === root) await fs.rename(join(root, "Notes"), join(root, "notes"));
+          return fs.open(path, flags, mode);
+        },
+      };
+      const renameVault = new Notes(desktopHost as unknown as Vault, renameDisk, process.platform);
+      expect(await renameVault.removeEmptyFolder("Notes")).toBe(false);
+      expect((await fs.lstat(join(root, "notes"))).isDirectory()).toBe(true);
+
+      // F3 race: folder removed between readdir and lstat returns false instead of aborting.
+      await fs.mkdir(join(root, "vanishing"));
+      let removed = false;
+      const vanishDisk = {
+        ...fs,
+        lstat: (async (path: string, options?: { bigint: true }) => {
+          if (!removed && path === join(root, "vanishing")) {
+            removed = true;
+            await fs.rmdir(join(root, "vanishing"));
+          }
+          return options ? fs.lstat(path, options) : fs.lstat(path);
+        }) as typeof fs.lstat,
+      };
+      const vanishVault = new Notes(desktopHost as unknown as Vault, vanishDisk, process.platform);
+      expect(await vanishVault.removeEmptyFolder("vanishing")).toBe(false);
+      expect(removed).toBe(true);
+
+      // Symlinked vault root is refused before unlinkat.
+      const symroot = join(base, "symroot");
+      await fs.symlink(outside, symroot);
+      await fs.mkdir(join(outside, "target"));
+      const symHost = { ...desktopHost, adapter: { ...desktopHost.adapter, getFullPath: () => symroot } };
+      const symVault = new Notes(symHost as unknown as Vault, fs, process.platform);
+      await expect(symVault.removeEmptyFolder("target")).rejects.toThrow();
+      expect((await fs.lstat(join(outside, "target"))).isDirectory()).toBe(true);
+
+      // Nested, hidden, unsafe paths and unsupported platforms are rejected.
+      await expect(vault.removeEmptyFolder("sub/empty")).rejects.toThrow();
+      await expect(vault.removeEmptyFolder(".hidden")).rejects.toThrow();
+      await expect(vault.removeEmptyFolder("../outside")).rejects.toThrow();
+      const winVault = new Notes(desktopHost as unknown as Vault, fs, "win32");
+      await expect(winVault.removeEmptyFolder("CaseDir")).rejects.toThrow();
+      const manualVault = new Notes(desktopHost as unknown as Vault, fs, "manual");
+      await expect(manualVault.removeEmptyFolder("CaseDir")).rejects.toThrow();
+    } finally { await fs.rm(base, { recursive: true, force: true }); }
+  });
+
+test.skipIf(process.platform !== "linux")("Linux desktop F5 removes empty root folder automatically while file deletion stays pending", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "f5-root-"));
+  try {
+    const s = await server();
+    await s.put("README.md", null);
+    await s.put("Empty", "from remote");
+    await fs.mkdir(join(root, "empty"));
+    const d = await desktop(s, root, "linux");
+    expect(d.vault.manualPull({ kind: "removeEmptyFolder", path: "empty", expected: null, bytes: null, after: [] })).toBe(false);
+    expect(d.vault.manualPull({ kind: "removeEmptyFolder", path: "sub/empty", expected: null, bytes: null, after: [] })).toBe(true);
+    expect(d.vault.manualPull({ kind: "replace", path: "note.md", expected: bytes("old"), bytes: null, after: [] })).toBe(true);
+    expect(() => d.vault.preflight([{ kind: "removeEmptyFolder", path: "empty", expected: null, bytes: null, after: [] }])).not.toThrow();
+    expect(() => d.vault.preflight([{ kind: "replace", path: "note.md", expected: bytes("old"), bytes: null, after: [] }]))
+      .toThrow("Pending local removal");
+
+    const outcome = await d.run();
+    expect(outcome.status).toBe("synced");
+    expect(await fs.readFile(join(root, "Empty"), "utf8")).toBe("from remote");
+    expect(await fs.readdir(root)).toEqual(["Empty"]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux")("macOS root removeEmptyFolder invokes osascript unlinkat AT_REMOVEDIR and handles ok/stale/failure", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "mac-rmdir-"));
+  const spawn = childProcess.spawn;
+  try {
+    const { host } = await device(await server());
+    const desktopHost = { ...host, adapter: { ...host.adapter, getFullPath: () => root,
+      exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
+    const vault = new Notes(desktopHost as unknown as Vault, fs, "darwin");
+    expect(vault.manualPull({ kind: "removeEmptyFolder", path: "empty", expected: null, bytes: null, after: [] })).toBe(false);
+    expect(() => vault.preflight([{ kind: "removeEmptyFolder", path: "empty", expected: null, bytes: null, after: [] }])).not.toThrow();
+
+    await fs.mkdir(join(root, "empty"));
+    const results = ["ok\n", "stale\n"];
+    const launch = vi.spyOn(childProcess, "spawn").mockImplementation((cmd, args, opts) => {
+      expect(cmd).toBe("/usr/bin/osascript");
+      expect(args[0]).toBe("-l");
+      expect(args[1]).toBe("JavaScript");
+      expect(args[2]).toBe("-e");
+      expect(args[3]).toContain("fpathconf");
+      expect(args[3]).toContain("fpathconf(3, 11)");
+      expect(args[3]).toContain("unlinkat");
+      expect(args[3]).toContain("0x80");
+      expect(args[3]).toContain("fsync");
+      expect(JSON.parse(String(args[4]))).toBe("empty");
+      const output = results.shift();
+      const script = output === undefined ? "process.exit(1)" : `process.stdout.write(${JSON.stringify(output)})`;
+      return spawn(process.execPath, ["-e", script], opts);
+    });
+    expect(await vault.removeEmptyFolder("empty")).toBe(true);
+    expect(await vault.removeEmptyFolder("empty")).toBe(false);
+    await expect(vault.removeEmptyFolder("empty")).rejects.toThrow("could not be confirmed");
+    expect(launch).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.restoreAllMocks();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("F1 durableWrites is false on win32, manual and Android and retains rollback protection", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-durable-"));
+  try {
+    const { s, index } = await libraryServer(), a = await libraryDevice(s);
+    a.files.set("Book.pdf", bytes("verified"));
+    await a.sync();
+    expect(a.vault.durableWrites).toBe(false);
+
+    const d = await desktop(s, root, "win32");
+    expect(d.vault.durableWrites).toBe(false);
+    expect(new Notes(d.host as unknown as Vault, fs, "linux").durableWrites).toBe(true);
+    expect(new Notes(d.host as unknown as Vault, fs, "darwin").durableWrites).toBe(true);
+    expect(new Notes(d.host as unknown as Vault, fs, "manual").durableWrites).toBe(false);
+
+    // Simulate win32 automatic note and book placement without requiring PowerShell.
+    d.vault.atomicCreate = (path, content) => path === "README.md" && content.length > 0;
+    d.vault.replace = async (path, expected, next) => {
+      if (expected || !next) return false;
+      await fs.writeFile(join(root, path), next);
+      return true;
+    };
+    d.vault.canPublish = path => path === "Book.pdf";
+    d.vault.publishBook = async (path, size, hash, transfer, beforeLink) => {
+      const chunks: Uint8Array[] = [];
+      await transfer(async buf => { chunks.push(new Uint8Array(buf)); });
+      const data = Buffer.concat(chunks);
+      await beforeLink();
+      await fs.writeFile(join(root, path), data);
+      if (await d.vault.localHash(path, size) !== hash) throw new Error("hash");
+    };
+
+    const run = async () => {
+      const pending: string[] = [];
+      let outcome!: Outcome;
+      await new Manual(d.app, s.http).run(d.vault, "fake", "WindowsPC", r => { outcome = r; }, async () => false, {
+        vault: d.vault, selection: { mode: "all", folders: [] },
+        pending: m => pending.push(m), progress() {}, review: async () => false, remove: async () => true,
+      });
+      return { outcome, pending };
+    };
+
+    const first = await run();
+    expect(first.outcome.status).toBe("synced");
+    expect(first.pending).toEqual([]);
+    const journal = new Journal(connection(d.app)!);
+    const saved = await journal.load();
+    expect(saved.effects).toContainEqual({ path: "README.md", current: await blobSha(bytes("initial")) });
+    expect(saved.libraryProtected).toContainEqual(["Book.pdf", digest(bytes("verified"))]);
+
+    // Simulate losing the un-flushed Windows directory entry for Book.pdf after a power cut.
+    await fs.unlink(join(root, "Book.pdf"));
+    const afterBookLoss = await run();
+    expect(afterBookLoss.outcome.status).toBe("synced");
+    expect(afterBookLoss.pending.join()).toContain("incomplete download");
+    expect(index()["Book.pdf"].sha256).toBe(digest(bytes("verified")));
+
+    // Simulate losing the un-flushed Windows directory entry for README.md after a power cut.
+    await fs.unlink(join(root, "README.md"));
+    const afterNoteLoss = await run();
+    expect(afterNoteLoss.outcome.status).toBe("approval");
+    expect(afterNoteLoss.outcome.approvals[0]).toMatchObject({ direction: "rollback", paths: ["README.md"] });
+    expect(s.read("README.md")).toBe("initial");
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux")("F5 Linux root removeEmptyFolder refuses casefold, tmpfs casefold, ioctl failure and unverified filesystems", async () => {
+  const base = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "f5-linux-"));
+  const root = join(base, "vault");
+  const marker = join(base, "rmdir-called");
+  const spawn = childProcess.spawn;
+  try {
+    await fs.mkdir(root);
+    const { host } = await device(await server());
+    const desktopHost = { ...host, adapter: { ...host.adapter, getFullPath: () => root,
+      exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
+
+    interface HarnessCase {
+      fstype: number;
+      flags?: number;
+      ioctlError?: boolean;
+      fdinfo?: string;
+      mountinfo?: string;
+    }
+    const harness = String.raw`
+import builtins, ctypes, errno, fcntl, io, json, os, struct, sys
+cfg = json.loads(sys.argv[1])
+script = sys.argv[2]
+name = sys.argv[3]
+marker = sys.argv[4]
+
+real_rmdir = os.rmdir
+def wrapped_rmdir(path, *args, **kwargs):
+  with builtins.open(marker, "w") as m:
+    m.write("called")
+  return real_rmdir(path, *args, **kwargs)
+os.rmdir = wrapped_rmdir
+
+class FakeLibC:
+  class _Fstatfs:
+    argtypes = None
+    restype = None
+    def __call__(self, fd, buf):
+      assert fd == 3
+      struct.pack_into("L", buf, 0, cfg["fstype"])
+      return 0
+  fstatfs = _Fstatfs()
+ctypes.CDLL = lambda name, use_errno=False: FakeLibC()
+
+expected_req = (2 << 30) | (struct.calcsize("l") << 16) | (ord("f") << 8) | 1
+def fake_ioctl(fd, req, arg):
+  assert fd == 3
+  assert req == expected_req
+  if cfg.get("ioctlError"):
+    raise OSError(errno.ENOTTY, "Inappropriate ioctl for device")
+  out = bytearray(len(arg))
+  struct.pack_into("I", out, 0, cfg["flags"])
+  return bytes(out)
+fcntl.ioctl = fake_ioctl
+
+real_open = builtins.open
+def fake_open(path, *args, **kwargs):
+  if path == "/proc/self/fdinfo/3" and "fdinfo" in cfg:
+    return io.StringIO(cfg["fdinfo"])
+  if path == "/proc/self/mountinfo" and "mountinfo" in cfg:
+    return io.StringIO(cfg["mountinfo"])
+  return real_open(path, *args, **kwargs)
+builtins.open = fake_open
+
+sys.argv = ["-c", name]
+exec(compile(script, "<rmdir>", "exec"), {"__name__": "__main__"})
+`;
+
+    const runCase = async (
+      name: string,
+      cfg: HarnessCase,
+      disk: ConstructorParameters<typeof Notes>[1] = fs,
+    ) => {
+      await fs.rm(marker, { force: true });
+      const launch = vi.spyOn(childProcess, "spawn").mockImplementation((cmd, args, opts) => {
+        expect(cmd).toBe("/usr/bin/python3");
+        expect(args[0]).toBe("-I");
+        expect(args[1]).toBe("-c");
+        return spawn("/usr/bin/python3", ["-I", "-c", harness, JSON.stringify(cfg), String(args[2]), String(args[3]), marker], opts);
+      });
+      try {
+        const vault = new Notes(desktopHost as unknown as Vault, disk, "linux");
+        return await vault.removeEmptyFolder(name);
+      } finally {
+        expect(launch).toHaveBeenCalledOnce();
+        launch.mockRestore();
+      }
+    };
+
+    const expectRefused = async (
+      name: string,
+      cfg: HarnessCase,
+      disk: ConstructorParameters<typeof Notes>[1] = fs,
+    ) => {
+      await expect(runCase(name, cfg, disk)).rejects.toThrow("could not be confirmed");
+      await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+    };
+
+    // F5 exact reproduction: ext4 (0xef53) with FS_CASEFOLD_FL (0x40000000) + case-only rename race.
+    await fs.mkdir(join(root, "Notes"));
+    const renameDisk = {
+      ...fs,
+      async open(path: string, flags: string | number, mode?: number) {
+        if (path === root) await fs.rename(join(root, "Notes"), join(root, "notes"));
+        return fs.open(path, flags, mode);
+      },
+    };
+    await expectRefused("Notes", { fstype: 0xef53, flags: 0x40000000 }, renameDisk);
+    expect((await fs.lstat(join(root, "notes"))).isDirectory()).toBe(true);
+    await fs.rmdir(join(root, "notes"));
+
+    // f2fs (0xf2f52010) with FS_CASEFOLD_FL (0x40000000).
+    await fs.mkdir(join(root, "Dir"));
+    await expectRefused("Dir", { fstype: 0xf2f52010, flags: 0x40000000 });
+    expect((await fs.lstat(join(root, "Dir"))).isDirectory()).toBe(true);
+
+    // Unverified / potentially case-insensitive filesystems (vfat, overlayfs, xfs).
+    for (const fstype of [0x4d44, 0x794c7630, 0x58465342]) {
+      await expectRefused("Dir", { fstype, flags: 0 });
+      expect((await fs.lstat(join(root, "Dir"))).isDirectory()).toBe(true);
+    }
+
+    // FS_IOC_GETFLAGS fails with ENOTTY on ext4.
+    await expectRefused("Dir", { fstype: 0xef53, ioctlError: true });
+    expect((await fs.lstat(join(root, "Dir"))).isDirectory()).toBe(true);
+
+    // tmpfs (0x01021994) with flags = 0 but mountinfo reports casefold=utf8-12.1.0.
+    await expectRefused("Dir", {
+      fstype: 0x01021994,
+      flags: 0,
+      fdinfo: "pos:\t0\nmnt_id:\t999\n",
+      mountinfo: "999 1 0:97 / /tmp rw - tmpfs tmpfs rw,casefold=utf8-12.1.0\n",
+    });
+    expect((await fs.lstat(join(root, "Dir"))).isDirectory()).toBe(true);
+    await fs.rmdir(join(root, "Dir"));
+
+    // Control: ext4 (0xef53) without FS_CASEFOLD_FL (0x80000).
+    await fs.mkdir(join(root, "Notes"));
+    expect(await runCase("Notes", { fstype: 0xef53, flags: 0x80000 }, renameDisk)).toBe(false);
+    expect((await fs.lstat(join(root, "notes"))).isDirectory()).toBe(true);
+    await fs.rmdir(join(root, "notes"));
+
+    await fs.mkdir(join(root, "Exact"));
+    expect(await runCase("Exact", { fstype: 0xef53, flags: 0x80000 })).toBe(true);
+    await expect(fs.lstat(join(root, "Exact"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.stat(marker).then(() => true, () => false)).toBe(true);
+  } finally {
+    vi.restoreAllMocks();
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});

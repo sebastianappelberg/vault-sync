@@ -43,6 +43,11 @@ function remember(ports: Ports, state: State, path: string, current: SHA | null)
   return { ...state, effects: [...(state.effects ?? []).filter(e => e.path !== path), { path, current }] };
 }
 
+function forget(state: State, path: string): State {
+  if (!state.effects?.some(e => e.path === path)) return state;
+  return { ...state, effects: state.effects.filter(e => e.path !== path) };
+}
+
 // Only a confirmed publication advances bases and releases its notices.
 function confirmed(state: State, publication: Publication, rules: PathRules): State {
   const after = publication.after.filter(t => note(t.path, rules));
@@ -153,6 +158,7 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
     state = remember(ports, state, copy, item.sha);
     await ports.store.save(state);
     if (!await ports.vault.replace(copy, null, item.bytes)) throw new Error("Conflict rescue obstructed");
+    if (ports.vault.durableWrites) state = forget(state, copy);
     retained.push({ ...item, copy });
     local.push({ kind: "file", path: copy, bytes: item.bytes });
     state = enqueue(state, { path: item.path, copy });
@@ -417,7 +423,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
         continue passes;
       }
       state = protect(ports, update(state, action.after), action, pending.beforeHash);
-      state = remember(ports, state, path, pending.afterHash);
+      state = vault.durableWrites ? forget(state, path) : remember(ports, state, path, pending.afterHash);
       if (copy) state = enqueue(state, { path, copy });
       await store.save(state);
       state = await deliver(ports, rules, outcome, state);

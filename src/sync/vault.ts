@@ -10,12 +10,13 @@ import { publishWindows, windowsPath } from "./windows";
 import { SyncError } from "./error";
 
 declare function require(module: "child_process"): {
-  spawn(command: string, args: string[], options: { env: Record<string, string>; stdio: (number | "ignore")[] }): {
+  spawn(command: string, args: string[], options: { env: Record<string, string>; stdio: (number | "ignore" | "pipe")[]; timeout?: number }): {
+    stdout: { on(event: "data", callback: (data: Uint8Array) => void): void } | null;
     once(event: "error", callback: (error: Error) => void): void;
     once(event: "close", callback: (code: number | null) => void): void;
   };
 };
-declare function require(module: "fs"): { constants: { O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number } };
+declare function require(module: "fs"): { constants: { O_RDONLY: number; O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number } };
 declare function require(module: "process"): { platform: string };
 
 type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "configDir">;
@@ -50,6 +51,96 @@ const incomplete = () => new SyncError("Incomplete vault scan or unsafe path. Ch
 
 const LINK_SCRIPT =
   'import os,sys\nd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\ntry: os.link("/proc/self/fd/3",sys.argv[2],dst_dir_fd=d,follow_symlinks=True)\nfinally: os.close(d)';
+
+const RMDIR_LINUX_SCRIPT = String.raw`
+import ctypes, errno, fcntl, os, struct, sys
+name = sys.argv[1]
+if not name or name[0] == "." or any(c in "/\\:" or ord(c) < 32 for c in name):
+  sys.exit(1)
+buf = ctypes.create_string_buffer(256)
+libc = ctypes.CDLL(None, use_errno=True)
+libc.fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+libc.fstatfs.restype = ctypes.c_int
+if libc.fstatfs(3, buf) != 0:
+  sys.exit(1)
+fstype = struct.unpack_from("L", buf, 0)[0]
+# Allow only Linux filesystems whose case-sensitivity on fd 3 can be verified:
+# ext2/3/4 (0xef53), f2fs (0xf2f52010), btrfs (0x9123683e), tmpfs (0x01021994).
+if fstype not in (0xef53, 0xf2f52010, 0x9123683e, 0x01021994):
+  sys.exit(1)
+w = struct.calcsize("l")
+res = fcntl.ioctl(3, (2 << 30) | (w << 16) | (ord("f") << 8) | 1, bytes(w))
+if struct.unpack_from("I", res, 0)[0] & 0x40000000:
+  sys.exit(1)
+if fstype == 0x01021994:
+  with open("/proc/self/fdinfo/3") as f:
+    mnt = next((l.split(":", 1)[1].strip() for l in f if l.startswith("mnt_id:")), "")
+  with open("/proc/self/mountinfo") as f:
+    line = next((l.rstrip("\n") for l in f if l.split(" ", 1)[0] == mnt and " - " in l), "")
+  if not mnt or not line:
+    sys.exit(1)
+  pre, post = line.split(" - ", 1)
+  p, q = pre.split(" "), post.split(" ")
+  if len(p) < 6 or len(q) < 3 or q[0] != "tmpfs" or any(
+    o == "casefold" or o.startswith("casefold=") for o in (p[5] + "," + q[-1]).split(",")
+  ):
+    sys.exit(1)
+try:
+  os.rmdir(name, dir_fd=3)
+except OSError as e:
+  if e.errno in (errno.ENOENT, errno.ENOTEMPTY, errno.ENOTDIR, errno.EEXIST):
+    print("stale")
+    sys.exit(0)
+  raise
+os.fsync(3)
+print("ok")
+`;
+
+const RMDIR_MAC_SCRIPT = String.raw`
+function run(args) {
+  function check(ok) { if (!ok) throw Error("Mac rmdir stopped"); }
+  ObjC.bindFunction("__error", ["int *", []]);
+  ObjC.bindFunction("fpathconf", ["long", ["int", "int"]]);
+  ObjC.bindFunction("unlinkat", ["int", ["int", "char *", "int"]]);
+  ObjC.bindFunction("fsync", ["int", ["int"]]);
+  var name = JSON.parse(args[0]);
+  check(typeof name === "string" && name && name[0] !== "." && !/[\/\\:\x00-\x1f]/.test(name));
+  check(Number($.fpathconf(3, 11)) === 1);
+  var errno = $.__error();
+  errno[0] = 0;
+  if ($.unlinkat(3, name, 0x80) !== 0) {
+    var e = errno[0];
+    if (e === 2 || e === 17 || e === 20 || e === 66) return "stale";
+    throw Error("unlinkat failed: " + e);
+  }
+  check($.fsync(3) === 0);
+  return "ok";
+}
+`;
+
+function runUnlinkDir(command: string, args: string[], fd: number): Promise<"ok" | "stale" | "failed"> {
+  return new Promise(resolve => {
+    const child = require("child_process").spawn(command, args, {
+      env: {}, stdio: ["ignore", "pipe", "ignore", fd], timeout: 30000,
+    });
+    let out = "";
+    child.stdout?.on("data", data => {
+      if (out.length < 64) out += new TextDecoder().decode(data).slice(0, 64 - out.length);
+    });
+    let done = false;
+    const finish = (result: "ok" | "stale" | "failed") => {
+      if (done) return;
+      done = true;
+      resolve(result);
+    };
+    child.once("error", () => finish("failed"));
+    child.once("close", code => {
+      if (code !== 0) return finish("failed");
+      const trimmed = out.trim();
+      finish(trimmed === "ok" ? "ok" : trimmed === "stale" ? "stale" : "failed");
+    });
+  });
+}
 
 export type LinkHelper = readonly [command: string, args: string[]];
 
@@ -133,10 +224,20 @@ export class Notes implements Vault {
     }
   }
 
-  manualPull({ path, expected, bytes }: LocalAction) {
+  manualPull({ kind, path, expected, bytes }: LocalAction) {
     if (!this.disk) return false;
+    if (kind === "removeEmptyFolder") {
+      if (!safe(path) || !note(path + "/child", this))
+        throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
+      return !this.canRemoveEmptyFolder(path);
+    }
     if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
     return !bytes || !!expected || !this.atomicCreate(path, bytes);
+  }
+
+  canRemoveEmptyFolder(path: string) {
+    return !!this.disk && (this.platform === "linux" || this.platform === "darwin") &&
+      !path.includes("/") && safe(path) && note(path + "/child", this);
   }
 
   atomicCreate(path: string, bytes: Uint8Array) {
@@ -195,6 +296,9 @@ export class Notes implements Vault {
   }
 
   get mobile() { return !this.disk; }
+  get durableWrites() {
+    return this.disk !== null && (this.platform === "linux" || this.platform === "darwin");
+  }
   libraryPaths = new Set<string>();
 
   async inventory() {
@@ -408,11 +512,19 @@ export class Notes implements Vault {
   }
 
   preflight(actions: LocalAction[]) {
-    for (const { path, expected, bytes } of actions) {
+    const pendingRemovals = () =>
+      actions.filter(a => !a.bytes && !(a.kind === "removeEmptyFolder" && this.canRemoveEmptyFolder(a.path))).map(a => a.path);
+    for (const { kind, path, expected, bytes } of actions) {
+      if (kind === "removeEmptyFolder") {
+        if (!safe(path) || !note(path + "/child", this))
+          throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
+        if (this.canRemoveEmptyFolder(path)) continue;
+        throw new SyncError("Pending local removal of " + pendingRemovals().join(", ") +
+          ". Back up and review these paths against GitHub. Move them outside the vault manually or edit notes to keep them. Run Sync now again.");
+      }
       if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
       if (!bytes) {
-        const paths = actions.filter(a => !a.bytes).map(a => a.path);
-        throw new SyncError("Pending local removal of " + paths.join(", ") +
+        throw new SyncError("Pending local removal of " + pendingRemovals().join(", ") +
           ". Back up and review these paths against GitHub. Move them outside the vault manually or edit notes to keep them. Run Sync now again.");
       }
       this.desktopGuard(path, expected, bytes);
@@ -458,6 +570,8 @@ export class Notes implements Vault {
       try {
         const file = await this.disk.open(this.absolute(path), "wx", 0o600);
         try { await file.sync(); } finally { await file.close(); }
+        const dir = await this.disk.open(this.root, "r");
+        try { await dir.sync(); } finally { await dir.close(); }
       } catch (error) {
         if ((error as { code?: string })?.code === "EEXIST") return false;
         throw new SyncError(`Could not confirm creation of ${path}. Retry sync.`);
@@ -509,5 +623,32 @@ export class Notes implements Vault {
     if (!same(await this.read(path), next)) throw incomplete();
     return true;
   }
-  async removeEmptyFolder(): Promise<boolean> { throw incomplete(); }
+  async removeEmptyFolder(path: string): Promise<boolean> {
+    if (!this.canRemoveEmptyFolder(path)) throw incomplete();
+    let items: Item[];
+    try { items = await this.list(""); }
+    catch (error) {
+      if ((error as { code?: string })?.code === "ENOENT") return false;
+      throw error;
+    }
+    const matches = items.filter(i => this.pathKey(i.path) === this.pathKey(path));
+    if (matches.length !== 1 || matches[0]!.path !== path || matches[0]!.kind !== "folder") return false;
+    const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = require("fs").constants;
+    const flags = this.platform === "darwin" ? O_RDONLY | O_DIRECTORY | 0x20000000 : O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+    let outcome: "ok" | "stale" | "failed";
+    try {
+      const dir = await this.disk!.open(this.root, flags);
+      try {
+        outcome = this.platform === "darwin"
+          ? await runUnlinkDir("/usr/bin/osascript", ["-l", "JavaScript", "-e", RMDIR_MAC_SCRIPT, JSON.stringify(path)], dir.fd)
+          : await runUnlinkDir("/usr/bin/python3", ["-I", "-c", RMDIR_LINUX_SCRIPT, path], dir.fd);
+      } finally { await dir.close(); }
+    } catch (error) {
+      if (error instanceof SyncError) throw error;
+      throw new SyncError(`Desktop folder removal of ${path} could not be confirmed. Verify a case-sensitive volume or remove the empty folder manually and retry.`);
+    }
+    if (outcome === "ok") return true;
+    if (outcome === "stale") return false;
+    throw new SyncError(`Desktop folder removal of ${path} could not be confirmed. Verify a case-sensitive volume or remove the empty folder manually and retry.`);
+  }
 }

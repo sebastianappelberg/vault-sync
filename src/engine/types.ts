@@ -11,6 +11,8 @@ export interface Change { path: string; bytes: Uint8Array | null }
 export interface Vault {
   /** Keep an independent durable copy until publication on buffered filesystems. */
   buffered?: boolean;
+  /** Automatic local writes flush file and parent directory before returning. */
+  durableWrites?: boolean;
   /** May replay an interrupted empty-slot CAS without exposing partial bytes. */
   atomicCreate?(path: string, bytes: Uint8Array): boolean;
   /** Reject unsupported operations before starting an intent or making copies. */

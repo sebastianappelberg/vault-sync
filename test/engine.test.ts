@@ -861,3 +861,105 @@ it.each(["new", "conflict"])("F2 recognizes an oversized %s note placed from des
     expect(f.state!.tracked.find(t => t.path === placed.path)?.base).toBe(sha);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 }, 20000);
+
+describe("durableWrites rollback policy", () => {
+  it("allows editing or deleting a cleanly synced note on durableWrites vaults without rollback approval", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.setRemote("n.md", "first");
+    expect((await f.run()).status).toBe("synced");
+    expect(f.state?.effects ?? []).toEqual([]);
+    // Also clear any stale effects entry for the path on a subsequent clean replace.
+    f.state = { ...f.state!, effects: [{ path: "n.md", current: await blobSha(bytes("first")) }] };
+    await f.setRemote("n.md", "second");
+    expect((await f.run()).status).toBe("synced");
+    expect(f.state?.effects ?? []).toEqual([]);
+    expect(f.state?.backups?.length).toBeGreaterThan(0);
+
+    // Owner edits the note -> pushes cleanly without rollback prompt.
+    f.local = [file("n.md", "owner edit")];
+    const edited = await f.run();
+    expect(edited.status).toBe("synced");
+    expect(edited.approvals).toEqual([]);
+    expect(f.get("n.md")).toBe("owner edit");
+
+    // Owner deletes the note -> pushes deletion cleanly without rollback prompt.
+    f.local = [];
+    const deleted = await f.run();
+    expect(deleted.status).toBe("synced");
+    expect(deleted.approvals).toEqual([]);
+    expect(f.get("n.md")).toBeUndefined();
+  });
+
+  it("retains conflict protection bytes on durableWrites vaults without leaving a rollback prompt", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    f.local = [file("n.md", "mine")];
+    await f.setRemote("n.md", "theirs");
+    const result = await f.run();
+    expect(result.status).toBe("synced");
+    expect(f.state?.effects ?? []).toEqual([]);
+    expect(f.state?.backups?.length).toBeGreaterThan(0);
+    // Conflict copy lost before landing remotely is rescued from retained bytes.
+    f.local = [file("n.md", "theirs")];
+    const resync = await f.run();
+    expect(resync.status).toBe("synced");
+    expect(resync.approvals).toEqual([]);
+    expect(f.get("n.md")).toBe("theirs");
+  });
+
+  it.each([false, true])("still requires rollback approval after an interrupted write on durableWrites vaults (landed=%s)", async landed => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.setRemote("n.md", "first");
+    const replace = f.ports.vault.replace;
+    f.ports.vault.replace = async (...args) => {
+      if (landed) await replace(...args);
+      throw Error("crash");
+    };
+    await expect(f.run()).rejects.toThrow("crash");
+    expect(f.state?.pending?.kind).toBe("local");
+    f.ports.vault.replace = replace;
+    f.local = [file("n.md", "damaged")];
+    const head = f.remote.head;
+    const outcome = await f.run();
+    expect(outcome.status).toBe("approval");
+    expect(outcome.approvals[0]?.direction).toBe("rollback");
+    expect(f.remote.head).toBe(head);
+    expect(f.state?.backups?.length).toBeGreaterThan(0);
+  });
+
+  it("still requires rollback approval on non-durableWrites buffered vaults (Android)", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    await f.setRemote("n.md", "first");
+    expect((await f.run()).status).toBe("synced");
+    f.local = [file("n.md", "owner edit")];
+    const edited = await f.run();
+    expect(edited.status).toBe("approval");
+    expect(edited.approvals[0]?.direction).toBe("rollback");
+    f.local = [];
+    const deleted = await f.run();
+    expect(deleted.status).toBe("approval");
+    expect(deleted.approvals[0]?.direction).toBe("rollback");
+  });
+
+  it("still requires rollback approval after manual placement on durableWrites vaults", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.setRemote("n.md", "offered");
+    const sha = await blobSha(bytes("offered"));
+    f.state = { tracked: [], notePlacements: [["n.md", sha, sha]] };
+    f.local = [file("n.md", "offered")];
+    expect((await f.run()).status).toBe("synced");
+    f.local = [file("n.md", "changed")];
+    const outcome = await f.run();
+    expect(outcome.status).toBe("approval");
+    expect(outcome.approvals[0]?.direction).toBe("rollback");
+  });
+});
