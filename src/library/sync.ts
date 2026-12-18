@@ -215,10 +215,11 @@ export async function syncLibrary(git: Git, assets: Assets, state: State, save: 
         }
         if (localHash === remote.sha256) {
           const cache = new Chunks(target, vault.root, path, remote, await assets.verify(remote));
-          if (stages.delete(cache.binding)) {
-            await cache.clear();
-            state = { ...state, stages: [...stages] };
-          }
+          // An automatic publication may have landed just before a crash.
+          // It has a journal entry but no named stage to trigger cleanup.
+          const staged = stages.delete(cache.binding);
+          if (staged || writes.get(path) === localHash) await cache.clear();
+          if (staged) state = { ...state, stages: [...stages] };
           if (writes.has(path) || stagedCopy(path, localHash) && base !== localHash) await settleDownload(path, localHash);
           else bases.set(path, localHash);
           continue;

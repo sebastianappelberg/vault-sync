@@ -8,11 +8,13 @@ import type { Vault } from "obsidian";
 import { blobSha, type Outcome, type State } from "../src/engine";
 import { GitHub } from "../src/github/git";
 import type { Http } from "../src/github/http";
+import { disposableMacVault } from "../src/sync/macTrial";
 import { Manual } from "../src/sync/manual";
 import { activate, connection, Journal } from "../src/sync/store";
 import { linkHelpers, linkUnnamed, Notes } from "../src/sync/vault";
 import { respond } from "./fakeHttp";
 
+import { Chunks } from "../src/library/chunks";
 import { CHUNK, digest } from "../src/library/assets";
 import type { LibraryReview, Selection } from "../src/library/sync";
 
@@ -386,7 +388,7 @@ test("desktop link swaps at open cannot leak bytes or redirect creates or replac
       await fs.rename(join(base, "link"), path);
       return fs.open(path, flags);
     };
-    const vault = new Notes(host as unknown as Vault, { ...fs, open: swap });
+    const vault = new Notes(host as unknown as Vault, { ...fs, open: swap }, process.platform === "win32" ? "manual" : process.platform);
     await expect(vault.scan()).rejects.toThrow("Incomplete");
     expect((await vault.scan())[0]?.kind).toBe("symlink");
     await fs.unlink(leaf);
@@ -397,7 +399,7 @@ test("desktop link swaps at open cannot leak bytes or redirect creates or replac
     expect(a.adapter.readBinary).not.toHaveBeenCalled();
     expect(await fs.readdir(root)).toEqual([]);
     if (process.platform !== "linux") {
-      await expect(vault.replace("x.md", null, bytes("new"))).rejects.toThrow("requires Linux");
+      await expect(vault.replace("x.md", null, bytes("new"))).rejects.toThrow("Automatic creation unavailable");
       return;
     }
     const normal = new Notes(host as unknown as Vault, fs);
@@ -421,7 +423,7 @@ test("a parent link substituted after listing cannot redirect desktop reads", as
       await fs.symlink(outside, dir);
       return fs.open(path, flags);
     };
-    const vault = new Notes(host as unknown as Vault, { ...fs, open });
+    const vault = new Notes(host as unknown as Vault, { ...fs, open }, "manual");
     await expect(vault.scan()).rejects.toThrow("Incomplete");
     await expect(vault.replace("sub/new", null, bytes("x"))).rejects.toThrow("Pending desktop");
     expect(await fs.readdir(outside)).toEqual(["note"]);
@@ -802,7 +804,7 @@ test("desktop stages root and nested downloads without linking or unlinking libr
     } };
     const link = vi.fn(fs.link), unlink = vi.fn(fs.unlink);
     const disk = { ...fs, link, unlink };
-    const vault = new Notes(host as unknown as Vault, disk, "win32");
+    const vault = new Notes(host as unknown as Vault, disk, "manual");
     await fs.writeFile(join(root, "README.md"), "initial");
     const messages: string[] = [];
     const stage = (path: string) => messages.find(m => m.endsWith(": " + path))!.split(" ")[1]!;
@@ -1270,11 +1272,11 @@ test.each(["unchanged", "advanced"])("F10 crash before PATCH never confirms an u
   expect((await new Journal(connection(d.app)!).load()).libraryPushes).toBeUndefined();
 });
 
-async function desktop(s: Server, root: string, platform: string) {
+async function desktop(s: Server, root: string, platform: string, trial?: Notes) {
   const d = await device(s);
   const host = { ...d.host, adapter: { ...d.adapter, getFullPath: () => root,
     exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
-  const vault = new Notes(host as unknown as Vault, fs, platform);
+  const vault = trial ?? new Notes(host as unknown as Vault, fs, platform);
   const run = async (approve = false, library = false) => {
     let result!: Outcome;
     const pending: string[] = [];
@@ -1286,7 +1288,7 @@ async function desktop(s: Server, root: string, platform: string) {
   return { ...d, vault, run };
 }
 
-test.each(["win32", "darwin"])("%s desktop manual placement and Ubuntu Git round trip", async platform => {
+test.each(["manual", "darwin"])("%s desktop manual placement and Ubuntu Git round trip", async platform => {
   const root = await fs.mkdtemp(join(tmpdir(), "desktop-"));
   try {
     const s = await server(), android = await device(s);
@@ -1368,7 +1370,7 @@ test("old manual download cannot silently resurrect a deletion or reuse approval
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test.each(["win32", "darwin", ...(process.platform === "linux" ? ["linux"] : [])])(
+test.each(["manual", "darwin", ...(["linux", "win32"].includes(process.platform) ? [process.platform] : [])])(
   "%s desktop PDF and EPUB placement and no-op retry", async platform => {
     const root = await fs.mkdtemp(join(tmpdir(), "books-"));
     try {
@@ -1381,7 +1383,7 @@ test.each(["win32", "darwin", ...(process.platform === "linux" ? ["linux"] : [])
       const { pending } = await d.run(false, true);
       for (const ext of ["pdf", "epub"]) {
         const name = "Book." + ext, file = join(root, name);
-        if (platform !== "linux") {
+        if (platform === "manual" || platform === "darwin") {
           await expect(fs.stat(file)).rejects.toThrow();
           const stage = pending.find(m => m.endsWith(": " + name))!.split(" ")[1]!;
           await fs.rename(join(root, stage), file);
@@ -1415,7 +1417,7 @@ test.skipIf(process.platform !== "linux")("Linux rejects corrupt books and occup
 test("desktop merged review preserves both inputs and a placed merge publishes once", async () => {
   const root = await fs.mkdtemp(join(tmpdir(), "merge-"));
   try {
-    const s = await server(), d = await desktop(s, root, "win32");
+    const s = await server(), d = await desktop(s, root, "manual");
     const file = join(root, "README.md");
     await s.put("README.md", "one\ntwo\nthree\n");
     await fs.writeFile(file, s.read("README.md"));
@@ -1437,7 +1439,7 @@ test("desktop merged review preserves both inputs and a placed merge publishes o
 test("matching notes retain deletion history while another desktop pull waits", async () => {
   const root = await fs.mkdtemp(join(tmpdir(), "partial-"));
   try {
-    const s = await server(), d = await desktop(s, root, "win32");
+    const s = await server(), d = await desktop(s, root, "manual");
     await s.put("pending.md", "later");
     await fs.writeFile(join(root, "README.md"), "initial");
     expect((await d.run()).review!.actions).toHaveLength(1);
@@ -1481,7 +1483,7 @@ test("Android nested note round trip with desktop and a parent swap during revie
     });
     android.files.set(path, bytes("from Android"));
     await android.run();
-    const d = await desktop(s, vault, "win32");
+    const d = await desktop(s, vault, "manual");
     await fs.writeFile(join(vault, "README.md"), "initial");
     const action = (await d.run()).review!.actions[0]!;
     expect(action.path).toBe(path);
@@ -1508,7 +1510,7 @@ test("Android nested note round trip with desktop and a parent swap during revie
 test.each(["missing", "reverted", "torn"])("F1 manual note placement survives %s bytes after a successful retry", async fault => {
   const root = await fs.mkdtemp(join(tmpdir(), "rollback-"));
   try {
-    const s = await server(), d = await desktop(s, root, "win32");
+    const s = await server(), d = await desktop(s, root, "manual");
     const file = join(root, "README.md");
     if (fault === "reverted") {
       await fs.writeFile(file, "initial");
@@ -1533,7 +1535,7 @@ test.each(["missing", "reverted", "torn"])("F1 manual note placement survives %s
 test("F3 a placed conflict download cannot resurrect its deleted GitHub copy", async () => {
   const root = await fs.mkdtemp(join(tmpdir(), "conflict-"));
   try {
-    const s = await server(), d = await desktop(s, root, "win32");
+    const s = await server(), d = await desktop(s, root, "manual");
     await fs.writeFile(join(root, "README.md"), "device");
     const review = (await d.run()).review!;
     const copy = review.actions.find(a => a.path !== "README.md")!;
@@ -1550,5 +1552,98 @@ test("F3 a placed conflict download cannot resurrect its deleted GitHub copy", a
       direction: "placement", paths: [copy.path], head, expected: null,
     }));
     expect(s.head).toBe(head);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(!["linux", "win32", "darwin"].includes(process.platform)).each(["before", "after"])(
+  "desktop book recovery %s publication reuses the saved download", async boundary => {
+    const trial = process.platform === "darwin" ? await disposableMacVault(process.env.FORGE_TRIAL_PARENT ?? "/private/tmp") : undefined;
+    const root = trial?.root ?? await fs.mkdtemp(join(tmpdir(), "book-recovery-"));
+    try {
+      const { s, count } = await libraryServer(), a = await libraryDevice(s);
+      a.files.set("Book.pdf", bytes("verified"));
+      await a.sync();
+      const d = await desktop(s, root, process.platform, trial);
+      await fs.writeFile(join(root, "README.md"), "initial");
+      const publish = d.vault.publishBook.bind(d.vault);
+      const spy = vi.spyOn(d.vault, "publishBook").mockImplementationOnce(async (path, size, hash, transfer, prepare) => {
+        await publish(path, size, hash, transfer, async () => {
+          await prepare();
+          if (boundary === "before") throw new Error("interrupted");
+        });
+        throw new Error("interrupted");
+      });
+      try { await expect(d.run(false, true)).rejects.toThrow(); }
+      finally { spy.mockRestore(); }
+      const file = join(root, "Book.pdf");
+      if (boundary === "before") await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+      else expect(await fs.readFile(file, "utf8")).toBe("verified");
+      expect((await new Journal(connection(d.app)!).load()).libraryWrites).toEqual([["Book.pdf", digest(bytes("verified"))]]);
+      const head = s.head;
+      const clear = vi.spyOn(Chunks.prototype, "clear");
+      try {
+        expect((await d.run(false, true)).pending).toEqual([]);
+        expect(clear).toHaveBeenCalledOnce();
+      } finally { clear.mockRestore(); }
+      expect(await fs.readFile(file, "utf8")).toBe("verified");
+      expect((await new Journal(connection(d.app)!).load()).libraryWrites).toEqual([]);
+      expect(s.head).toBe(head);
+      expect(count()).toBe(1);
+    } finally { if (trial) await trial.close(); else await fs.rm(root, { recursive: true, force: true }); }
+  }, 30000);
+
+const recoveryPlatforms = ["darwin"];
+if (["linux", "win32"].includes(process.platform)) recoveryPlatforms.push(process.platform);
+for (const platform of recoveryPlatforms) {
+  const content = platform === "darwin" ? "" : "download";
+  test.each(["before", "after", "occupied", "changed upstream"])(
+    platform + " root note recovery on host filesystem (%s)", async mode => {
+      const root = await fs.mkdtemp(join(tmpdir(), "empty-note-"));
+      try {
+        const s = await server(), d = await desktop(s, root, platform);
+        const path = "Empty.md", dest = join(root, path);
+        await fs.writeFile(join(root, "README.md"), "initial");
+        await s.put(path, content);
+        const replace = d.vault.replace.bind(d.vault);
+        const spy = vi.spyOn(d.vault, "replace").mockImplementationOnce(async (...args) => {
+          if (mode === "after") await replace(...args);
+          throw new Error("interrupted");
+        });
+        try { await expect(d.run()).rejects.toThrow("interrupted"); }
+        finally { spy.mockRestore(); }
+        if (mode === "occupied") await fs.writeFile(dest, "owner");
+        if (mode === "changed upstream") await s.put(path, "new");
+        const head = s.head;
+        const result = await d.run();
+        if (mode === "occupied" || mode === "changed upstream") {
+          expect(result.approvals[0]?.direction).toBe("rollback");
+          if (mode === "occupied") expect(await fs.readFile(dest, "utf8")).toBe("owner");
+          else await expect(fs.stat(dest)).rejects.toMatchObject({ code: "ENOENT" });
+        } else {
+          expect(result.status).toBe("synced");
+          expect(await fs.readFile(dest, "utf8")).toBe(content);
+          expect((await d.run()).status).toBe("synced");
+          await fs.writeFile(dest, "editable", { flag: "r+" });
+        }
+        expect(s.head).toBe(head);
+      } finally { await fs.rm(root, { recursive: true, force: true }); }
+    }, 30000);
+}
+
+test("macOS empty create refuses a late occupant and leaves nonempty or nested pulls pending", async () => {
+  const root = await fs.mkdtemp(join(tmpdir(), "empty-note-"));
+  try {
+    const host = { configDir: ".obsidian", adapter: { getFullPath: () => root, exists: async () => false } };
+    const open = async (path: string, flags: string | number, mode?: number) => {
+      await fs.writeFile(path, "owner", { flag: "wx" });
+      return fs.open(path, flags, mode);
+    };
+    const vault = new Notes(host as unknown as Vault, { ...fs, open }, "darwin");
+    expect(await vault.replace("note.md", null, bytes(""))).toBe(false);
+    expect(await fs.readFile(join(root, "note.md"), "utf8")).toBe("owner");
+    expect(vault.atomicCreate("folder/new.md", bytes(""))).toBe(false);
+    expect(vault.atomicCreate("new.md", bytes("x"))).toBe(false);
+    expect(vault.canPublish("book.pdf")).toBe(false);
+    expect(await fs.readdir(root)).toEqual(["note.md"]);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });

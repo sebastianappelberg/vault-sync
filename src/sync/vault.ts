@@ -5,6 +5,7 @@ import type { Vault as Host } from "obsidian";
 import type { LocalAction, LocalEntry, State, Tracked, Vault } from "../engine";
 import { blobSha, same } from "../engine/content";
 import { note, parents } from "../engine/paths";
+import { publishWindows, windowsPath } from "./windows";
 import { SyncError } from "./error";
 
 declare function require(module: "child_process"): {
@@ -134,19 +135,32 @@ export class Notes implements Vault {
   manualPull({ path, expected, bytes }: LocalAction) {
     if (!this.disk) return false;
     if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
-    return !bytes || !!expected || !this.canPublish(path);
+    return !bytes || !!expected || !this.atomicCreate(path, bytes);
+  }
+
+  atomicCreate(path: string, bytes: Uint8Array) {
+    return this.canPublish(path) || (!!this.disk && this.platform === "darwin" &&
+      bytes.length === 0 && !path.includes("/") && safe(path) && note(path, this));
+  }
+
+  // Only the disposable harness overrides the desktop producer on Darwin.
+  protected get producer(): typeof publishWindows | undefined {
+    return this.platform === "win32" ? publishWindows : undefined;
   }
 
   canPublish(path: string) {
-    return !!this.disk && this.platform === "linux" && !path.includes("/") && safe(path) && !path.startsWith(".");
+    return !!this.disk && safe(path) && !path.startsWith(".") &&
+      ((this.platform === "linux" || this.platform === "darwin" && !!this.producer) && !path.includes("/") ||
+       this.platform === "win32" && windowsPath(this.root, path));
   }
 
-  private desktopGuard(path: string, expected: Uint8Array | null) {
+  private desktopGuard(path: string, expected: Uint8Array | null, bytes: Uint8Array) {
     // Only the open vault root is fixed.
+    if (this.disk && !expected && this.atomicCreate(path, bytes)) return;
     if (this.disk && (expected || path.includes("/")))
       throw new SyncError(`Pending desktop pull of ${path}. Save your version under a separate name, then copy the GitHub version here manually and retry. Desktop cannot safely replace files or create through subfolders.`);
     if (this.disk && this.platform !== "linux")
-      throw new SyncError(`Pending desktop pull of ${path}. Automatic root creation requires Linux. Copy the GitHub version to an empty name manually and retry.`);
+      throw new SyncError(`Pending desktop pull of ${path}. Automatic creation unavailable here. Copy the GitHub version to an empty name manually and retry.`);
   }
 
   private async list(dir: string): Promise<Item[]> {
@@ -279,7 +293,12 @@ export class Notes implements Vault {
     transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
     beforeLink: () => Promise<void>) {
     if (!this.canPublish(path) || !/\.(pdf|epub)$/i.test(path)) throw incomplete();
-    await this.publish(path, async file => {
+    if (this.producer) {
+      await this.producer(this.root, path, size, hash, transfer, async () => {
+        if (!await this.absent(path)) throw incomplete();
+        await beforeLink();
+      });
+    } else await this.publish(path, async file => {
       await transfer(chunk => file.writeFile(new Uint8Array(chunk)));
       if (await this.hashFile(file, size) !== hash || !await this.absent(path)) throw incomplete();
       await beforeLink();
@@ -395,7 +414,7 @@ export class Notes implements Vault {
         throw new SyncError("Pending local removal of " + paths.join(", ") +
           ". Back up and review these paths against GitHub. Move them outside the vault manually or edit notes to keep them. Run Sync now again.");
       }
-      this.desktopGuard(path, expected);
+      this.desktopGuard(path, expected, bytes);
       if (expected && (text(expected) === null || text(bytes) === null))
         throw new SyncError(`Pending binary or BOM update of ${path}. Back it up and reconcile manually before retrying.`);
     }
@@ -430,7 +449,30 @@ export class Notes implements Vault {
 
   async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null) {
     if (!next || !safe(path) || !note(path, this)) throw incomplete();
-    this.desktopGuard(path, expected);
+    this.desktopGuard(path, expected, next);
+    if (this.disk && this.platform === "darwin" && !next.length) {
+      // Only a zero-byte root note is complete at the instant of O_EXCL.
+      // No subsequent writes, metadata changes or cleanup by name.
+      if (!await this.absent(path)) return false;
+      try {
+        const file = await this.disk.open(this.absolute(path), "wx", 0o600);
+        try { await file.sync(); } finally { await file.close(); }
+      } catch (error) {
+        if ((error as { code?: string })?.code === "EEXIST") return false;
+        throw new SyncError(`Could not confirm creation of ${path}. Retry sync.`);
+      }
+      if (!same(await this.read(path), next)) throw incomplete();
+      return true;
+    }
+    if (this.disk && this.producer) {
+      if (!await this.absent(path)) return false;
+      await this.producer(this.root, path, next.length, bytesToHex(sha256(next)),
+        append => append(next.slice().buffer), async () => {
+          if (!await this.absent(path)) throw incomplete();
+        });
+      if (!same(await this.read(path), next)) throw incomplete();
+      return true;
+    }
     let dir = "";
     for (const part of [...parents(path), path]) {
       const matches = (await this.list(dir)).filter(i => this.pathKey(i.path) === this.pathKey(part));

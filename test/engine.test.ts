@@ -190,6 +190,24 @@ describe("recovery", () => {
 });
 
 describe("file and folder collisions", () => {
+  it.each(["clean deletion", "conflict"])("reviews a blocked nested create after a %s (F1)", async mode => {
+    const f = new Fixture();
+    await f.seed();
+    if (mode === "conflict") f.local = [file("n.md", "edited")];
+    f.local.push({ kind: "folder", path: "other" });
+    await f.setRemote("n.md", null);
+    await f.setRemote("n.md/sub/readme.md", "child");
+    await f.setRemote("other/free.md", "independent");
+    const vault = f.ports.vault;
+    vault.manualPull = action => !!action.expected || !action.bytes;
+    const replace = vi.spyOn(vault, "replace");
+    const { review } = await f.run();
+    expect(replace.mock.calls.map(([path]) => path)).toEqual(["other/free.md"]);
+    expect(review?.actions).toContainEqual(expect.objectContaining({ path: "n.md", bytes: null }));
+    expect(review?.actions).toContainEqual(expect.objectContaining({ path: "n.md/sub/readme.md", bytes: bytes("child") }));
+    if (mode === "conflict") expect(review?.actions).toContainEqual(expect.objectContaining({ path: copy, bytes: bytes("edited") }));
+  });
+
   it.each([true, false])("holds the entire conversion if a book blocks it (local folder=%s)", async folder => {
     const f = new Fixture();
     if (folder) {

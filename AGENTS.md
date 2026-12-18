@@ -5,6 +5,7 @@ The design is in the project document "Design: Vault Sync". This file records th
 ## Failure model
 
 - **One fault at a time.** At most one of these happens during a sync and its recovery: the app stops (a crash or power cut) at any point, a GitHub answer is lost or fails, or the owner edits, moves or deletes a file mid-sync.
+- **Private macOS staging exception (owner decision, 2026-12-18).** Only deliberate removal or bypass of protections on the plugin’s own private macOS staging files to alter their bytes is outside the model. This includes deliberately retaining a writable handle for that purpose. Ordinary edits (including editor saves), moves, deletion, stage substitution, occupied destinations and crashes remain covered. All vault files remain protected. The exception does not permit assuming protections succeeded, publishing by stage name, deleting a substituted file or weakening CAS. Fail closed if protection cannot be verified.
 - Concurrent changes on other devices or on GitHub's `main` are normal operation, not faults.
 - GitHub behaves as documented: a ref update without force refuses anything but a fast-forward, and blobs match their SHAs (the engine checks this). The vault port's `replace` is an atomic compare-and-swap.
 - Scenarios that need several faults at once (say, a second crash during recovery from the first, combined with an edit to a conflict copy) are outside the model. Treat findings that depend on them as follow-ups, not blockers.

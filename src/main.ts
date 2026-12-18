@@ -4,6 +4,7 @@ import { apiVersion, Platform, Plugin, PluginSettingTab, requestUrl, Setting, ty
 import { httpOver, type Http } from "./github/http";
 import { DiagnosticsModal, PROTOCOL_ACTION } from "./diagnostics/modal";
 import type { DiagnosticsHost, DiagnosticsSecrets } from "./diagnostics/runner";
+import { runMacTrial } from "./sync/macTrial";
 import { runMacProbe } from "./diagnostics/macProbe";
 import { DiagnosticsSession } from "./diagnostics/session";
 import { DEFAULT_SETTINGS, SECRET_IDS, type VaultSyncSettings } from "./settings";
@@ -167,6 +168,17 @@ class VaultSyncSettingTab extends PluginSettingTab {
         try {
           result.setText(await runMacProbe() + "\nOwner ACL changes can still allow edits. Sync is unchanged.");
         } catch { result.setText("Local probe unavailable."); }
+        finally { button.setDisabled(false); }
+      }));
+      const trial = new Setting(containerEl)
+        .setName("Disposable Mac placement trial")
+        .setDesc("Local only. Leaves about 10–21 MiB of synthetic files in a new /private/tmp folder. No key, network or vault files. Does not enable automatic placement.");
+      const trialResult = containerEl.createDiv({ cls: "forge-vault-sync-probe" });
+      trial.addButton(button => button.setButtonText("Run placement trial").onClick(async () => {
+        button.setDisabled(true);
+        trialResult.setText("Testing disposable files…");
+        try { trialResult.setText(await runMacTrial()); }
+        catch { trialResult.setText("Could not start the disposable trial."); }
         finally { button.setDisabled(false); }
       }));
     }

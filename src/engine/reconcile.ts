@@ -195,6 +195,26 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
   } else if (pending.action.kind === "replace") {
     const { path, copy, expected, after } = pending.action;
     const base = settled.tracked.find(t => t.path === path)?.base;
+    // A crash before a first exclusive create leaves no displaced bytes.
+    // Retry only the original verified upstream version, with the original
+    // intent still durable. Any occupied slot goes through normal recovery.
+    const bytes = pending.action.bytes;
+    if (!expected && !copy && !base && bytes && pending.afterHash &&
+        after[0]?.base === pending.afterHash && note(path, rules) &&
+        !settled.effects?.some(e => e.path === path) &&
+        vault.atomicCreate?.(path, bytes) &&
+        tree.entries.some(e => e.kind === "file" && e.path === path && e.sha === pending.afterHash) &&
+        await blobSha(bytes) === pending.afterHash) {
+      const local = await vault.scan(state.tracked, state.notePlacements);
+      const slots = new Slots(p => vault.pathKey(p), [...tree.entries, ...local]);
+      const ancestors = parents(path);
+      if (!local.some(e => vault.pathKey(e.path) === vault.pathKey(path)) &&
+          !ancestors.some(p => local.some(e => e.path === p && e.kind !== "folder")) &&
+          ![...ancestors, path].some(p => slots.alternate(p)) &&
+          (await git.tree()).head === tree.head) {
+        await vault.replace(path, null, bytes);
+      }
+    }
     // Even matching bytes could be the owner's edit before an interrupted CAS.
     const uncertain: SHA[] = [];
     if (base) uncertain.push(base);
@@ -323,8 +343,11 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
       const independent = new Set(work.remote.filter(c => !deleting && c.bytes &&
         !work.local.some(a => a.path === c.path || a.copy === c.path) &&
         holds(local, c.path, c.bytes)).map(c => c.path));
+      // A nested create must wait for manual removal of any file above it.
+      const occupied = new Set(local.map(e => rules.pathKey(e.path)));
+      const nonFolders = new Set(local.filter(e => e.kind !== "folder").map(e => rules.pathKey(e.path)));
       const automatic = work.local.filter(a => !manual.includes(a) && !copies.has(a.path) &&
-        !local.some(e => vault.pathKey(e.path) === vault.pathKey(a.path)));
+        !occupied.has(rules.pathKey(a.path)) && !parents(a.path).some(p => nonFolders.has(rules.pathKey(p))));
       if (!independent.size && !automatic.length) {
         if ((await git.tree()).head !== remote.head || !current(local, [], await scan())) continue;
         const placements = [...state.notePlacements ?? []];
