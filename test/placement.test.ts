@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { expect, test, vi } from "vitest";
 import { digest } from "../src/library/assets";
 import { sendVerified } from "../src/sync/publication";
-import { publishWindows, script as windowsScript, windowsPath } from "../src/sync/windows";
+import { publishWindows, script as windowsScript, windowsPath, windowsRoot } from "../src/sync/windows";
 
 const data = Uint8Array.of(0, 255, 26, 13, 10);
 const hash = digest(data);
@@ -82,6 +82,261 @@ test("Windows script keeps directory locks share-read-only until rename handoff"
   expect(keepAlivePubIdx).toBeGreaterThan(fileDisposeIdx);
 });
 
+test("windowsRoot validates local drive subdirectories without traversal or drive roots", () => {
+  for (const ok of ["C:\\vault", "C:\\vault\\", "c:/Users/Alice/Vault/", "C:\\a"]) {
+    expect(windowsRoot(ok)).toBe(true);
+  }
+  for (const bad of [
+    "C:\\",
+    "C:\\\\",
+    "C:/",
+    "C:vault",
+    "\\\\server\\share\\vault",
+    "C:\\a\\..\\vault",
+    "C:\\a\\.\\vault",
+    "C:\\a\\\\vault",
+    "C:\\\\vault",
+  ]) {
+    expect(windowsRoot(bad)).toBe(false);
+  }
+});
+
+test("Windows script binds required kernel32 entrypoints and enforces handle-level volume and ancestor gate", () => {
+  const bindings = [...windowsScript.matchAll(/^\s*Bind\s+(\w+)\s+(\S+)\s+@\(([^)]+)\)/gm)].map(match => ({
+    name: match[1],
+    result: match[2],
+    params: match[3],
+  }));
+  expect(bindings).toEqual([
+    { name: "CreateDirectoryW", result: "([bool])", params: "[string],[intptr]" },
+    { name: "CreateFileW", result: "$handle", params: "[string],[uint32],[int],[intptr],[int],[int],[intptr]" },
+    { name: "GetDriveTypeW", result: "([uint32])", params: "[string]" },
+    { name: "GetFileInformationByHandleEx", result: "([bool])", params: "$handle,[int],[byte[]],[int]" },
+    { name: "GetFinalPathNameByHandleW", result: "([uint32])", params: "$handle,[byte[]],[uint32],[uint32]" },
+    { name: "GetVolumeInformationByHandleW", result: "([bool])", params: "$handle,[intptr],[uint32],[intptr],[intptr],[intptr],[byte[]],[uint32]" },
+    { name: "SetFileInformationByHandle", result: "([bool])", params: "$handle,[int],[byte[]],[int]" },
+  ]);
+  expect(windowsScript).toContain("'kernel32.dll','Public,Static,PinvokeImpl','Standard',$result,$params,'Winapi','Unicode'");
+  expect(windowsScript).toContain("$method.SetImplementationFlags('PreserveSig')");
+  for (const forbidden of ["DriveInfo", "Add-Type", "Remove-Item", "DeleteFile"]) {
+    expect(windowsScript).not.toContain(forbidden);
+  }
+
+  const rootGateStart = windowsScript.indexOf("if ($i -eq 0) {");
+  const stageStart = windowsScript.indexOf("$stage = [IO.Path]::Combine");
+  expect(rootGateStart).toBeGreaterThan(windowsScript.indexOf("CheckDir $lock"));
+  expect(stageStart).toBeGreaterThan(rootGateStart);
+  const rootGate = windowsScript.slice(rootGateStart, stageStart);
+  const markers = [
+    "$api::GetVolumeInformationByHandleW($lock,[intptr]::Zero,0,[intptr]::Zero,[intptr]::Zero,[intptr]::Zero,$fs,261)",
+    "'NTFS'",
+    "$rootGuid = FinalPath $lock 1",
+    "$api::GetDriveTypeW($volRoot) -ne 3",
+    "$rootDos = FinalPath $lock 0",
+    "$api::CreateFileW($ancPath,0x80,7,[intptr]::Zero,3,0x02200000,[intptr]::Zero)",
+    "CheckDir $anc",
+    "$anc.Dispose()",
+    "if (!$leaf -or $leaf.Contains('\\')) { exit 1 }",
+  ];
+  let cursor = -1;
+  for (const marker of markers) {
+    const pos = rootGate.indexOf(marker);
+    expect(pos, marker).toBeGreaterThan(cursor);
+    cursor = pos;
+  }
+});
+
+test("Windows script regexes and F2 handle gate accept normal paths and reject mount points, junctions, shares and subst", () => {
+  const rootMatch = windowsScript.match(/\$root -match '([^']+)'/);
+  const guidMatch = windowsScript.match(/\$rootGuid -match '([^']+)'/);
+  expect(rootMatch).not.toBeNull();
+  expect(guidMatch).not.toBeNull();
+  const rootPattern = new RegExp(rootMatch![1]!);
+  const guidPattern = new RegExp(guidMatch![1]!);
+
+  expect(rootPattern.test("C:\\Vault")).toBe(true);
+  expect(rootPattern.test("d:\\a\\b")).toBe(true);
+  expect(rootPattern.test("\\\\server\\share\\Vault")).toBe(false);
+  expect(rootPattern.test("C:Vault")).toBe(false);
+
+  const sampleGuid = "\\\\?\\Volume{01234567-89ab-cdef-0123-456789ABCDEF}\\";
+  expect((sampleGuid + "Vault").match(guidPattern)?.[1]).toBe(sampleGuid);
+  expect("\\\\?\\UNC\\server\\share\\Vault".match(guidPattern)).toBeNull();
+  expect("\\\\?\\C:\\Vault".match(guidPattern)).toBeNull();
+  expect("\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}".match(guidPattern)).toBeNull();
+  expect("\\\\?\\Volume{not-a-guid}\\Vault".match(guidPattern)).toBeNull();
+
+  interface HandleNode {
+    attr: number;
+    fs?: string;
+    driveType?: number;
+    guidPath?: string;
+    dosPath?: string;
+  }
+  const volC = "\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\";
+  const volOther = "\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\";
+
+  function runF2Gate(inputRoot: string, nodes: Record<string, HandleNode>): boolean {
+    const trimmed = inputRoot.replace(/\//g, "\\").replace(/\\+$/, "");
+    if (trimmed.length <= 3 || !rootPattern.test(trimmed)) return false;
+    const rootParts = trimmed.split("\\");
+    if (rootParts.length < 2) return false;
+    for (let a = 1; a < rootParts.length; a++) {
+      if (!rootParts[a] || rootParts[a] === "." || rootParts[a] === "..") return false;
+    }
+    const lock = nodes[trimmed];
+    if (!lock || (lock.attr & 0x410) !== 16) return false;
+    if (lock.fs !== "NTFS") return false;
+
+    const finalPath = (node: HandleNode, flags: number): string | null => {
+      const value = flags === 1 ? node.guidPath : node.dosPath;
+      if (!value || value.length > 65535) return null;
+      let cap = 512;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (value.length < cap) return value;
+        cap = value.length + 1;
+      }
+      return null;
+    };
+
+    const rootGuid = finalPath(lock, 1);
+    const volMatch = rootGuid?.match(guidPattern);
+    if (!rootGuid || !volMatch) return false;
+    const volRoot = volMatch[1]!;
+    if (nodes[volRoot]?.driveType !== 3) return false;
+
+    const rootDos = finalPath(lock, 0);
+    if (!rootDos || !rootDos.toLowerCase().startsWith(("\\\\?\\" + trimmed.slice(0, 3)).toLowerCase())) return false;
+
+    let prevPrefix = "";
+    let ancPath = rootParts[0]! + "\\";
+    for (let a = 0; a < rootParts.length - 1; a++) {
+      if (a > 0) ancPath = a === 1 ? ancPath + rootParts[1]! : ancPath + "\\" + rootParts[a]!;
+      const anc = nodes[ancPath];
+      if (!anc || (anc.attr & 0x410) !== 16) return false;
+      const ancGuid = finalPath(anc, 1);
+      if (!ancGuid) return false;
+      if (a === 0) {
+        if (ancGuid !== volRoot) return false;
+        prevPrefix = ancGuid;
+      } else {
+        if (ancGuid.endsWith("\\") || !ancGuid.startsWith(prevPrefix)) return false;
+        const step = ancGuid.slice(prevPrefix.length);
+        if (!step || step.includes("\\")) return false;
+        prevPrefix = ancGuid + "\\";
+      }
+      if (!rootGuid.startsWith(prevPrefix)) return false;
+    }
+    const leaf = rootGuid.slice(prevPrefix.length);
+    return Boolean(leaf) && !leaf.includes("\\");
+  }
+
+  const longDir = "A".repeat(520);
+  const cases: Array<[string, string, Record<string, HandleNode>, boolean]> = [
+    ["ok", "C:\\Users\\Alice\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\Users": { attr: 16, guidPath: `${volC}Users` },
+      "C:\\Users\\Alice": { attr: 16, guidPath: `${volC}Users\\Alice` },
+      "C:\\Users\\Alice\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}Users\\Alice\\Vault`, dosPath: "\\\\?\\C:\\Users\\Alice\\Vault" },
+    }, true],
+    ["short ancestor", "C:\\Users\\RUNNER~1\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\Users": { attr: 16, guidPath: `${volC}Users` },
+      "C:\\Users\\RUNNER~1": { attr: 16, guidPath: `${volC}Users\\runneradmin` },
+      "C:\\Users\\RUNNER~1\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}Users\\runneradmin\\Vault`, dosPath: "\\\\?\\C:\\Users\\runneradmin\\Vault" },
+    }, true],
+    ["lowercase drive", "c:/Users/Alice/Vault/", {
+      [volC]: { driveType: 3, attr: 16 },
+      "c:\\": { attr: 16, guidPath: volC },
+      "c:\\Users": { attr: 16, guidPath: `${volC}Users` },
+      "c:\\Users\\Alice": { attr: 16, guidPath: `${volC}Users\\Alice` },
+      "c:\\Users\\Alice\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}Users\\Alice\\Vault`, dosPath: "\\\\?\\C:\\Users\\Alice\\Vault" },
+    }, true],
+    ["long path resize", `C:\\${longDir}\\Vault`, {
+      [volC]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      [`C:\\${longDir}`]: { attr: 16, guidPath: `${volC}${longDir}` },
+      [`C:\\${longDir}\\Vault`]: { attr: 16, fs: "NTFS", guidPath: `${volC}${longDir}\\Vault`, dosPath: `\\\\?\\C:\\${longDir}\\Vault` },
+    }, true],
+    ["mount removable fat32", "C:\\Mounts\\USB\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      [volOther]: { driveType: 2, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\Mounts": { attr: 16, guidPath: `${volC}Mounts` },
+      "C:\\Mounts\\USB": { attr: 0x410, guidPath: volOther },
+      "C:\\Mounts\\USB\\Vault": { attr: 16, fs: "FAT32", guidPath: `${volOther}Vault`, dosPath: "\\\\?\\C:\\Mounts\\USB\\Vault" },
+    }, false],
+    ["mount removable ntfs", "C:\\Mounts\\USB\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      [volOther]: { driveType: 2, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\Mounts": { attr: 16, guidPath: `${volC}Mounts` },
+      "C:\\Mounts\\USB": { attr: 0x410, guidPath: volOther },
+      "C:\\Mounts\\USB\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volOther}Vault`, dosPath: "\\\\?\\C:\\Mounts\\USB\\Vault" },
+    }, false],
+    ["mount fixed ntfs", "C:\\Mounts\\Drive2\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      [volOther]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\Mounts": { attr: 16, guidPath: `${volC}Mounts` },
+      "C:\\Mounts\\Drive2": { attr: 0x410, guidPath: volOther },
+      "C:\\Mounts\\Drive2\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volOther}Vault`, dosPath: "\\\\?\\C:\\Mounts\\Drive2\\Vault" },
+    }, false],
+    ["junction above same volume", "C:\\Links\\LinkToReal\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\Links": { attr: 16, guidPath: `${volC}Links` },
+      "C:\\Links\\LinkToReal": { attr: 0x410, guidPath: `${volC}Real` },
+      "C:\\Links\\LinkToReal\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}Real\\Vault`, dosPath: "\\\\?\\C:\\Real\\Vault" },
+    }, false],
+    ["junction above swapped back", "C:\\Links\\Swap\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\Links": { attr: 16, guidPath: `${volC}Links` },
+      "C:\\Links\\Swap": { attr: 16, guidPath: `${volC}Links\\Swap` },
+      "C:\\Links\\Swap\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}Elsewhere\\Vault`, dosPath: "\\\\?\\C:\\Links\\Swap\\Vault" },
+    }, false],
+    ["cloud reparse ancestor", "C:\\Users\\Alice\\OneDrive\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\Users": { attr: 16, guidPath: `${volC}Users` },
+      "C:\\Users\\Alice": { attr: 16, guidPath: `${volC}Users\\Alice` },
+      "C:\\Users\\Alice\\OneDrive": { attr: 0x410, guidPath: `${volC}Users\\Alice\\OneDrive` },
+      "C:\\Users\\Alice\\OneDrive\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}Users\\Alice\\OneDrive\\Vault`, dosPath: "\\\\?\\C:\\Users\\Alice\\OneDrive\\Vault" },
+    }, false],
+    ["network share", "Z:\\Vault", {
+      "Z:\\": { attr: 16, guidPath: "\\\\?\\UNC\\server\\share" },
+      "Z:\\Vault": { attr: 16, fs: "NTFS", guidPath: "\\\\?\\UNC\\server\\share\\Vault", dosPath: "\\\\?\\UNC\\server\\share\\Vault" },
+    }, false],
+    ["subst drive", "X:\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      "X:\\": { attr: 16, guidPath: `${volC}Real` },
+      "X:\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}Real\\Vault`, dosPath: "\\\\?\\C:\\Real\\Vault" },
+    }, false],
+    ["subst same path", "X:\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      "X:\\": { attr: 16, guidPath: volC },
+      "X:\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}Vault`, dosPath: "\\\\?\\C:\\Vault" },
+    }, false],
+    ["root reparse", "C:\\RootLink", {
+      [volC]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\RootLink": { attr: 0x410, fs: "NTFS", guidPath: `${volC}Real`, dosPath: "\\\\?\\C:\\Real" },
+    }, false],
+    ["deep mismatch", "C:\\A\\Vault", {
+      [volC]: { driveType: 3, attr: 16 },
+      "C:\\": { attr: 16, guidPath: volC },
+      "C:\\A": { attr: 16, guidPath: `${volC}A` },
+      "C:\\A\\Vault": { attr: 16, fs: "NTFS", guidPath: `${volC}A\\Sub\\Vault`, dosPath: "\\\\?\\C:\\A\\Sub\\Vault" },
+    }, false],
+  ];
+  for (const [label, root, nodes, expected] of cases) {
+    expect(runF2Gate(root, nodes), label).toBe(expected);
+  }
+});
+
 test.skipIf(process.platform !== "win32")("native NTFS exclusive placement and junction refusal", async () => {
   expect(windowsPath("C:\\", "file.md")).toBe(false);
   const base = await fs.mkdtemp(join(tmpdir(), "forge-"));
@@ -115,6 +370,20 @@ test.skipIf(process.platform !== "win32")("native NTFS exclusive placement and j
     await fs.symlink(base, join(root, "link"), "junction");
     await expect(put("link/outside.md")).rejects.toThrow();
     await expect(fs.stat(join(base, "outside.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    const normalizedRoot = root.replace(/^[A-Z]/, c => c.toLowerCase()).replace(/\\/g, "/");
+    await publishWindows(normalizedRoot, "normalized-root.md", data.length, hash, append => append(data.buffer), async () => {});
+    expect(new Uint8Array(await fs.readFile(join(root, "normalized-root.md")))).toEqual(data);
+    const rootLink = join(base, "root-link");
+    await fs.symlink(root, rootLink, "junction");
+    await expect(publishWindows(rootLink, "at-root-link.md", data.length, hash, append => append(data.buffer), async () => {})).rejects.toThrow();
+    await expect(fs.stat(join(root, "at-root-link.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    const realParent = join(base, "real-parent");
+    const nestedVault = join(realParent, "vault");
+    await fs.mkdir(nestedVault, { recursive: true });
+    const mountAbove = join(base, "mount-above");
+    await fs.symlink(realParent, mountAbove, "junction");
+    await expect(publishWindows(join(mountAbove, "vault"), "above-link.md", data.length, hash, append => append(data.buffer), async () => {})).rejects.toThrow();
+    await expect(fs.stat(join(nestedVault, "above-link.md"))).rejects.toMatchObject({ code: "ENOENT" });
   } finally { await fs.rm(base, { recursive: true, force: true }); }
 }, 60000);
 

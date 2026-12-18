@@ -8,8 +8,15 @@ declare function require(module: "child_process"): {
 };
 declare function require(module: "process"): { platform: string; env: Record<string, string | undefined> };
 
+export function windowsRoot(root: string) {
+  const trimmed = root.replace(/\//g, "\\").replace(/\\+$/, "");
+  if (!/^[a-z]:\\/i.test(trimmed)) return false;
+  const parts = trimmed.split("\\").slice(1);
+  return parts.length > 0 && parts.every(part => part !== "" && part !== "." && part !== "..");
+}
+
 export function windowsPath(root: string, path: string) {
-  return require("process").platform === "win32" && /^[a-z]:[\\/][^\\/]/i.test(root) &&
+  return require("process").platform === "win32" && windowsRoot(root) &&
     !path.split("/").some(part => !part || part.startsWith(".") || /[. ]$|[<>:"\\|?*\x00-\x1f\uFFFD]/u.test(part) ||
       /^(?:conin\$|conout\$|com[¹²³\d]|lpt[¹²³\d]|con|prn|aux|nul) *(?:\.|$)/i.test(part));
 }
@@ -28,13 +35,30 @@ try {
   $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
   Bind CreateDirectoryW ([bool]) @([string],[intptr])
   Bind CreateFileW $handle @([string],[uint32],[int],[intptr],[int],[int],[intptr])
+  Bind GetDriveTypeW ([uint32]) @([string])
   Bind GetFileInformationByHandleEx ([bool]) @($handle,[int],[byte[]],[int])
+  Bind GetFinalPathNameByHandleW ([uint32]) @($handle,[byte[]],[uint32],[uint32])
+  Bind GetVolumeInformationByHandleW ([bool]) @($handle,[intptr],[uint32],[intptr],[intptr],[intptr],[byte[]],[uint32])
   Bind SetFileInformationByHandle ([bool]) @($handle,[int],[byte[]],[int])
   $api = $type.CreateType()
+  function FinalPath($h, [uint32]$flags) {
+    [uint32]$cap = 512
+    for ($try = 0; $try -lt 2; $try++) {
+      $buf = [byte[]]::new([int]($cap * 2))
+      $len = $api::GetFinalPathNameByHandleW($h,$buf,$cap,$flags)
+      if ($len -eq 0 -or $len -gt 65535) { return $null }
+      if ($len -lt $cap) { return [Text.Encoding]::Unicode.GetString($buf,0,[int]($len * 2)) }
+      $cap = [uint32]($len + 1)
+    }
+    $null
+  }
   $root = $env:FORGE_ROOT.Replace('/','\').TrimEnd('\')
-  if ($root.Length -le 3) { exit 1 } # Never combine a drive-relative path after trimming.
-  $drive = [IO.DriveInfo]::new($root.Substring(0,3))
-  if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { exit 1 }
+  if ($root.Length -le 3 -or !($root -match '^[A-Za-z]:\\')) { exit 1 } # Never combine a drive-relative path after trimming.
+  $rootParts = $root.Split('\')
+  if ($rootParts.Length -lt 2) { exit 1 }
+  for ($a = 1; $a -lt $rootParts.Length; $a++) {
+    if (!$rootParts[$a] -or $rootParts[$a] -eq '.' -or $rootParts[$a] -eq '..') { exit 1 }
+  }
   $parts = $env:FORGE_PATH.Split('/')
   function CheckDir($l) {
     # FileAttributeTagInfo on the locked object, without another path lookup.
@@ -59,6 +83,44 @@ try {
     if ($lock.IsInvalid) { exit 1 }
     $locks += $lock
     CheckDir $lock
+    if ($i -eq 0) {
+      $fs = [byte[]]::new(522)
+      if (!$api::GetVolumeInformationByHandleW($lock,[intptr]::Zero,0,[intptr]::Zero,[intptr]::Zero,[intptr]::Zero,$fs,261)) { exit 1 }
+      if (![string]::Equals([Text.Encoding]::Unicode.GetString($fs).Split([char]0)[0],'NTFS')) { exit 1 }
+      $rootGuid = FinalPath $lock 1
+      if (!$rootGuid -or !($rootGuid -match '^(\\\\\?\\Volume\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}\\)')) { exit 1 }
+      $volRoot = $Matches[1]
+      if ($api::GetDriveTypeW($volRoot) -ne 3) { exit 1 }
+      $rootDos = FinalPath $lock 0
+      if (!$rootDos -or !$rootDos.StartsWith('\\?\' + $root.Substring(0,3), [StringComparison]::OrdinalIgnoreCase)) { exit 1 }
+      $prevPrefix = $null
+      $ancPath = $rootParts[0] + '\'
+      for ($a = 0; $a -lt ($rootParts.Length - 1); $a++) {
+        if ($a -gt 0) {
+          $ancPath = if ($a -eq 1) { $ancPath + $rootParts[1] } else { $ancPath + '\' + $rootParts[$a] }
+        }
+        # FILE_READ_ATTRIBUTES (0x80), share read/write/delete (7), OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+        $anc = $api::CreateFileW($ancPath,0x80,7,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
+        if ($anc.IsInvalid) { exit 1 }
+        try {
+          CheckDir $anc
+          $ancGuid = FinalPath $anc 1
+          if (!$ancGuid) { exit 1 }
+          if ($a -eq 0) {
+            if (![string]::Equals($ancGuid,$volRoot,[StringComparison]::Ordinal)) { exit 1 }
+            $prevPrefix = $ancGuid
+          } else {
+            if ($ancGuid.EndsWith('\',[StringComparison]::Ordinal) -or !$ancGuid.StartsWith($prevPrefix,[StringComparison]::Ordinal)) { exit 1 }
+            $step = $ancGuid.Substring($prevPrefix.Length)
+            if (!$step -or $step.Contains('\')) { exit 1 }
+            $prevPrefix = $ancGuid + '\'
+          }
+          if (!$rootGuid.StartsWith($prevPrefix,[StringComparison]::Ordinal)) { exit 1 }
+        } finally { $anc.Dispose() }
+      }
+      $leaf = $rootGuid.Substring($prevPrefix.Length)
+      if (!$leaf -or $leaf.Contains('\')) { exit 1 }
+    }
   }
   $stage = [IO.Path]::Combine($dir,'.forge-vault-sync-'+[guid]::NewGuid().ToString()+'.part')
   # GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, CREATE_NEW.
