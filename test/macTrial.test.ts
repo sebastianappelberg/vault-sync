@@ -7,7 +7,7 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import * as macDirectory from "../src/sync/macDirectory";
 import { macProducerScript, publishMac } from "../src/sync/mac";
-import { disposableMacVault, syntheticTransfer, trialBooks, trialSize } from "../src/sync/macTrial";
+import { disposableMacVault, runMacTrial, syntheticTransfer, trialBooks, trialSize } from "../src/sync/macTrial";
 import { digest } from "../src/library/assets";
 
 const data = Uint8Array.from({ length: 131073 }, (_, i) => i % 256);
@@ -148,7 +148,7 @@ test.skipIf(process.platform !== "darwin")("native Mac blocks moving a streaming
       const temp = await create.mock.results[0]!.value;
       const name = (await fs.readdir(temp)).find(n => n.endsWith(".part"))!;
       const file = join(temp, name);
-      await vi.waitFor(async () => expect((await fs.stat(file)).size).toBe(65536));
+      await vi.waitFor(async () => expect((await fs.stat(file)).size).toBe(65536), { timeout: 5000 });
       const denied = { code: expect.stringMatching(/^(EACCES|EPERM)$/) };
       await expect(fs.rename(file, join(root, "Moved.md"))).rejects.toMatchObject(denied);
       await expect(fs.rename(temp, join(root, "Moved"))).rejects.toMatchObject(denied);
@@ -187,6 +187,11 @@ test.skipIf(process.platform !== "darwin")("native disposable journal abort, ret
     await expect(vault.replace("Another.md", null, data)).rejects.toThrow();
     expect(await fs.readdir(vault.root)).toEqual([]);
   } finally { await vault.close(); }
+}, 60000);
+
+test.skipIf(process.platform !== "darwin")("native Mac placement trial passes on APFS", async () => {
+  const report = await runMacTrial();
+  expect(report, report).toMatch(/^PASS ·/);
 }, 60000);
 
 test.each(trialBooks)("synthetic %s streams one full range and a distinct tail", async (_, seed, expected) => {

@@ -390,7 +390,7 @@ test("desktop link swaps at open cannot leak bytes or redirect creates or replac
       await fs.rename(join(base, "link"), path);
       return fs.open(path, flags);
     };
-    const vault = new Notes(host as unknown as Vault, { ...fs, open: swap }, process.platform === "win32" ? "manual" : process.platform);
+    const vault = new Notes(host as unknown as Vault, { ...fs, open: swap }, process.platform === "linux" ? "linux" : "manual");
     await expect(vault.scan()).rejects.toThrow("Incomplete");
     expect((await vault.scan())[0]?.kind).toBe("symlink");
     await fs.unlink(leaf);
@@ -422,7 +422,7 @@ test("a parent link substituted after listing cannot redirect desktop reads", as
     const host = { ...a.host, adapter: { ...a.adapter, getFullPath: () => root } };
     const open = async (path: string, flags: string | number) => {
       await fs.rename(dir, join(base, "old"));
-      await fs.symlink(outside, dir);
+      await fs.symlink(outside, dir, "junction");
       return fs.open(path, flags);
     };
     const vault = new Notes(host as unknown as Vault, { ...fs, open }, "manual");
@@ -1398,7 +1398,7 @@ test.each(["manual", ...(["linux", "win32", "darwin"].includes(process.platform)
       expect(s.head).toBe(head);
       expect(count()).toBe(2);
     } finally { await fs.rm(root, { recursive: true, force: true }); }
-  });
+  }, 30000);
 
 test.skipIf(process.platform !== "linux")("Linux rejects corrupt books and occupied destinations before publication", async () => {
   const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "books-"));

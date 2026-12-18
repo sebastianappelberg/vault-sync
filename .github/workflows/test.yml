@@ -1,0 +1,45 @@
+# Runs typecheck, unit tests, native filesystem tests and probes, and the
+# production bundle across Linux, macOS and Windows on free GitHub-hosted runners.
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Run typecheck and tests
+        run: npm test -- --reporter=default --reporter=json "--outputFile=${{ runner.temp }}/vitest-report.json"
+
+      - name: Verify required native tests executed
+        env:
+          VITEST_REPORT: ${{ runner.temp }}/vitest-report.json
+        run: node scripts/verify-native-tests.mjs
+
+      - run: npm run build

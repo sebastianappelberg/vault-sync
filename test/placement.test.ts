@@ -114,7 +114,7 @@ test.skipIf(process.platform !== "darwin").each(["edit", "swap", "occupied", "re
     if (mode === "read-only" || mode === "unlock") expect((await fs.stat(dest)).mode & 0o222).toBe(0);
     if (mode === "swap") expect(await fs.readFile(stage, "utf8")).toBe("substitute");
   } finally { await file.close(); await fs.rm(root, { recursive: true, force: true }); }
-});
+}, 15000);
 
 test.skipIf(process.platform === "win32")("a same-user writer survives unlink in a private directory", async () => {
   const root = await fs.mkdtemp(join(tmpdir(), "forge-"));

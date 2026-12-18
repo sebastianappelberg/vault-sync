@@ -224,3 +224,8 @@ test.skipIf(process.platform === "win32")("parent passes live descriptors and me
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform !== "darwin")("native Mac file creation probe passes on APFS", async () => {
+  const report = await runMacProbe();
+  expect(report, report).toMatch(/^PASS ·/);
+}, 30000);

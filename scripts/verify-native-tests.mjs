@@ -1,0 +1,121 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+export const REQUIRED_NATIVE_TESTS = {
+  linux: [
+    { file: "test/manual.test.ts", title: "F9 owner replacement at link survives and never becomes the note" },
+    { file: "test/manual.test.ts", title: "F9 owner replacement at unlink survives and never becomes the note" },
+    { file: "test/manual.test.ts", title: "Linux unnamed publication falls back to python3 linkat and never falls through on failure" },
+    { file: "test/manual.test.ts", title: "Linux rejects corrupt books and occupied destinations before publication" },
+    { file: "test/manual.test.ts", title: "linux desktop PDF and EPUB placement and no-op retry" },
+    { file: "test/manual.test.ts", title: "desktop book recovery before publication reuses the saved download" },
+    { file: "test/manual.test.ts", title: "linux root note recovery on host filesystem (before)" },
+    { file: "test/release-workflow.test.ts", title: "publishes the draft once every file uploaded with 201" },
+  ],
+  darwin: [
+    { file: "test/macProbe.test.ts", title: "Mac inspection refuses a symlink in the directory path" },
+    { file: "test/macProbe.test.ts", title: "native Mac file creation probe passes on APFS" },
+    { file: "test/macTrial.test.ts", title: "native Mac blocks moving a streaming stage or its directory into the vault" },
+    { file: "test/macTrial.test.ts", title: "native disposable journal abort, retry, substitution and occupied target" },
+    { file: "test/macTrial.test.ts", title: "native Mac placement trial passes on APFS" },
+    { file: "test/placement.test.ts", title: "native APFS fclonefileat with private stage and edit" },
+    { file: "test/manual.test.ts", title: "darwin desktop PDF and EPUB placement and no-op retry" },
+    { file: "test/manual.test.ts", title: "desktop book recovery before publication reuses the saved download" },
+    { file: "test/manual.test.ts", title: "darwin root note recovery on host filesystem (before)" },
+    { file: "test/release-workflow.test.ts", title: "publishes the draft once every file uploaded with 201" },
+  ],
+  win32: [
+    { file: "test/placement.test.ts", title: "native NTFS exclusive placement and junction refusal" },
+    { file: "test/manual.test.ts", title: "win32 desktop PDF and EPUB placement and no-op retry" },
+    { file: "test/manual.test.ts", title: "desktop book recovery before publication reuses the saved download" },
+    { file: "test/manual.test.ts", title: "win32 root note recovery on host filesystem (before)" },
+  ],
+};
+
+/**
+ * Verifies that every required native test for `platform` ran and passed in a Vitest JSON report.
+ */
+export function verifyNativeTests(report, platform = process.platform) {
+  if (!Object.hasOwn(REQUIRED_NATIVE_TESTS, platform)) {
+    const supported = Object.keys(REQUIRED_NATIVE_TESTS).join(", ");
+    throw new Error(`Unsupported platform "${platform}". Supported platforms: ${supported}`);
+  }
+  if (!Array.isArray(report?.testResults)) {
+    throw new Error("Invalid Vitest JSON report: expected testResults array.");
+  }
+
+  const required = REQUIRED_NATIVE_TESTS[platform];
+  const problems = [];
+
+  for (const { file, title } of required) {
+    const matches = [];
+    for (const suite of report.testResults) {
+      const normalizedName = String(suite?.name ?? "").replace(/\\/g, "/");
+      if (normalizedName !== file && !normalizedName.endsWith("/" + file)) continue;
+      for (const assertion of suite?.assertionResults ?? []) {
+        if (assertion?.title === title) matches.push(assertion);
+      }
+    }
+
+    if (matches.length === 0) {
+      problems.push({ file, title, status: "missing" });
+    } else if (!matches.some(assertion => assertion.status === "passed")) {
+      const status = matches.map(assertion => assertion.status ?? "unknown").join(", ");
+      problems.push({ file, title, status });
+    }
+  }
+
+  return { ok: problems.length === 0, checked: required.length, problems };
+}
+
+function parseCliArgs(argv) {
+  let platform = process.platform;
+  let reportPath = process.env.VITEST_REPORT ?? "";
+  for (const arg of argv) {
+    if (arg.startsWith("--platform=")) platform = arg.slice("--platform=".length);
+    else if (arg.startsWith("--report=")) reportPath = arg.slice("--report=".length);
+    else if (!arg.startsWith("-") && !reportPath) reportPath = arg;
+  }
+  return { platform, reportPath };
+}
+
+function main() {
+  const { platform, reportPath } = parseCliArgs(process.argv.slice(2));
+  if (!reportPath) {
+    console.error("Missing Vitest JSON report path. Set VITEST_REPORT or pass --report=<path>.");
+    process.exit(1);
+  }
+
+  let report;
+  try {
+    report = JSON.parse(readFileSync(reportPath, "utf8"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`Failed to read Vitest JSON report at ${reportPath}: ${message}`);
+    process.exit(1);
+  }
+
+  let result;
+  try {
+    result = verifyNativeTests(report, platform);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(message);
+    process.exit(1);
+  }
+
+  if (!result.ok) {
+    console.error(`Required native tests did not pass on ${platform}:`);
+    for (const problem of result.problems) {
+      console.error(`- ${problem.file} :: ${problem.title} (${problem.status})`);
+    }
+    process.exit(1);
+  }
+
+  console.log(`Verified ${result.checked} required native tests passed on ${platform}.`);
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main();
+}
