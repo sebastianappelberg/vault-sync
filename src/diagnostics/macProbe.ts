@@ -13,6 +13,8 @@ function run() {
     bind("acl_from_text", ptr, [str]);
     bind("filesec_init", ptr, []);
     bind("filesec_set_property", int, [ptr, int, ptr]);
+    bind("calloc", ptr, ["unsigned long", "unsigned long"]);
+    bind("filesec_get_property", int, [ptr, int, ptr]);
     bind("openx_np", int, [str, int, ptr]);
     bind("write", "long", [int, str, "unsigned long"]);
     bind("fsync", int, [int]);
@@ -24,17 +26,45 @@ function run() {
     var errno = $.__error(); // Darwin thread-local errno, read immediately after failure
     step = "directory";
     check($.fchdir(3) === 0);
+    function clone(fd, name) {
+      // Capture before conversion, logging or another native call.
+      try {
+        errno[0] = 0;
+        var rc = $.fclonefileat(fd, 3, name, 0);
+        var err = errno[0];
+        if (typeof rc !== "number" || typeof err !== "number") throw failed;
+        results.push(rc + "," + err);
+        return name === "occupied" ? rc === -1 && err === 17 : rc === 0;
+      } catch (_) {
+        results.push("bridge");
+        return false;
+      }
+    }
+    step = "baseline";
+    var baseline = clone(4, "node-copy");
     step = "acl";
     // Darwin KAUTH_WKG_EVERYBODY. Supplying the GUID avoids name lookup.
     var acl = $.acl_from_text("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::deny:write,append\n");
     var sec = $.filesec_init();
     check(acl && sec);
-    var mode = Ref("unsigned short *"), address = Ref("void **");
-    mode[0] = 384;
-    address[0] = acl;
+    // Darwin mode_t is uint16_t. Use aligned native byte buffers (little
+    // endian on Intel and Apple silicon), including a separate readback.
+    function setMode(target) {
+      var mode = $.calloc(2, 1), actual = $.calloc(2, 1);
+      check(mode && actual);
+      mode[0] = 128;
+      mode[1] = 1;
+      check(mode[0] === 128 && mode[1] === 1);
+      check($.filesec_set_property(target, 4, mode) === 0);
+      check($.filesec_get_property(target, 4, actual) === 0);
+      check(actual[0] === 128 && actual[1] === 1);
+    }
     step = "mode";
-    check($.filesec_set_property(sec, 4, mode) === 0);
+    setMode(sec);
     step = "security";
+    // FILESEC_ACL dereferences an acl_t *, i.e. a pointer to a handle.
+    var address = Ref("void **");
+    address[0] = acl;
     check($.filesec_set_property(sec, 5, address) === 0);
     function write(fd, bytes) {
       check(Number($.write(fd, bytes, bytes.length)) === bytes.length && $.fsync(fd) === 0);
@@ -63,27 +93,14 @@ function run() {
     write(create("stage"), "decoy");
     step = "occupied";
     write(create("occupied"), "keep");
-    function clone(fd, name) {
-      // Capture before conversion, logging or another native call.
-      try {
-        errno[0] = 0;
-        var rc = $.fclonefileat(fd, 3, name, 0);
-        var err = errno[0];
-        if (typeof rc !== "number" || typeof err !== "number") throw failed;
-        results.push(rc + "," + err);
-        return name === "occupied" ? rc === -1 && err === 17 : rc === 0;
-      } catch (_) {
-        results.push("bridge");
-        return false;
-      }
-    }
     check(clone(source, "occupied"));
     step = "clone";
     var primary = clone(source, "fresh");
     // Match the producer's access, mode and flush, varying ACL and move.
     step = "ordinary";
     var plain = $.filesec_init();
-    check(plain && $.filesec_set_property(plain, 4, mode) === 0);
+    check(plain);
+    setMode(plain);
     var ordinary = create("ordinary", plain);
     write(ordinary, "original");
     var normal = clone(ordinary, "ordinary-copy");
@@ -94,9 +111,28 @@ function run() {
     step = "controls";
     // Confirm the intended difference even when a clone failed. Never
     // use either access check as a clone source or write through it.
-    var writer = $.openx_np("ordinary", 0x101, plain);
-    check(writer >= 0 && $.close(writer) === 0 && denied("unmoved", 1));
-    if (!primary || !normal || !protectedCopy) return report("clone");
+    function access(name, security, allow) {
+      try {
+        errno[0] = 0;
+        var writer = $.openx_np(name, 0x101, security);
+        var err = errno[0];
+        if (writer >= 0) {
+          check($.close(writer) === 0);
+          results.push("0,0");
+          return allow;
+        }
+        check(writer === -1 && typeof err === "number");
+        results.push("-1," + err);
+        return !allow && err === 13;
+      } catch (_) {
+        results.push("bridge");
+        return false;
+      }
+    }
+    var writable = access("ordinary", plain, true);
+    var blocked = access("unmoved", sec, false);
+    check(writable && blocked);
+    if (!baseline || !primary || !normal || !protectedCopy) return report("clone");
     step = "independence";
     write(source, "!");
     return report("complete");
@@ -106,23 +142,25 @@ function run() {
 `;
 
 interface DirectoryStat {
-  dev: bigint; ino: bigint; mode: bigint; uid: bigint; isDirectory(): boolean;
+  dev: bigint; ino: bigint; nlink: bigint; mode: bigint; uid: bigint; isDirectory(): boolean;
 }
 interface File {
   stat(options: { bigint: true }): Promise<DirectoryStat>;
   fd: number;
   stat(): Promise<{ mode: number; nlink: number; size: number; isFile(): boolean }>;
   read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
+  writeFile(data: string): Promise<void>;
+  sync(): Promise<void>;
   close(): Promise<void>;
 }
 interface Disk {
   lstat(path: string, options: { bigint: true }): Promise<DirectoryStat>;
   mkdtemp(prefix: string): Promise<string>;
-  open(path: string, flags: number): Promise<File>;
+  open(path: string, flags: number, mode?: number): Promise<File>;
 }
 declare function require(module: "fs"): { promises: Disk; constants: {
   O_NOFOLLOW: number; O_DIRECTORY: number; O_NONBLOCK: number;
-  O_WRONLY: number; O_RDWR: number; O_APPEND: number;
+  O_CREAT: number; O_EXCL: number; O_WRONLY: number; O_RDWR: number; O_APPEND: number;
 } };
 declare function require(module: "process"): { platform: string; getuid(): number };
 declare function require(module: "child_process"): {
@@ -133,10 +171,10 @@ declare function require(module: "child_process"): {
   };
 };
 
-function invoke(fd: number): Promise<string> {
+function invoke(fd: number, baseline: number): Promise<string> {
   return new Promise(resolve => {
     const child = require("child_process").spawn("/usr/bin/osascript", ["-l", "JavaScript", "-e", macProbeScript],
-      { cwd: "/private/tmp", env: {}, stdio: ["ignore", "pipe", "ignore", fd], timeout: 15000 });
+      { cwd: "/private/tmp", env: {}, stdio: ["ignore", "pipe", "ignore", fd, baseline], timeout: 15000 });
     let output = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", data => { output += data; });
@@ -145,7 +183,9 @@ function invoke(fd: number): Promise<string> {
   });
 }
 
-const cloneLabels = ["occupied", "moved protected", "ordinary", "unmoved protected"];
+const labels = ["Node baseline fclonefileat", "occupied fclonefileat", "moved protected fclonefileat",
+  "ordinary fclonefileat", "unmoved protected fclonefileat", "ordinary write open", "unmoved protected write open"];
+const expectedResults = ["0", "-1,17", "0", "0", "0", "0,0", "-1,13"];
 const darwinErrors: Record<string, string> = {
   1: "EPERM", 5: "EIO", 9: "EBADF", 13: "EACCES", 17: "EEXIST", 18: "EXDEV",
   22: "EINVAL", 28: "ENOSPC", 30: "EROFS", 45: "ENOTSUP", 102: "EOPNOTSUPP",
@@ -154,11 +194,11 @@ const darwinErrors: Record<string, string> = {
 export function parseProbe(output: string) {
   const [status, ...calls] = output.split("|");
   const invalid = { complete: false, text: "No usable JXA bridge response." };
-  if (!status || !/^(?:bridge-)?[a-z]+$/.test(status) || calls.length > cloneLabels.length) return invalid;
+  if (!status || !/^(?:bridge-)?[a-z]+$/.test(status) || calls.length > labels.length) return invalid;
   const lines: string[] = [];
-  let passed = calls.length === cloneLabels.length;
+  let passed = calls.length === labels.length;
   for (const [i, call] of calls.entries()) {
-    const label = cloneLabels[i] + " fclonefileat";
+    const label = labels[i];
     if (call === "bridge") {
       lines.push(label + " · JXA bridge failure");
       passed = false;
@@ -167,9 +207,10 @@ export function parseProbe(output: string) {
     if (!/^-?\d{1,10},-?\d{1,10}$/.test(call)) return invalid;
     const [rc, err] = call.split(",") as [string, string];
     const code = rc === "-1" ? darwinErrors[err] : undefined;
-    lines.push(label + " · return " + rc + ", errno " + err + (code ? " " + code : ""));
+    if (i >= 5 && call === "0,0") lines.push(label + " · allowed");
+    else lines.push(label + " · return " + rc + ", errno " + err + (code ? " " + code : ""));
     // errno is meaningful only on failure.
-    if (i === 0 ? call !== "-1,17" : rc !== "0") passed = false;
+    if (expectedResults[i] === "0" ? rc !== "0" : call !== expectedResults[i]) passed = false;
   }
   const complete = status === "complete" && passed;
   if (!complete) {
@@ -186,14 +227,60 @@ export function parseProbe(output: string) {
   return { complete, text: lines.join("\n") };
 }
 
+const noFollowAny = 0x20000000; // Darwin O_NOFOLLOW_ANY
+function errorCode(error: unknown) {
+  return (error as { code?: string }).code ?? "unknown error";
+}
+
+// lstat works even when mode 0000 prevents reading. Only try writable
+// opens on single-link regular files. Never truncate or write through them.
+export async function measureSources(root: string) {
+  const { promises: disk, constants: c } = require("fs");
+  const flags = (require("process").platform === "darwin" ? noFollowAny : c.O_NOFOLLOW) | c.O_NONBLOCK;
+  const lines: string[] = [];
+  let passed = true;
+  for (const name of ["node", "ordinary", "unmoved", "moved", "stage"]) {
+    let line = name;
+    try {
+      const stat = await disk.lstat(root + "/" + name, { bigint: true });
+      const mode = stat.mode & 0o7777n;
+      line += " mode " + mode.toString(8).padStart(4, "0");
+      if (mode !== 0o600n) passed = false;
+      if ((stat.mode & 0o170000n) !== 0o100000n || stat.nlink !== 1n) {
+        passed = false;
+        line += " unexpected file";
+      } else {
+        const ordinary = name === "ordinary" || name === "node";
+        let writer;
+        try {
+          writer = await disk.open(root + "/" + name, flags | c.O_WRONLY);
+        } catch (error) {
+          line += " write open " + errorCode(error);
+          if (ordinary || errorCode(error) !== "EACCES") passed = false;
+        }
+        if (writer) {
+          await writer.close();
+          line += " write open allowed";
+          if (!ordinary) passed = false;
+        }
+      }
+    } catch (error) {
+      line += " " + errorCode(error);
+      passed = false;
+    }
+    lines.push(line);
+  }
+  return { passed, text: lines.join("\n") };
+}
+
 // Independent checks from the parent process. Never write via these opens.
 export async function inspectProbe(root: string) {
   const { promises: disk, constants: c } = require("fs");
   // Darwin O_NOFOLLOW_ANY also rejects substitution of the temporary
   // directory by a symlink during the independent checks.
-  const flags = (require("process").platform === "darwin" ? 0x20000000 : c.O_NOFOLLOW) | c.O_NONBLOCK;
+  const flags = (require("process").platform === "darwin" ? noFollowAny : c.O_NOFOLLOW) | c.O_NONBLOCK;
   for (const [name, expected] of Object.entries({ moved: "original!", stage: "decoy", occupied: "keep", fresh: "original",
-    ordinary: "original", "ordinary-copy": "original", unmoved: "original", "unmoved-copy": "original" })) {
+    node: "original", "node-copy": "original", ordinary: "original", "ordinary-copy": "original", unmoved: "original", "unmoved-copy": "original" })) {
     const file = await disk.open(root + "/" + name, flags);
     try {
       const stat = await file.stat();
@@ -244,12 +331,24 @@ export async function runMacProbe() {
     const dir = await disk.open(root, c.O_DIRECTORY | c.O_NOFOLLOW);
     try {
       await checkDirectory(root, dir);
-      step = "launch";
-      const report = parseProbe(await invoke(dir.fd));
+      step = "Node baseline";
+      const baseline = await disk.open(root + "/node", noFollowAny | c.O_RDWR | c.O_CREAT | c.O_EXCL, 0o600);
+      let report;
+      try {
+        await baseline.writeFile("original");
+        await baseline.sync();
+        await checkDirectory(root, dir);
+        step = "launch";
+        report = parseProbe(await invoke(dir.fd, baseline.fd));
+      } finally { await baseline.close(); }
       details = "\n" + report.text;
-      if (!report.complete) return report.text + "\n" + root;
       step = "independent file and access checks";
       await checkDirectory(root, dir);
+      const measured = await measureSources(root);
+      details += "\n" + measured.text;
+      await checkDirectory(root, dir);
+      if (!report.complete || !measured.passed)
+        return (report.complete ? "Source mode or access checks failed." + details : details.trim()) + "\n" + root;
       const result = await inspectProbe(root);
       await checkDirectory(root, dir);
       return result + details + "\n" + root;
