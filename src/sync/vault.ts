@@ -1,3 +1,4 @@
+import { publishMac } from "./mac";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -143,8 +144,8 @@ export class Notes implements Vault {
       bytes.length === 0 && !path.includes("/") && safe(path) && note(path, this));
   }
 
-  // Only the disposable harness overrides the desktop producer on Darwin.
   protected get producer(): typeof publishWindows | undefined {
+    if (this.platform === "darwin" && require("process").platform === "darwin") return publishMac;
     return this.platform === "win32" ? publishWindows : undefined;
   }
 

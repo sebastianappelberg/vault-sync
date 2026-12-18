@@ -2,10 +2,12 @@ import { spawn } from "node:child_process";
 import { sendVerified } from "../src/sync/publication";
 import { runInNewContext } from "node:vm";
 import { createHash } from "node:crypto";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
-import { macProducerScript, disposableMacVault, syntheticTransfer, trialBooks, trialSize } from "../src/sync/macTrial";
+import * as macDirectory from "../src/sync/macDirectory";
+import { macProducerScript, publishMac } from "../src/sync/mac";
+import { disposableMacVault, syntheticTransfer, trialBooks, trialSize } from "../src/sync/macTrial";
 import { digest } from "../src/library/assets";
 
 const data = Uint8Array.from({ length: 131073 }, (_, i) => i % 256);
@@ -13,33 +15,58 @@ const stage = ".forge-1234.part";
 
 // Execute the actual bundled JXA against a simulated descriptor table.
 // Deliberate ACL removal after the final check is a counterexample, not
-// a supported case. Keep this producer unreachable from ordinary sync.
-test.each(["ok", "mode", "acl", "missing protection", "different protection", "lost protection", "volume", "short", "wrong", "abort", "occupied", "swap", "edit", "late edit"])(
+// a supported case.
+test.each(["ok", "move", "move then interrupt", "directory ACL", "file ACL", "no append flag", "linked", "mode", "wrong mode", "vault", "acl", "missing protection", "different protection", "lost protection", "volume", "short", "wrong", "abort", "occupied", "swap", "edit", "late edit"])(
   "Mac descriptor protocol %s", fault => {
     const source = Buffer.alloc(data.length);
     let offset = 0, input = 0, rounds = 0;
     const errno = [0], acks: number[] = [];
     const files = new Map<string, Buffer>();
     const dest = "My book.pdf";
-    const bytes = Buffer.concat([data, fault === "abort" ? Buffer.alloc(0) : Buffer.of(1)]);
+    const header = Buffer.from(JSON.stringify([data.length, digest(data), encodeURIComponent(dest)]) + "\n");
+    const bytes = Buffer.concat([header, data, fault === "abort" ? Buffer.alloc(0) : Buffer.of(1)]);
+    let flags = 0, fileACL = "", attempted = false;
     const native = {
-      __error: () => errno, fchdir: (fd: number) => fd === 3 ? 0 : -1,
+      fchflags(fd: number, value: number) {
+        if (fd !== 5) return -1;
+        if (fault !== "no append flag") flags = value;
+        return 0;
+      },
+      __error: () => errno, access: () => fault === "vault" ? -1 : 0, fchdir: (fd: number) => fd === 3 || fd === 4 ? 0 : -1,
+      fgetattrlist(fd: number, attrs: Buffer, result: Buffer) {
+        if (fd !== 5 || attrs.readUInt32LE(4) !== 0x60000 || attrs.readUInt32LE(16) !== 1) return -1;
+        result.writeUInt32LE(16);
+        result.writeUInt32LE(flags, 8);
+        result.writeUInt32LE(fault === "linked" && flags ? 2 : 1, 12);
+        result.writeUInt32LE(fault === "wrong mode" ? 0o644 : 0o600, 4);
+        return 0;
+      },
       calloc: (length: number) => Buffer.alloc(length),
-      filesec_init: () => ({}), acl_from_text: () => ({}),
+      filesec_init: () => ({}), acl_from_text: (text: string) => text.split("deny:")[1]!.trim(),
       acl_get_fd(fd: number) {
+        if (fd === 4) return fault === "directory ACL" ? "write" : "delete";
         if (fd !== 5 || fault === "missing protection") return null;
-        return { changed: fault === "different protection" || (rounds === 2 && fault === "lost protection") };
+        if (fault === "file ACL") return "write,append";
+        if (fault === "different protection" || (rounds === 2 && fault === "lost protection")) return "write";
+        return fileACL;
       },
-      acl_copy_ext(out: Buffer, acl: { changed?: boolean }) {
-        out[0] = acl.changed ? 1 : 2;
-        return "68";
+      acl_set_fd(fd: number, acl: string) {
+        if (fd !== 5 || flags !== 0) return -1;
+        fileACL = acl;
+        return 0;
       },
-      filesec_set_property: () => 0,
+      acl_copy_ext(out: Buffer, acl: string) {
+        return String(out.write(acl));
+      },
+      filesec_set_property(_: unknown, key: number, value: string[]) {
+        if (key === 5) fileACL = value[0]!;
+        return 0;
+      },
       filesec_get_property(_: unknown, key: number, buf: Buffer) {
         buf.writeUInt16LE(fault === "mode" ? 0 : 384); return 0;
       },
       openx_np(name: string, flags: number) {
-        if (flags === 0xb02 && name === stage) { files.set(name, source); return 5; }
+        if (flags === 0xb0a && name === stage) { files.set(name, source); return 5; }
         if (name === stage && fault !== "acl") { errno[0] = 13; return -1; }
         return 6;
       },
@@ -53,6 +80,13 @@ test.each(["ok", "mode", "acl", "missing protection", "different protection", "l
             if (fault === "edit") source[0] = 7;
           }
         } else {
+          if (offset > 0 && !attempted && fault.startsWith("move")) {
+            attempted = true;
+            if (!fileACL.includes("delete") && !(flags & 4)) files.set("Moved.md", source);
+            expect(flags).toBe(4);
+            expect(fileACL).toBe("write,append,delete");
+            if (fault === "move then interrupt") return -1;
+          }
           if (fault === "short") return count - 1;
           offset += buf.copy(source, offset, 0, count);
           if (fault === "wrong") source[0] = 1;
@@ -72,7 +106,7 @@ test.each(["ok", "mode", "acl", "missing protection", "different protection", "l
       CC_SHA256_Final(buf: Buffer, ctx: Buffer) { hashes.get(ctx)!.digest().copy(buf); rounds++; return 1; },
       fclonefileat(fd: number, dir: number, path: string, flags: number) {
         if (files.has(path)) { errno[0] = 17; return -1; }
-        if (fault === "volume" || fd !== 5 || dir !== 3 || flags !== 0) return -1;
+        if (fault === "volume" || fd !== 5 || dir !== (path === dest ? 3 : 4) || flags !== 0) return -1;
         if (path === dest && fault === "late edit") source[0] = 7;
         files.set(path, Buffer.from(source));
         return 0;
@@ -80,23 +114,52 @@ test.each(["ok", "mode", "acl", "missing protection", "different protection", "l
     };
     const hashes = new Map<Buffer, ReturnType<typeof createHash>>();
     const run = () => runInNewContext(macProducerScript + "\nrun(args)", {
-      args: [String(data.length), digest(data), stage, dest], Ref: () => [], $: native,
+      args: [stage, "sync"], Ref: () => [], $: native,
       ObjC: { bindFunction(name: string) { if (!(name in native)) throw Error(); } },
     });
-    if (["ok", "swap", "late edit"].includes(fault)) {
+    if (["ok", "move", "swap", "late edit"].includes(fault)) {
       run();
       expect(acks).toEqual([1, 2]);
       expect(rounds).toBe(2);
+      expect(flags).toBe(0);
+      expect(fileACL).toBe("write,append");
       expect(files.get(dest)!.equals(data)).toBe(fault !== "late edit");
       if (fault === "swap") expect(files.get(stage)!.toString()).toBe("decoy");
     } else {
       expect(run).toThrow();
       expect(files.get(dest)?.toString()).toBe(fault === "occupied" ? "owner" : undefined);
       if (["short", "wrong", "mode", "acl", "volume"].includes(fault)) expect(acks).not.toContain(2);
-      if (["missing protection", "different protection"].includes(fault)) expect(acks).toEqual([]);
+      if (["directory ACL", "file ACL", "linked", "no append flag", "vault", "wrong mode", "missing protection", "different protection"].includes(fault)) expect(acks).toEqual([]);
       if (fault === "lost protection") expect(rounds).toBe(2);
     }
+    if (fault.startsWith("move")) {
+      expect(attempted).toBe(true);
+      expect(files.has("Moved.md")).toBe(false);
+      if (fault === "move then interrupt") expect(acks).toEqual([1]);
+    }
   });
+
+test.skipIf(process.platform !== "darwin")("native Mac blocks moving a streaming stage or its directory into the vault", async () => {
+  const root = await fs.mkdtemp("/private/tmp/forge-move-test-");
+  const create = vi.spyOn(macDirectory, "makeMacDirectory");
+  try {
+    await publishMac(root, "Book.pdf", data.length, digest(data), async append => {
+      await append(data.slice(0, 65536).buffer);
+      const temp = await create.mock.results[0]!.value;
+      const name = (await fs.readdir(temp)).find(n => n.endsWith(".part"))!;
+      const file = join(temp, name);
+      await vi.waitFor(async () => expect((await fs.stat(file)).size).toBe(65536));
+      const denied = { code: expect.stringMatching(/^(EACCES|EPERM)$/) };
+      await expect(fs.rename(file, join(root, "Moved.md"))).rejects.toMatchObject(denied);
+      await expect(fs.rename(temp, join(root, "Moved"))).rejects.toMatchObject(denied);
+      await expect(fs.link(file, join(root, "Linked.md"))).rejects.toMatchObject(denied);
+      expect(await fs.readdir(root)).toEqual([]);
+      await append(data.slice(65536).buffer);
+    }, async () => {});
+    expect(await fs.readdir(root)).toEqual(["Book.pdf"]);
+    expect((await fs.readFile(join(root, "Book.pdf"))).equals(data)).toBe(true);
+  } finally { create.mockRestore(); }
+}, 30000);
 
 test.skipIf(process.platform !== "darwin")("native disposable journal abort, retry, substitution and occupied target", async () => {
   const vault = await disposableMacVault(process.env.FORGE_TRIAL_PARENT ?? "/private/tmp");

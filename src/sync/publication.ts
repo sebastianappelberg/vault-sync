@@ -16,7 +16,7 @@ export interface Child {
 export type Transfer = (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>;
 
 export async function sendVerified(child: Child, size: number, hash: string, transfer: Transfer,
-  prepare: () => Promise<void>) {
+  prepare: () => Promise<void>, header?: Uint8Array) {
   // Wait for the exclusive stage before downloading and for flushed readback
   // before journaling. A pipe write callback only confirms acceptance by Node.
   let ready!: () => void, verified!: () => void;
@@ -51,6 +51,8 @@ export async function sendVerified(child: Child, size: number, hash: string, tra
   const digest = sha256.create();
   let total = 0;
   try {
+    if (header) await wait(new Promise<void>((resolve, reject) =>
+      child.stdin.write(header, error => error ? reject(error) : resolve())));
     await wait(opened);
     await transfer(async chunk => {
       if (failed) throw new Error();

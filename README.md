@@ -4,9 +4,9 @@ An Obsidian plugin for manually syncing notes and optional library files through
 
 **Testing only.** Use **Sync now** with [disposable vaults and a dedicated repository](docs/manual-sync.md). **Run diagnostics** has its own [device checklist](docs/device-test-checklist.md).
 
-Desktop uploads edits automatically during **Sync now**. New notes at empty names can be placed automatically on local Windows NTFS (including subfolders) and Linux (root only). See [requirements and device checks](docs/manual-sync.md#desktop-compatibility). macOS can create empty root notes automatically. Other macOS pulls and desktop replacements still need review and manual placement.
+Desktop uploads edits automatically during **Sync now**. New notes at empty names can be placed automatically on local Windows NTFS (including subfolders) and on supported macOS and Linux volumes (root only). See [requirements and device checks](docs/manual-sync.md#desktop-compatibility). Nested Mac pulls and desktop replacements still need review and manual placement.
 
-**0.3.5 Mac test** — Run the [disposable placement trial](docs/manual-sync.md#disposable-mac-placement-trial) in plugin settings. It uses synthetic data outside the vault. Nonempty Mac placement remains disabled in normal sync.
+**0.3.6 Mac test** — Use [a disposable vault](docs/manual-sync.md#mac-036-disposable-vault-check) to receive new root notes and selected PDF/EPUB files with **Sync now**. Protected temporary copies can remain in `/private/tmp`.
 
 ## Optional library sync
 
@@ -38,4 +38,4 @@ npm run dev     # rebuild on change
 
 ## Releasing
 
-For the prepared 0.3.5 test build, run the **Release** workflow on `main` after the version bump lands. For a future release, use `npm version <new-version>` and push the resulting tag with `git push --follow-tags`. The tag must match the manifest version without a `v` prefix. A version that already has a release is refused, so published files never change; bump the version instead. Either way, the workflow builds the plugin and publishes `main.js`, `manifest.json` and `styles.css` as a release named after the manifest version, which is what BRAT installs. It uploads the files to a draft and publishes that draft in a separate step, only once every upload answered 201 Created. If an upload fails, the run stops with an incomplete draft: delete it on the Releases page and run the workflow again for the same version (a version left as a draft is refused until then). If only publishing can't be confirmed, the files are all there: publish the draft on the Releases page.
+For the prepared 0.3.6 test build, run the **Release** workflow on `main` after the version bump lands. For a future release, use `npm version <new-version>` and push the resulting tag with `git push --follow-tags`. The tag must match the manifest version without a `v` prefix. A version that already has a release is refused, so published files never change; bump the version instead. Either way, the workflow builds the plugin and publishes `main.js`, `manifest.json` and `styles.css` as a release named after the manifest version, which is what BRAT installs. It uploads the files to a draft and publishes that draft in a separate step, only once every upload answered 201 Created. If an upload fails, the run stops with an incomplete draft: delete it on the Releases page and run the workflow again for the same version (a version left as a draft is refused until then). If only publishing can't be confirmed, the files are all there: publish the draft on the Releases page.

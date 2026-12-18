@@ -840,7 +840,7 @@ it.each(["new", "conflict"])("F2 recognizes an oversized %s note placed from des
     const f = new Fixture();
     const host = { configDir: ".obsidian", getAllLoadedFiles: () => [],
       adapter: { getFullPath: () => root, exists: async () => false } };
-    f.ports.vault = new Notes(host as unknown as Vault, fs, "darwin");
+    f.ports.vault = new Notes(host as unknown as Vault, fs, "manual");
     const big = new Uint8Array(20 * 1024 * 1024 + 1).fill(97);
     const file = join(root, "README.md");
     if (kind === "conflict") {

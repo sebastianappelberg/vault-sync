@@ -1,3 +1,5 @@
+import childProcess from "node:child_process";
+import * as macDirectory from "../src/sync/macDirectory";
 import "fake-indexeddb/auto";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -8,7 +10,7 @@ import type { Vault } from "obsidian";
 import { blobSha, type Outcome, type State } from "../src/engine";
 import { GitHub } from "../src/github/git";
 import type { Http } from "../src/github/http";
-import { disposableMacVault } from "../src/sync/macTrial";
+
 import { Manual } from "../src/sync/manual";
 import { activate, connection, Journal } from "../src/sync/store";
 import { linkHelpers, linkUnnamed, Notes } from "../src/sync/vault";
@@ -1272,11 +1274,11 @@ test.each(["unchanged", "advanced"])("F10 crash before PATCH never confirms an u
   expect((await new Journal(connection(d.app)!).load()).libraryPushes).toBeUndefined();
 });
 
-async function desktop(s: Server, root: string, platform: string, trial?: Notes) {
+async function desktop(s: Server, root: string, platform: string) {
   const d = await device(s);
   const host = { ...d.host, adapter: { ...d.adapter, getFullPath: () => root,
     exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
-  const vault = trial ?? new Notes(host as unknown as Vault, fs, platform);
+  const vault = new Notes(host as unknown as Vault, fs, platform);
   const run = async (approve = false, library = false) => {
     let result!: Outcome;
     const pending: string[] = [];
@@ -1288,7 +1290,7 @@ async function desktop(s: Server, root: string, platform: string, trial?: Notes)
   return { ...d, vault, run };
 }
 
-test.each(["manual", "darwin"])("%s desktop manual placement and Ubuntu Git round trip", async platform => {
+test.each(["manual"])("%s desktop manual placement and Ubuntu Git round trip", async platform => {
   const root = await fs.mkdtemp(join(tmpdir(), "desktop-"));
   try {
     const s = await server(), android = await device(s);
@@ -1354,7 +1356,7 @@ test.each(["manual", "darwin"])("%s desktop manual placement and Ubuntu Git roun
 test("old manual download cannot silently resurrect a deletion or reuse approval on a new head", async () => {
   const root = await fs.mkdtemp(join(tmpdir(), "stale-"));
   try {
-    const s = await server(), d = await desktop(s, root, "darwin");
+    const s = await server(), d = await desktop(s, root, "manual");
     const offered = (await d.run()).review!.actions[0]!;
     await s.put("README.md", null);
     await fs.writeFile(join(root, offered.path), offered.bytes!);
@@ -1370,9 +1372,9 @@ test("old manual download cannot silently resurrect a deletion or reuse approval
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test.each(["manual", "darwin", ...(["linux", "win32"].includes(process.platform) ? [process.platform] : [])])(
+test.each(["manual", ...(["linux", "win32", "darwin"].includes(process.platform) ? [process.platform] : [])])(
   "%s desktop PDF and EPUB placement and no-op retry", async platform => {
-    const root = await fs.mkdtemp(join(tmpdir(), "books-"));
+    const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "books-"));
     try {
       const { s, count } = await libraryServer(), a = await libraryDevice(s);
       a.files.set("Book.pdf", bytes("pdf"));
@@ -1383,7 +1385,7 @@ test.each(["manual", "darwin", ...(["linux", "win32"].includes(process.platform)
       const { pending } = await d.run(false, true);
       for (const ext of ["pdf", "epub"]) {
         const name = "Book." + ext, file = join(root, name);
-        if (platform === "manual" || platform === "darwin") {
+        if (platform === "manual") {
           await expect(fs.stat(file)).rejects.toThrow();
           const stage = pending.find(m => m.endsWith(": " + name))!.split(" ")[1]!;
           await fs.rename(join(root, stage), file);
@@ -1399,7 +1401,7 @@ test.each(["manual", "darwin", ...(["linux", "win32"].includes(process.platform)
   });
 
 test.skipIf(process.platform !== "linux")("Linux rejects corrupt books and occupied destinations before publication", async () => {
-  const root = await fs.mkdtemp(join(tmpdir(), "books-"));
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "books-"));
   try {
     const { vault } = await desktop(await server(), root, "linux");
     const file = join(root, "test.pdf");
@@ -1452,7 +1454,7 @@ test("matching notes retain deletion history while another desktop pull waits", 
 test("moving a file aside during review cannot delete a reverted Git version", async () => {
   const root = await fs.mkdtemp(join(tmpdir(), "revert-"));
   try {
-    const s = await server(), d = await desktop(s, root, "darwin");
+    const s = await server(), d = await desktop(s, root, "manual");
     const path = join(root, "README.md");
     await fs.writeFile(path, "initial");
     await d.run();
@@ -1557,13 +1559,12 @@ test("F3 a placed conflict download cannot resurrect its deleted GitHub copy", a
 
 test.skipIf(!["linux", "win32", "darwin"].includes(process.platform)).each(["before", "after"])(
   "desktop book recovery %s publication reuses the saved download", async boundary => {
-    const trial = process.platform === "darwin" ? await disposableMacVault(process.env.FORGE_TRIAL_PARENT ?? "/private/tmp") : undefined;
-    const root = trial?.root ?? await fs.mkdtemp(join(tmpdir(), "book-recovery-"));
+    const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "book-recovery-"));
     try {
       const { s, count } = await libraryServer(), a = await libraryDevice(s);
       a.files.set("Book.pdf", bytes("verified"));
       await a.sync();
-      const d = await desktop(s, root, process.platform, trial);
+      const d = await desktop(s, root, process.platform);
       await fs.writeFile(join(root, "README.md"), "initial");
       const publish = d.vault.publishBook.bind(d.vault);
       const spy = vi.spyOn(d.vault, "publishBook").mockImplementationOnce(async (path, size, hash, transfer, prepare) => {
@@ -1589,16 +1590,16 @@ test.skipIf(!["linux", "win32", "darwin"].includes(process.platform)).each(["bef
       expect((await new Journal(connection(d.app)!).load()).libraryWrites).toEqual([]);
       expect(s.head).toBe(head);
       expect(count()).toBe(1);
-    } finally { if (trial) await trial.close(); else await fs.rm(root, { recursive: true, force: true }); }
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 30000);
 
 const recoveryPlatforms = ["darwin"];
 if (["linux", "win32"].includes(process.platform)) recoveryPlatforms.push(process.platform);
 for (const platform of recoveryPlatforms) {
-  const content = platform === "darwin" ? "" : "download";
+  const content = platform === "darwin" && process.platform !== "darwin" ? "" : "download";
   test.each(["before", "after", "occupied", "changed upstream"])(
     platform + " root note recovery on host filesystem (%s)", async mode => {
-      const root = await fs.mkdtemp(join(tmpdir(), "empty-note-"));
+      const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "empty-note-"));
       try {
         const s = await server(), d = await desktop(s, root, platform);
         const path = "Empty.md", dest = join(root, path);
@@ -1630,8 +1631,8 @@ for (const platform of recoveryPlatforms) {
     }, 30000);
 }
 
-test("macOS empty create refuses a late occupant and leaves nonempty or nested pulls pending", async () => {
-  const root = await fs.mkdtemp(join(tmpdir(), "empty-note-"));
+test("macOS empty create refuses a late occupant and restricts nonempty placement to Mac roots", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "empty-note-"));
   try {
     const host = { configDir: ".obsidian", adapter: { getFullPath: () => root, exists: async () => false } };
     const open = async (path: string, flags: string | number, mode?: number) => {
@@ -1642,8 +1643,107 @@ test("macOS empty create refuses a late occupant and leaves nonempty or nested p
     expect(await vault.replace("note.md", null, bytes(""))).toBe(false);
     expect(await fs.readFile(join(root, "note.md"), "utf8")).toBe("owner");
     expect(vault.atomicCreate("folder/new.md", bytes(""))).toBe(false);
-    expect(vault.atomicCreate("new.md", bytes("x"))).toBe(false);
-    expect(vault.canPublish("book.pdf")).toBe(false);
+    expect(vault.atomicCreate("new.md", bytes("x"))).toBe(process.platform === "darwin");
+    expect(vault.canPublish("book.pdf")).toBe(process.platform === "darwin");
     expect(await fs.readdir(root)).toEqual(["note.md"]);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
+
+// Exercise normal Sync now with real pipes, two pinned directories and the
+// IndexedDB journal. Only the Darwin child and OS temp location are simulated.
+test.skipIf(process.platform !== "linux").each(["transfer", "journal", "occupied", "unsupported", "directory swap", "damaged", "missing"])(
+  "Mac normal placement and recovery (%s)", async fault => {
+    const parent = await fs.mkdtemp(join(tmpdir(), "mac-sync-"));
+    const root = join(parent, "vault");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const spawn = childProcess.spawn, make = fs.mkdtemp;
+    try {
+      await fs.mkdir(root);
+      const { s, count } = await libraryServer(), a = await libraryDevice(s);
+      a.files.set("Book.pdf", bytes("verified"));
+      a.files.set("Book.epub", bytes("epub"));
+      await a.sync();
+      const head = s.head;
+      const d = await desktop(s, root, "darwin");
+      const journal = new Journal(connection(d.app)!);
+      const book = join(root, "Book.pdf");
+      let interrupt = true;
+      let tempPath = "";
+      if (fault === "directory swap") {
+        const save = Journal.prototype.save;
+        vi.spyOn(Journal.prototype, "save").mockImplementation(async function(this: Journal, state) {
+          await save.call(this, state);
+          if (interrupt && state.libraryWrites?.some(([path]) => path === "Book.pdf")) {
+            await fs.rename(tempPath, tempPath + "-moved");
+            await fs.mkdir(tempPath, { mode: 0o700 });
+            await fs.writeFile(join(tempPath, "owner"), "preserve");
+          }
+        });
+      }
+      vi.spyOn(macDirectory, "makeMacDirectory").mockImplementation(async () => {
+        const temp = await make(join(parent, "stage-"));
+        tempPath = temp;
+        if (fault === "unsupported" && interrupt) await fs.chmod(temp, 0o755);
+        return temp;
+      });
+      const child = `
+        const fs = require("node:fs"), assert = require("node:assert/strict");
+        const root = "/proc/self/fd/3/", temp = "/proc/self/fd/4/";
+        assert.notEqual(fs.statSync(root).ino, fs.statSync(temp).ino);
+        const read = n => {
+          const buf = Buffer.alloc(n);
+          return buf.subarray(0, fs.readSync(0, buf));
+        };
+        let line = "", c;
+        while ((c = read(1).toString()) !== "\\n") { assert.ok(c); line += c; }
+        const [size, hash, encoded] = JSON.parse(line), dest = decodeURIComponent(encoded);
+        const mode = dest === "Book.pdf" ? process.argv[1] : "";
+        fs.writeSync(1, Buffer.of(1));
+        const data = read(size);
+        if (mode === "transfer") process.exit(1);
+        assert.equal(require("node:crypto").createHash("sha256").update(data).digest("hex"), hash);
+        fs.writeSync(1, Buffer.of(2));
+        if (read(1)[0] !== 1 || read(1).length || mode === "journal") process.exit(1);
+        if (mode === "occupied") fs.writeFileSync(root + dest, "owner", {flag:"wx"});
+        fs.writeFileSync(root + dest, data, {flag:"wx"});
+      `;
+      const launch = vi.spyOn(childProcess, "spawn").mockImplementation((cmd, args, opts) => {
+        expect(cmd).toBe("/usr/bin/osascript");
+        expect(JSON.stringify(args)).not.toContain("Book.pdf");
+        return spawn(process.execPath, ["-e", child, interrupt ? fault : ""], opts);
+      });
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      expect(d.vault.canPublish("sub/book.pdf")).toBe(false);
+      if (fault === "missing" || fault === "damaged") {
+        await d.run(false, true);
+        if (fault === "missing") await fs.unlink(book);
+        else await fs.writeFile(book, "corrupt!");
+      } else {
+        await expect(d.run(false, true)).rejects.toThrow("manual pulls");
+        if (fault === "unsupported") expect(launch).not.toHaveBeenCalled();
+        if (fault === "directory swap") expect(await fs.readFile(join(tempPath, "owner"), "utf8")).toBe("preserve");
+        if (fault === "journal" || fault === "occupied" || fault === "directory swap")
+          expect((await journal.load()).libraryWrites).toContainEqual(["Book.pdf", digest(bytes("verified"))]);
+        else expect((await journal.load()).libraryWrites ?? []).toEqual([]);
+        if (fault !== "occupied") await expect(fs.stat(book)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      interrupt = false;
+      const result = await d.run(false, true);
+      expect(await fs.readFile(join(root, "README.md"), "utf8")).toBe("initial");
+      if (["occupied", "missing", "damaged"].includes(fault)) {
+        expect(result.pending.join()).toContain("incomplete download");
+        if (fault !== "missing") expect(await fs.readFile(book, "utf8")).toBe(fault === "occupied" ? "owner" : "corrupt!");
+      } else {
+        expect(result.pending).toEqual([]);
+        expect(await fs.readFile(book, "utf8")).toBe("verified");
+        expect(await fs.readFile(join(root, "Book.epub"), "utf8")).toBe("epub");
+        expect((await journal.load()).libraryWrites).toEqual([]);
+      }
+      expect(count()).toBe(2);
+      expect(s.head).toBe(head);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      vi.restoreAllMocks();
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  }, 30000);
