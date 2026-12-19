@@ -1,5 +1,7 @@
 import childProcess from "node:child_process";
+import { runInNewContext } from "node:vm";
 import * as macDirectory from "../src/sync/macDirectory";
+import { MacOccupiedError } from "../src/sync/mac";
 import "fake-indexeddb/auto";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -13,7 +15,7 @@ import type { Http } from "../src/github/http";
 
 import { Manual } from "../src/sync/manual";
 import { activate, connection, Journal } from "../src/sync/store";
-import { linkHelpers, linkUnnamed, Notes } from "../src/sync/vault";
+import { linkHelpers, linkUnnamed, Notes, RMDIR_MAC_SCRIPT } from "../src/sync/vault";
 import {
   deleteScript as winDeleteScript,
   replaceScript as winReplaceScript,
@@ -1649,7 +1651,7 @@ test("macOS empty create refuses a late occupant and restricts nonempty placemen
     const vault = new Notes(host as unknown as Vault, { ...fs, open }, "darwin");
     expect(await vault.replace("note.md", null, bytes(""))).toBe(false);
     expect(await fs.readFile(join(root, "note.md"), "utf8")).toBe("owner");
-    expect(vault.atomicCreate("folder/new.md", bytes(""))).toBe(false);
+    expect(vault.atomicCreate("folder/new.md", bytes(""))).toBe(process.platform === "darwin");
     expect(vault.atomicCreate("new.md", bytes("x"))).toBe(process.platform === "darwin");
     expect(vault.canPublish("book.pdf")).toBe(process.platform === "darwin");
     expect(await fs.readdir(root)).toEqual(["note.md"]);
@@ -1720,7 +1722,7 @@ test.skipIf(process.platform !== "linux").each(["transfer", "journal", "occupied
         return spawn(process.execPath, ["-e", child, interrupt ? fault : ""], opts);
       });
       Object.defineProperty(process, "platform", { value: "darwin" });
-      expect(d.vault.canPublish("sub/book.pdf")).toBe(false);
+      expect(d.vault.canPublish("sub/book.pdf")).toBe(true);
       if (fault === "missing" || fault === "damaged") {
         await d.run(false, true);
         if (fault === "missing") await fs.unlink(book);
@@ -1842,7 +1844,7 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
         exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
       const vault = new Notes(desktopHost as unknown as Vault, fs, process.platform);
 
-      if (process.platform === "darwin" || process.platform === "linux") {
+      if (process.platform === "linux") {
         await fs.mkdir(join(root, "CaseProbe"));
         const caseInsensitive = await fs.lstat(join(root, "caseprobe")).then(() => true, () => false);
         await fs.rmdir(join(root, "CaseProbe"));
@@ -1964,8 +1966,8 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
       await expect(symVault.removeEmptyFolder("target")).rejects.toThrow();
       expect((await fs.lstat(join(outside, "target"))).isDirectory()).toBe(true);
 
-      // Nested, hidden, unsafe paths and unsupported platforms are rejected.
-      await expect(vault.removeEmptyFolder("sub/empty")).rejects.toThrow();
+      // Nested paths are rejected on Linux, while hidden/unsafe paths and unsupported platforms are rejected everywhere.
+      if (process.platform === "linux") await expect(vault.removeEmptyFolder("sub/empty")).rejects.toThrow();
       await expect(vault.removeEmptyFolder(".hidden")).rejects.toThrow();
       await expect(vault.removeEmptyFolder("../outside")).rejects.toThrow();
       const winVault = new Notes(desktopHost as unknown as Vault, fs, "win32");
@@ -1997,7 +1999,7 @@ test.skipIf(process.platform !== "linux")("Linux desktop F5 removes empty root f
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform !== "linux")("macOS root removeEmptyFolder invokes osascript unlinkat AT_REMOVEDIR and handles ok/stale/failure", async () => {
+test.skipIf(process.platform !== "linux")("macOS root and nested removeEmptyFolder invokes osascript F_GETPATH + unlinkat AT_REMOVEDIR and handles ok/stale/failure", async () => {
   const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "mac-rmdir-"));
   const spawn = childProcess.spawn;
   try {
@@ -2006,33 +2008,227 @@ test.skipIf(process.platform !== "linux")("macOS root removeEmptyFolder invokes 
       exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
     const vault = new Notes(desktopHost as unknown as Vault, fs, "darwin");
     expect(vault.manualPull({ kind: "removeEmptyFolder", path: "empty", expected: null, bytes: null, after: [] })).toBe(false);
-    expect(() => vault.preflight([{ kind: "removeEmptyFolder", path: "empty", expected: null, bytes: null, after: [] }])).not.toThrow();
+    expect(vault.manualPull({ kind: "removeEmptyFolder", path: "Parent/Sub", expected: null, bytes: null, after: [] })).toBe(false);
+    expect(() => vault.preflight([{ kind: "removeEmptyFolder", path: "Parent/Sub", expected: null, bytes: null, after: [] }])).not.toThrow();
 
     await fs.mkdir(join(root, "empty"));
-    const results = ["ok\n", "stale\n"];
+    await fs.mkdir(join(root, "Parent/Sub"), { recursive: true });
+    const results = ["ok\n", "stale\n", undefined, "ok\n"];
     const launch = vi.spyOn(childProcess, "spawn").mockImplementation((cmd, args, opts) => {
       expect(cmd).toBe("/usr/bin/osascript");
       expect(args[0]).toBe("-l");
       expect(args[1]).toBe("JavaScript");
       expect(args[2]).toBe("-e");
-      expect(args[3]).toContain("fpathconf");
-      expect(args[3]).toContain("fpathconf(3, 11)");
+      expect(args[3]).not.toContain("fpathconf");
+      expect(args[3]).toContain("__fcntl");
+      expect(args[3]).toContain("0x20100000");
       expect(args[3]).toContain("unlinkat");
       expect(args[3]).toContain("0x80");
       expect(args[3]).toContain("fsync");
-      expect(JSON.parse(String(args[4]))).toBe("empty");
+      // No vault or relative paths in process argv.
+      expect(args.slice(4)).toEqual([]);
       const output = results.shift();
-      const script = output === undefined ? "process.exit(1)" : `process.stdout.write(${JSON.stringify(output)})`;
+      const script = output === undefined
+        ? "process.exit(1)"
+        : `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const m=JSON.parse(s);if(m.length!==2)process.exit(2);process.stdout.write(${JSON.stringify(output)});});`;
       return spawn(process.execPath, ["-e", script], opts);
     });
     expect(await vault.removeEmptyFolder("empty")).toBe(true);
     expect(await vault.removeEmptyFolder("empty")).toBe(false);
     await expect(vault.removeEmptyFolder("empty")).rejects.toThrow("could not be confirmed");
-    expect(launch).toHaveBeenCalledTimes(3);
+    expect(await vault.removeEmptyFolder("Parent/Sub")).toBe(true);
+    expect(launch).toHaveBeenCalledTimes(4);
   } finally {
     vi.restoreAllMocks();
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test.each([
+  "root-exact",
+  "nested-exact",
+  "utf8-nested",
+  "wrong-case-root",
+  "wrong-case-parent",
+  "wrong-case-leaf",
+  "late-case-rename",
+  "nonempty",
+  "symlink-parent",
+  "symlink-target",
+  "missing",
+  "moved-root",
+  "getpath-fail",
+])("RMDIR_MAC_SCRIPT handles %s safely", scenario => {
+  const vaultRoot = "/private/tmp/vault-mac";
+  const relPath = scenario === "root-exact" || scenario === "wrong-case-root" ? "Empty"
+    : scenario === "utf8-nested" ? "Dossier/café"
+      : "Parent/Sub";
+  const input = Buffer.from(JSON.stringify([encodeURIComponent(vaultRoot), encodeURIComponent(relPath)]) + "\n");
+  let pos = 0, cwdFd = 3, nextFd = 10;
+  const errno = [0];
+  const dirFds = new Map<number, string>([[3, ""]]);
+  const openFds = new Set<number>();
+  const closedFds = new Set<number>();
+  const realDirs = new Set<string>(["", "Empty", "Parent", "Parent/Sub", "Dossier", "Dossier/café"]);
+  const symlinks = new Set<string>();
+  const nonEmpty = new Set<string>();
+  const targetGetPathCalls = new Map<number, number>();
+  if (scenario === "missing") realDirs.delete("Parent/Sub");
+  if (scenario === "symlink-parent") symlinks.add("Parent");
+  if (scenario === "symlink-target") symlinks.add("Parent/Sub");
+  if (scenario === "nonempty") nonEmpty.add("Parent/Sub");
+  const removed: string[] = [];
+
+  const resolveCaseInsensitive = (rel: string): string | null => {
+    for (const d of realDirs) if (d.toLowerCase() === rel.toLowerCase()) return d;
+    return null;
+  };
+  const getRealPath = (fd: number): string | null => {
+    if (scenario === "getpath-fail" && fd === 3) return null;
+    if (scenario === "moved-root" && fd === 3) return "/private/tmp/moved-vault";
+    const rel = dirFds.get(fd);
+    if (rel === undefined) return null;
+    if (scenario === "late-case-rename" && rel === "Parent/Sub") {
+      const seen = (targetGetPathCalls.get(fd) ?? 0) + 1;
+      targetGetPathCalls.set(fd, seen);
+      if (seen >= 2) return vaultRoot + "/Parent/sub";
+    }
+    return rel ? vaultRoot + "/" + rel : vaultRoot;
+  };
+  const native = {
+    __error: () => errno,
+    calloc: (n: number) => Buffer.alloc(n),
+    read(_: number, buf: Buffer, count: number) {
+      const n = input.copy(buf, 0, pos, pos + count);
+      pos += n;
+      return String(n);
+    },
+    fchdir(fd: number) { if (!dirFds.has(fd)) return -1; cwdFd = fd; return 0; },
+    filesec_init: () => ({}),
+    openx_np(name: string, flags: number) {
+      if ((flags & 0x20000000) !== 0 && (flags & 0x100) !== 0) { errno[0] = 22; return -1; }
+      if (flags !== 0x20100000) return -1;
+      const base = dirFds.get(cwdFd)!;
+      const rel = base ? base + "/" + name : name;
+      if (symlinks.has(rel)) { errno[0] = 62; return -1; }
+      const exact = resolveCaseInsensitive(rel);
+      if (!exact) { errno[0] = 2; return -1; }
+      if (scenario === "wrong-case-root" && exact === "Empty") {
+        // Pretend caller asked for lower-case on case-insensitive APFS.
+      }
+      const fd = nextFd++;
+      dirFds.set(fd, exact);
+      openFds.add(fd);
+      return fd;
+    },
+    __fcntl(fd: number, cmd: number, buf: Buffer) {
+      if (cmd !== 50) return -1;
+      const p = getRealPath(fd);
+      if (!p) { errno[0] = 9; return -1; }
+      buf.fill(0);
+      const b = Buffer.from(p, "utf8");
+      b.copy(buf, 0);
+      return 0;
+    },
+    unlinkat(dirfd: number, name: string, flags: number) {
+      if (flags !== 0x80) return -1;
+      const base = dirFds.get(dirfd)!;
+      const rel = base ? base + "/" + name : name;
+      if (nonEmpty.has(rel)) { errno[0] = 66; return -1; }
+      const exact = resolveCaseInsensitive(rel);
+      if (!exact) { errno[0] = 2; return -1; }
+      removed.push(exact);
+      realDirs.delete(exact);
+      return 0;
+    },
+    fsync: () => 0,
+    close(fd: number) { if (openFds.has(fd)) closedFds.add(fd); return 0; },
+  };
+
+  if (scenario === "wrong-case-root") {
+    realDirs.delete("Empty");
+    realDirs.add("empty");
+  } else if (scenario === "wrong-case-parent") {
+    realDirs.delete("Parent");
+    realDirs.delete("Parent/Sub");
+    realDirs.add("parent");
+    realDirs.add("parent/Sub");
+  } else if (scenario === "wrong-case-leaf") {
+    realDirs.delete("Parent/Sub");
+    realDirs.add("Parent/sub");
+  }
+
+  const run = () => runInNewContext(RMDIR_MAC_SCRIPT + "\nrun()", {
+    $: native,
+    ObjC: { bindFunction(name: string) { if (!(name in native)) throw Error("missing " + name); } },
+  });
+
+  if (scenario === "moved-root" || scenario === "getpath-fail") {
+    expect(run).toThrow();
+    expect(removed).toEqual([]);
+  } else if (["root-exact", "nested-exact", "utf8-nested"].includes(scenario)) {
+    expect(run()).toBe("ok");
+    expect(removed).toEqual([relPath]);
+  } else {
+    expect(run()).toBe("stale");
+    expect(removed).toEqual([]);
+  }
+  expect([...closedFds].sort()).toEqual([...openFds].sort());
+});
+
+test("darwin Notes.replace returns false on MacOccupiedError while publishBook still throws", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "mac-occupied-"));
+  try {
+    const { host } = await device(await server());
+    const desktopHost = { ...host, adapter: { ...host.adapter, getFullPath: () => root,
+      exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
+    class OccupiedMacVault extends Notes {
+      protected override get producer() {
+        return async () => {
+          throw new MacOccupiedError("Mac destination occupied. Check the destination and same-volume APFS temporary storage. Preserve both versions. Retry or use Sync with manual pulls in settings.");
+        };
+      }
+    }
+    const vault = new OccupiedMacVault(desktopHost as unknown as Vault, fs, "darwin");
+    expect(vault.canPublish("Dir/Note.md")).toBe(true);
+    expect(await vault.replace("Dir/Note.md", null, bytes("hello"))).toBe(false);
+    expect(await vault.replace("Dir/Empty.md", null, bytes(""))).toBe(false);
+    await expect(vault.publishBook("Dir/Book.pdf", 4, digest(bytes("book")), async () => {}, async () => {}))
+      .rejects.toThrow("manual pulls");
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "darwin")("native macOS root and nested removeEmptyFolder verifies exact casing on APFS", async () => {
+  const base = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "mac-native-rmdir-"));
+  const root = join(base, "vault"), outside = join(base, "outside");
+  try {
+    await fs.mkdir(root);
+    await fs.mkdir(outside);
+    const { host } = await device(await server());
+    const desktopHost = { ...host, adapter: { ...host.adapter, getFullPath: () => root,
+      exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
+    const vault = new Notes(desktopHost as unknown as Vault, fs, "darwin");
+
+    await fs.mkdir(join(root, "EmptyRoot"));
+    expect(await vault.removeEmptyFolder("emptyroot")).toBe(false);
+    expect((await fs.lstat(join(root, "EmptyRoot"))).isDirectory()).toBe(true);
+    expect(await vault.removeEmptyFolder("EmptyRoot")).toBe(true);
+    await expect(fs.lstat(join(root, "EmptyRoot"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    await fs.mkdir(join(root, "Parent/Sub"), { recursive: true });
+    expect(await vault.removeEmptyFolder("parent/Sub")).toBe(false);
+    expect(await vault.removeEmptyFolder("Parent/sub")).toBe(false);
+    expect(await vault.removeEmptyFolder("Parent/Sub")).toBe(true);
+    await expect(fs.lstat(join(root, "Parent/Sub"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await vault.removeEmptyFolder("Parent")).toBe(true);
+
+    await fs.mkdir(join(root, "NonEmpty/Child"), { recursive: true });
+    await fs.writeFile(join(root, "NonEmpty/Child/keep.md"), "keep");
+    expect(await vault.removeEmptyFolder("NonEmpty/Child")).toBe(false);
+    await fs.symlink(outside, join(root, "SymDir"));
+    expect(await vault.removeEmptyFolder("SymDir")).toBe(false);
+    expect((await fs.lstat(outside)).isDirectory()).toBe(true);
+  } finally { await fs.rm(base, { recursive: true, force: true }); }
 });
 
 test("F1 durableWrites is false on win32, manual and Android and retains rollback protection", async () => {

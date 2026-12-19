@@ -11,6 +11,7 @@ declare function require(module: "fs"): {
   constants: { O_DIRECTORY: number };
   promises: {
     mkdtemp(prefix: string): Promise<string>;
+    realpath(path: string): Promise<string>;
     open(path: string, flags: number): Promise<Directory>;
   } & NonNullable<ConstructorParameters<typeof Notes>[1]>;
 };
@@ -18,14 +19,14 @@ declare function require(module: "fs"): {
 export async function disposableMacVault(parent: string) {
   if (require("process").platform !== "darwin") throw new Error("Requires macOS");
   const { promises: disk, constants } = require("fs");
-  const root = await disk.mkdtemp(parent + "/forge-trial-");
+  const root = await disk.realpath(await disk.mkdtemp(parent + "/forge-trial-"));
   // Pin once for the entire trial. A new directory at the printed name
   // must never become the destination of the next file.
   const dir = await disk.open(root, constants.O_DIRECTORY | 0x20000000); // O_NOFOLLOW_ANY
   class Trial extends Notes {
     protected override get producer() {
       return (_root: string, path: string, size: number, hash: string, transfer: Transfer, prepare: () => Promise<void>) =>
-        produce(dir, dir, () => checkDirectory(root, dir), path, size, hash, transfer, prepare);
+        produce(dir, dir, () => checkDirectory(root, dir), path, size, hash, transfer, prepare, root, root);
     }
     confirmRoot() { return checkDirectory(root, dir); }
     close() { return dir.close(); }

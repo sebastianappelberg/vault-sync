@@ -1,4 +1,4 @@
-import { publishMac } from "./mac";
+import { MacOccupiedError, publishMac } from "./mac";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -11,6 +11,7 @@ import { SyncError } from "./error";
 
 declare function require(module: "child_process"): {
   spawn(command: string, args: string[], options: { env: Record<string, string>; stdio: (number | "ignore" | "pipe")[]; timeout?: number }): {
+    stdin: { on(event: "error", callback: () => void): void; end(data: Uint8Array): void } | null;
     stdout: { on(event: "data", callback: (data: Uint8Array) => void): void } | null;
     once(event: "error", callback: (error: Error) => void): void;
     once(event: "close", callback: (code: number | null) => void): void;
@@ -32,6 +33,7 @@ interface Disk {
     close(): Promise<void>;
   }>;
   lstat(path: string, options: { bigint: true }): Promise<Identity>;
+  realpath?(path: string): Promise<string>;
   readdir(path: string): Promise<string[]>;
   lstat(path: string): Promise<{ isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean; size: number; nlink: number }>;
 }
@@ -96,33 +98,117 @@ os.fsync(3)
 print("ok")
 `;
 
-const RMDIR_MAC_SCRIPT = String.raw`
-function run(args) {
+export const RMDIR_MAC_SCRIPT = String.raw`
+function run() {
   function check(ok) { if (!ok) throw Error("Mac rmdir stopped"); }
+  var ptr = "void *", str = "char *", int = "int", word = "unsigned long";
   ObjC.bindFunction("__error", ["int *", []]);
-  ObjC.bindFunction("fpathconf", ["long", ["int", "int"]]);
-  ObjC.bindFunction("unlinkat", ["int", ["int", "char *", "int"]]);
-  ObjC.bindFunction("fsync", ["int", ["int"]]);
-  var name = JSON.parse(args[0]);
-  check(typeof name === "string" && name && name[0] !== "." && !/[\/\\:\x00-\x1f]/.test(name));
-  check(Number($.fpathconf(3, 11)) === 1);
-  var errno = $.__error();
-  errno[0] = 0;
-  if ($.unlinkat(3, name, 0x80) !== 0) {
-    var e = errno[0];
-    if (e === 2 || e === 17 || e === 20 || e === 66) return "stale";
-    throw Error("unlinkat failed: " + e);
+  ObjC.bindFunction("calloc", [ptr, [word, word]]);
+  ObjC.bindFunction("read", ["long", [int, ptr, word]]);
+  ObjC.bindFunction("fchdir", [int, [int]]);
+  ObjC.bindFunction("filesec_init", [ptr, []]);
+  ObjC.bindFunction("openx_np", [int, [str, int, ptr]]);
+  ObjC.bindFunction("__fcntl", [int, [int, int, ptr]]);
+  ObjC.bindFunction("unlinkat", [int, [int, str, int]]);
+  ObjC.bindFunction("fsync", [int, [int]]);
+  ObjC.bindFunction("close", [int, [int]]);
+  var header = $.calloc(1, 1), line = "";
+  check(header);
+  for (;;) {
+    check(line.length < 16384 && Number($.read(0, header, 1)) === 1);
+    if (header[0] === 10) break;
+    line += String.fromCharCode(header[0]);
   }
-  check($.fsync(3) === 0);
-  return "ok";
+  var meta = JSON.parse(line);
+  check(meta.length === 2);
+  var vaultPhysical = decodeURIComponent(meta[0]);
+  var relPath = decodeURIComponent(meta[1]);
+  check(typeof vaultPhysical === "string" && vaultPhysical.length > 1 && vaultPhysical[0] === "/" && vaultPhysical.slice(-1) !== "/");
+  check(typeof relPath === "string" && relPath.length > 0);
+  var parts = relPath.split("/");
+  for (var pi = 0; pi < parts.length; ++pi) {
+    var seg = parts[pi];
+    check(seg && seg[0] !== "." && !/[\/\\:\x00-\x1f]/.test(seg));
+  }
+  var plain = $.filesec_init();
+  var pathBuf = $.calloc(1024, 1);
+  var errno = $.__error();
+  check(plain && pathBuf);
+  function getPath(handle) {
+    pathBuf[0] = 0;
+    errno[0] = 0;
+    if ($.__fcntl(handle, 50, pathBuf) !== 0) return null; // F_GETPATH = 50
+    var encoded = "";
+    for (var i = 0; i < 1024 && pathBuf[i] !== 0; ++i) {
+      encoded += "%" + ("0" + (pathBuf[i] & 255).toString(16)).slice(-2);
+    }
+    if (i === 0 || i >= 1024) return null;
+    try { return decodeURIComponent(encoded); } catch (_) { return null; }
+  }
+  var opened = [];
+  try {
+    check(getPath(3) === vaultPhysical);
+    var cur = 3, prefix = "";
+    for (var di = 0; di < parts.length - 1; ++di) {
+      var dirSeg = parts[di];
+      var expectedCur = prefix ? vaultPhysical + "/" + prefix : vaultPhysical;
+      check(getPath(cur) === expectedCur && $.fchdir(cur) === 0);
+      errno[0] = 0;
+      var sub = $.openx_np(dirSeg, 0x20100000, plain); // O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY
+      if (sub < 0) {
+        var se = errno[0];
+        if (se === 2 || se === 20 || se === 62) return "stale";
+        throw Error("openx_np parent failed: " + se);
+      }
+      opened.push(sub);
+      prefix = prefix ? prefix + "/" + dirSeg : dirSeg;
+      var subPath = getPath(sub);
+      check(subPath !== null);
+      if (subPath !== vaultPhysical + "/" + prefix) return "stale";
+      cur = sub;
+    }
+    var expectedParent = prefix ? vaultPhysical + "/" + prefix : vaultPhysical;
+    check(getPath(cur) === expectedParent && $.fchdir(cur) === 0);
+    var leaf = parts[parts.length - 1];
+    errno[0] = 0;
+    var target = $.openx_np(leaf, 0x20100000, plain); // O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY
+    if (target < 0) {
+      var te = errno[0];
+      if (te === 2 || te === 20 || te === 62) return "stale";
+      throw Error("openx_np target failed: " + te);
+    }
+    opened.push(target);
+    var targetPath = getPath(target);
+    check(targetPath !== null);
+    // Exact-spelling check (F5/F20) works on both case-insensitive and case-sensitive APFS.
+    if (targetPath !== vaultPhysical + "/" + relPath) return "stale";
+    check(getPath(cur) === expectedParent);
+    if (getPath(target) !== vaultPhysical + "/" + relPath) return "stale";
+    errno[0] = 0;
+    if ($.unlinkat(cur, leaf, 0x80) !== 0) { // AT_REMOVEDIR
+      var e = errno[0];
+      if (e === 2 || e === 17 || e === 20 || e === 62 || e === 66) return "stale";
+      throw Error("unlinkat failed: " + e);
+    }
+    check($.fsync(cur) === 0);
+    return "ok";
+  } finally {
+    for (var ci = opened.length - 1; ci >= 0; --ci) {
+      try { $.close(opened[ci]); } catch (_) {}
+    }
+  }
 }
 `;
 
-function runUnlinkDir(command: string, args: string[], fd: number): Promise<"ok" | "stale" | "failed"> {
+function runUnlinkDir(command: string, args: string[], fd: number, stdin?: Uint8Array): Promise<"ok" | "stale" | "failed"> {
   return new Promise(resolve => {
     const child = require("child_process").spawn(command, args, {
-      env: {}, stdio: ["ignore", "pipe", "ignore", fd], timeout: 30000,
+      env: {}, stdio: [stdin ? "pipe" : "ignore", "pipe", "ignore", fd], timeout: 30000,
     });
+    if (stdin && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(stdin);
+    }
     let out = "";
     child.stdout?.on("data", data => {
       if (out.length < 64) out += new TextDecoder().decode(data).slice(0, 64 - out.length);
@@ -242,7 +328,8 @@ export class Notes implements Vault {
 
   canRemoveEmptyFolder(path: string) {
     return !!this.disk && safe(path) && note(path + "/child", this) && (
-      (this.platform === "linux" || this.platform === "darwin") && !path.includes("/") ||
+      this.platform === "linux" && !path.includes("/") ||
+      this.platform === "darwin" ||
       this.platform === "win32" && windowsPath(this.root, path)
     );
   }
@@ -258,8 +345,9 @@ export class Notes implements Vault {
   }
 
   canPublish(path: string) {
-    return !!this.disk && safe(path) && !path.startsWith(".") &&
-      ((this.platform === "linux" || this.platform === "darwin" && !!this.producer) && !path.includes("/") ||
+    return !!this.disk && safe(path) && !path.split("/").some(p => p.startsWith(".")) &&
+      (this.platform === "linux" && !path.includes("/") ||
+       this.platform === "darwin" && !!this.producer ||
        this.platform === "win32" && windowsPath(this.root, path));
   }
 
@@ -588,7 +676,7 @@ export class Notes implements Vault {
       if (!same(await this.read(path), next)) throw incomplete();
       return true;
     }
-    if (this.disk && this.platform === "darwin" && !next.length) {
+    if (this.disk && this.platform === "darwin" && !next.length && !path.includes("/")) {
       // Only a zero-byte root note is complete at the instant of O_EXCL.
       // No subsequent writes, metadata changes or cleanup by name.
       if (!await this.absent(path)) return false;
@@ -606,10 +694,16 @@ export class Notes implements Vault {
     }
     if (this.disk && this.producer) {
       if (!await this.absent(path)) return false;
-      await this.producer(this.root, path, next.length, bytesToHex(sha256(next)),
-        append => append(next.slice().buffer), async () => {
-          if (!await this.absent(path)) throw incomplete();
-        });
+      try {
+        await this.producer(this.root, path, next.length, bytesToHex(sha256(next)),
+          next.length ? append => append(next.slice().buffer) : async () => {}, async () => {
+            if (!await this.absent(path))
+              throw this.platform === "darwin" ? new MacOccupiedError("Mac destination occupied.") : incomplete();
+          });
+      } catch (error) {
+        if (error instanceof MacOccupiedError) return false;
+        throw error;
+      }
       if (!same(await this.read(path), next)) throw incomplete();
       return true;
     }
@@ -651,30 +745,45 @@ export class Notes implements Vault {
   async removeEmptyFolder(path: string): Promise<boolean> {
     if (!this.canRemoveEmptyFolder(path)) throw incomplete();
     if (this.platform === "win32") return removeEmptyFolderWindows(this.root, path);
-    let items: Item[];
-    try { items = await this.list(""); }
-    catch (error) {
-      if ((error as { code?: string })?.code === "ENOENT") return false;
-      throw error;
+    let dirName = "";
+    for (const part of [...parents(path), path]) {
+      let items: Item[];
+      try { items = await this.list(dirName); }
+      catch (error) {
+        if ((error as { code?: string })?.code === "ENOENT") return false;
+        throw error;
+      }
+      const matches = items.filter(i => this.pathKey(i.path) === this.pathKey(part));
+      if (matches.length !== 1 || matches[0]!.path !== part || matches[0]!.kind !== "folder") return false;
+      dirName = part;
     }
-    const matches = items.filter(i => this.pathKey(i.path) === this.pathKey(path));
-    if (matches.length !== 1 || matches[0]!.path !== path || matches[0]!.kind !== "folder") return false;
     const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = require("fs").constants;
     const flags = this.platform === "darwin" ? O_RDONLY | O_DIRECTORY | 0x20000000 : O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+    const failure = this.platform === "darwin"
+      ? `Desktop folder removal of ${path} could not be confirmed. Remove the empty folder manually and retry.`
+      : `Desktop folder removal of ${path} could not be confirmed. Verify a case-sensitive volume or remove the empty folder manually and retry.`;
     let outcome: "ok" | "stale" | "failed";
     try {
+      const physical = this.platform === "darwin" ? await this.disk!.realpath?.(this.root) : undefined;
+      if (this.platform === "darwin" && (!physical || !this.root.startsWith("/") || physical !== this.root.replace(/\/+$/, "")))
+        throw new SyncError(failure);
       const dir = await this.disk!.open(this.root, flags);
       try {
         outcome = this.platform === "darwin"
-          ? await runUnlinkDir("/usr/bin/osascript", ["-l", "JavaScript", "-e", RMDIR_MAC_SCRIPT, JSON.stringify(path)], dir.fd)
+          ? await runUnlinkDir(
+            "/usr/bin/osascript",
+            ["-l", "JavaScript", "-e", RMDIR_MAC_SCRIPT],
+            dir.fd,
+            new TextEncoder().encode(JSON.stringify([encodeURIComponent(physical!), encodeURIComponent(path)]) + "\n"),
+          )
           : await runUnlinkDir("/usr/bin/python3", ["-I", "-c", RMDIR_LINUX_SCRIPT, path], dir.fd);
       } finally { await dir.close(); }
     } catch (error) {
       if (error instanceof SyncError) throw error;
-      throw new SyncError(`Desktop folder removal of ${path} could not be confirmed. Verify a case-sensitive volume or remove the empty folder manually and retry.`);
+      throw new SyncError(failure);
     }
     if (outcome === "ok") return true;
     if (outcome === "stale") return false;
-    throw new SyncError(`Desktop folder removal of ${path} could not be confirmed. Verify a case-sensitive volume or remove the empty folder manually and retry.`);
+    throw new SyncError(failure);
   }
 }

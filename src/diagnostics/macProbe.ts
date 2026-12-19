@@ -229,33 +229,45 @@ function run() {
     function isParentDirCollision(rc, err) {
       return rc === -1 && (err === 17 || err === 21);
     }
+    function isFlagUnsupported(rc, err) {
+      return rc === -1 && err === 22;
+    }
     function cloneInBox(name, flags) {
       checkProtectedDirs();
       return recordCall(function () { return $.fclonefileat(unmoved, boxfd, name, flags); });
     }
     var r7 = cloneInBox("sub/nofollow", 0x0008);
-    if (!r7.ok || r7.rc !== 0) phase0Ok = false;
     var r8 = cloneInBox("sym/nofollow-sym", 0x0008);
-    if (!r8.ok || r8.rc !== -1 || r8.err !== 62) phase0Ok = false;
     // Target "../." so traversal without CLONE_RESOLVE_BENEATH hits the existing parent
     // directory (EEXIST/EISDIR) and never creates a file even if box is moved outside root.
     var r9 = cloneInBox("../.", 0x0008);
-    if (!r9.ok || (!isParentDirCollision(r9.rc, r9.err) && !isBeneathSymlinkEscape(r9.rc, r9.err))) phase0Ok = false;
+    var nofollowSupported = r7.ok && r7.rc === 0 && r8.ok && r8.rc === -1 && r8.err === 62 &&
+      r9.ok && (isParentDirCollision(r9.rc, r9.err) || isBeneathSymlinkEscape(r9.rc, r9.err));
+    var nofollowUnsupported = r7.ok && isFlagUnsupported(r7.rc, r7.err) &&
+      r8.ok && isFlagUnsupported(r8.rc, r8.err) && r9.ok && isFlagUnsupported(r9.rc, r9.err);
+    if (!nofollowSupported && !nofollowUnsupported) phase0Ok = false;
     var r10 = cloneInBox("sub/beneath", 0x0010);
-    if (!r10.ok || r10.rc !== 0) phase0Ok = false;
     // Standalone RESOLVE_BENEATH guarantees containment, not in-tree symlink refusal; record exact (rc, errno).
     var r11 = cloneInBox("sym/beneath-sym", 0x0010);
-    if (!r11.ok || (r11.rc !== 0 && !isBeneathSymlinkEscape(r11.rc, r11.err))) phase0Ok = false;
     var r12 = cloneInBox("sym-out/.", 0x0010);
-    if (!r12.ok || !isBeneathSymlinkEscape(r12.rc, r12.err)) phase0Ok = false;
     var r13 = cloneInBox("../.", 0x0010);
-    if (!r13.ok || !isBeneathEscape(r13.rc, r13.err)) phase0Ok = false;
+    var beneathSupported = r10.ok && r10.rc === 0 &&
+      r11.ok && (r11.rc === 0 || isBeneathSymlinkEscape(r11.rc, r11.err)) &&
+      r12.ok && isBeneathSymlinkEscape(r12.rc, r12.err) &&
+      r13.ok && isBeneathEscape(r13.rc, r13.err);
+    var beneathUnsupported = r10.ok && isFlagUnsupported(r10.rc, r10.err) &&
+      r11.ok && isFlagUnsupported(r11.rc, r11.err) &&
+      r12.ok && isFlagUnsupported(r12.rc, r12.err) &&
+      r13.ok && isFlagUnsupported(r13.rc, r13.err);
+    if (!beneathSupported && !beneathUnsupported) phase0Ok = false;
     var r14 = cloneInBox("sub/both", 0x0018);
-    if (!r14.ok || r14.rc !== 0) phase0Ok = false;
     var r15 = cloneInBox("sym/both-sym", 0x0018);
-    if (!r15.ok || r15.rc !== -1 || r15.err !== 62) phase0Ok = false;
     var r16 = cloneInBox("../.", 0x0018);
-    if (!r16.ok || !isBeneathEscape(r16.rc, r16.err)) phase0Ok = false;
+    var bothSupported = r14.ok && r14.rc === 0 && r15.ok && r15.rc === -1 && r15.err === 62 &&
+      r16.ok && isBeneathEscape(r16.rc, r16.err);
+    var bothUnsupported = r14.ok && isFlagUnsupported(r14.rc, r14.err) &&
+      r15.ok && isFlagUnsupported(r15.rc, r15.err) && r16.ok && isFlagUnsupported(r16.rc, r16.err);
+    if ((!bothSupported && !bothUnsupported) || (bothSupported && (!nofollowSupported || !beneathSupported))) phase0Ok = false;
     step = "getpath";
     checkProtectedDirs();
     check($.mkdirat(3, "Sub", 448) === 0);
@@ -428,12 +440,21 @@ function isParentDirCollisionCall(call: string): boolean {
   return call === "-1,17" || call === "-1,21";
 }
 
-export function parseProbe(output: string) {
+export interface CloneFlagSupport {
+  nofollowAny: boolean;
+  resolveBeneath: boolean;
+  both: boolean;
+}
+
+export function parseProbe(output: string): { complete: boolean; text: string; cloneFlags: CloneFlagSupport } {
   const [status, ...calls] = output.split("|");
-  const invalid = { complete: false, text: "No usable JXA bridge response." };
+  const none: CloneFlagSupport = { nofollowAny: false, resolveBeneath: false, both: false };
+  const invalid = { complete: false, text: "No usable JXA bridge response.", cloneFlags: none };
   if (!status || !/^(?:bridge-)?[a-z]+$/.test(status) || calls.length > labels.length) return invalid;
   const lines: string[] = [];
   let passed = calls.length === labels.length;
+  const isEinval = (c: string | undefined) => c === "-1,22";
+  const isRcZero = (c: string | undefined) => typeof c === "string" && /^0,-?\d{1,10}$/.test(c);
   for (const [i, call] of calls.entries()) {
     const label = labels[i];
     if (call === "bridge") {
@@ -446,11 +467,13 @@ export function parseProbe(output: string) {
     const code = rc === "-1" ? darwinErrors[err] : undefined;
     if ((i === 5 || i === 6) && call === "0,0") {
       lines.push(label + " · allowed");
+    } else if (i >= 7 && i <= 16 && call === "-1,22") {
+      lines.push(label + " · return " + rc + ", errno " + err + (code ? " " + code : "") + " (unsupported; macOS 15+)");
     } else if (i === 9) {
       const note = isParentDirCollisionCall(call) ? " (permitted without RESOLVE_BENEATH)" : isBeneathSymlinkEscapeCall(call) ? " (blocked)" : "";
       lines.push(label + " · return " + rc + ", errno " + err + (code ? " " + code : "") + note);
     } else if (i === 10) {
-      const note = call === "-1,22" || call === "-1,45" || call === "-1,102" ? " (unsupported)" : "";
+      const note = call === "-1,45" || call === "-1,102" ? " (unsupported)" : "";
       lines.push(label + " · return " + rc + ", errno " + err + (code ? " " + code : "") + note);
     } else if (i === 11) {
       const note = rc === "0" ? " (followed in-tree symlink; requires NOFOLLOW_ANY to block)" : isBeneathSymlinkEscapeCall(call) ? " (blocked)" : "";
@@ -466,24 +489,42 @@ export function parseProbe(output: string) {
     // errno is meaningful only on failure.
     if (i < expectedResults.length) {
       if (expectedResults[i] === "0" ? rc !== "0" : call !== expectedResults[i]) passed = false;
-    } else if (i === 7 || i === 10 || i === 14 || i === 18 || i === 19 || i === 20 || i === 21) {
+    } else if (i >= 7 && i <= 16) {
+      // Validated per flag group below so EINVAL (22) on an entire macOS 15+ group is informational.
+    } else if (i === 18 || i === 19 || i === 20 || i === 21) {
       if (rc !== "0") passed = false;
-    } else if (i === 8 || i === 15 || i === 23 || i === 24) {
+    } else if (i === 23 || i === 24) {
       if (call !== "-1,62") passed = false;
-    } else if (i === 9) {
-      if (!isParentDirCollisionCall(call) && !isBeneathSymlinkEscapeCall(call)) passed = false;
-    } else if (i === 11) {
-      if (rc !== "0" && !isBeneathSymlinkEscapeCall(call)) passed = false;
-    } else if (i === 12) {
-      if (!isBeneathSymlinkEscapeCall(call)) passed = false;
-    } else if (i === 13 || i === 16) {
-      if (!isBeneathEscapeCall(call)) passed = false;
     } else if (i === 17) {
       if (call !== "0,0" && call !== "0,1") passed = false;
     } else if (i === 22) {
       if (call !== "-1,17") passed = false;
     }
   }
+  const c7 = calls[7], c8 = calls[8], c9 = calls[9];
+  const c10 = calls[10], c11 = calls[11], c12 = calls[12], c13 = calls[13];
+  const c14 = calls[14], c15 = calls[15], c16 = calls[16];
+  const nofollowSupported = isRcZero(c7) && c8 === "-1,62" &&
+    c9 !== undefined && (isParentDirCollisionCall(c9) || isBeneathSymlinkEscapeCall(c9));
+  const nofollowUnsupported = isEinval(c7) && isEinval(c8) && isEinval(c9);
+  const beneathSupported = isRcZero(c10) &&
+    c11 !== undefined && (isRcZero(c11) || isBeneathSymlinkEscapeCall(c11)) &&
+    c12 !== undefined && isBeneathSymlinkEscapeCall(c12) &&
+    c13 !== undefined && isBeneathEscapeCall(c13);
+  const beneathUnsupported = isEinval(c10) && isEinval(c11) && isEinval(c12) && isEinval(c13);
+  const bothSupported = isRcZero(c14) && c15 === "-1,62" &&
+    c16 !== undefined && isBeneathEscapeCall(c16);
+  const bothUnsupported = isEinval(c14) && isEinval(c15) && isEinval(c16);
+  if (calls.length === labels.length) {
+    if (!nofollowSupported && !nofollowUnsupported) passed = false;
+    if (!beneathSupported && !beneathUnsupported) passed = false;
+    if ((!bothSupported && !bothUnsupported) || (bothSupported && (!nofollowSupported || !beneathSupported))) passed = false;
+  }
+  const cloneFlags: CloneFlagSupport = {
+    nofollowAny: nofollowSupported,
+    resolveBeneath: beneathSupported,
+    both: bothSupported,
+  };
   const complete = status === "complete" && passed;
   if (!complete) {
     const reason: Record<string, string> = {
@@ -499,7 +540,7 @@ export function parseProbe(output: string) {
     if (status === "complete") return invalid;
     lines.unshift("Stopped at " + status + ". " + (reason[status] ?? "Capability unconfirmed."));
   }
-  return { complete, text: lines.join("\n") };
+  return { complete, text: lines.join("\n"), cloneFlags };
 }
 
 const noFollowAny = 0x20000000; // Darwin O_NOFOLLOW_ANY
@@ -549,7 +590,8 @@ export async function measureSources(root: string) {
 }
 
 // Independent checks from the parent process. Never write via these opens.
-export async function inspectProbe(root: string) {
+export async function inspectProbe(root: string, options?: { cloneFlags?: CloneFlagSupport }) {
+  const cloneFlags = options?.cloneFlags ?? { nofollowAny: true, resolveBeneath: true, both: true };
   const { promises: disk, constants: c } = require("fs");
   // Darwin O_NOFOLLOW_ANY also rejects substitution of the temporary
   // directory by a symlink during the independent checks.
@@ -577,30 +619,35 @@ export async function inspectProbe(root: string) {
       return null;
     }
   }
-  for (const [name, expected] of Object.entries({
+  const expectedFiles: Record<string, string> = {
     moved: "original!", stage: "decoy", occupied: "keep", fresh: "original",
     node: "original", "node-copy": "original", ordinary: "original", "ordinary-copy": "original",
     unmoved: "original", "unmoved-copy": "original",
-    "box/sub/nofollow": "original",
-    "box/sub/beneath": "original",
-    "box/sub/both": "original",
     "stage-del": "", "stage-del-copy": "original",
     "swap-live": "new-live", "quarantine/swapped": "old-live",
     "quarantine/moved-q": "displaced", "excl-src2": "other",
     "sym-src": "sym-test", "box/sub/swap-target": "keep-sub",
-  })) {
+  };
+  if (cloneFlags.nofollowAny) expectedFiles["box/sub/nofollow"] = "original";
+  if (cloneFlags.resolveBeneath) expectedFiles["box/sub/beneath"] = "original";
+  if (cloneFlags.both) expectedFiles["box/sub/both"] = "original";
+  for (const [name, expected] of Object.entries(expectedFiles)) {
     const mismatch = await checkFile(name, expected);
     if (mismatch) return mismatch;
   }
   const subStat = await disk.lstat(root + "/Sub", { bigint: true });
   if (!subStat.isDirectory()) return "Unexpected non-directory for Sub";
-  for (const absent of ["excl-src", "box/sub/nofollow-sym", "box/sub/both-sym", "box/sub/moved"]) {
+  const absentFiles = ["excl-src", "box/sub/nofollow-sym", "box/sub/both-sym", "box/sub/moved"];
+  if (!cloneFlags.nofollowAny) absentFiles.push("box/sub/nofollow");
+  if (!cloneFlags.resolveBeneath) absentFiles.push("box/sub/beneath", "box/sub/beneath-sym");
+  if (!cloneFlags.both) absentFiles.push("box/sub/both");
+  for (const absent of absentFiles) {
     const mismatch = await checkAbsent(absent);
     if (mismatch) return mismatch;
   }
-  for (const optional of ["box/sub/beneath-sym"]) {
+  if (cloneFlags.resolveBeneath) {
     try {
-      const mismatch = await checkFile(optional, "original");
+      const mismatch = await checkFile("box/sub/beneath-sym", "original");
       if (mismatch) return mismatch;
     } catch (error) {
       if ((error as { code?: string }).code !== "ENOENT") throw error;
@@ -668,7 +715,7 @@ export async function runMacProbe() {
       await checkDirectory(root, dir);
       if (!report.complete || !measured.passed)
         return (report.complete ? "Source mode or access checks failed." + details : details.trim()) + "\n" + root;
-      const result = await inspectProbe(root);
+      const result = await inspectProbe(root, { cloneFlags: report.cloneFlags });
       await checkDirectory(root, dir);
       return result + details + "\n" + root;
     } finally { await dir.close(); }

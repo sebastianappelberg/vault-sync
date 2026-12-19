@@ -425,6 +425,10 @@ function createDarwinVm(options: DarwinVmOptions = {}): DarwinVm {
       }
       const dst = resolveAt(dir, name);
       if (flags === 0x0008) {
+        if (fault === "macos13-einval") {
+          errno[0] = 22;
+          return -1;
+        }
         if (name === "sub/nofollow" && fault === "nofollow-real") {
           errno[0] = 22;
           return -1;
@@ -448,7 +452,7 @@ function createDarwinVm(options: DarwinVmOptions = {}): DarwinVm {
         return 0;
       }
       if (flags === 0x0010) {
-        if (fault === "beneath-unsupported") {
+        if (fault === "beneath-unsupported" || fault === "macos13-einval" || fault === "beneath-einval") {
           errno[0] = 22;
           return -1;
         }
@@ -485,6 +489,10 @@ function createDarwinVm(options: DarwinVmOptions = {}): DarwinVm {
         return 0;
       }
       if (flags === 0x0018) {
+        if (fault === "macos13-einval" || fault === "beneath-einval") {
+          errno[0] = 22;
+          return -1;
+        }
         if (name === "sub/both" && fault === "both-real") {
           errno[0] = 22;
           return -1;
@@ -541,6 +549,7 @@ test.each([
   "nofollow-real", "nofollow-sym", "nofollow-escape-ok", "nofollow-escape-eio",
   "beneath-unsupported", "beneath-sym-escape", "beneath-sym-enospc", "beneath-escape", "beneath-escape-eio",
   "both-real", "both-sym", "both-escape",
+  "macos13-einval", "beneath-einval",
   "getpath-fail", "getpath-case", "getpath-sensitive",
   "stagedel-clone", "stagedel-trunc",
   "rename-swap", "rename-excl", "rename-occupied", "rename-sym-excl", "rename-sym-swap",
@@ -548,7 +557,7 @@ test.each([
   const vm = createDarwinVm({ fault });
   const result = vm.run();
   const report = parseProbe(result);
-  const shouldPass = fault === "complete" || fault === "getpath-sensitive";
+  const shouldPass = fault === "complete" || fault === "getpath-sensitive" || fault === "macos13-einval" || fault === "beneath-einval";
   expect(report.complete, result).toBe(shouldPass);
   if (fault === "controls") {
     expect(result.split("|").slice(-2)).toEqual(["-1,13", "0,0"]);
@@ -589,9 +598,23 @@ test.each([
     expect(vm.contents[vm.files.get("stage")!]).toBe("decoy");
     expect(vm.contents[vm.files.get("stage-del")!]).toBe("");
     expect(vm.contents[vm.files.get("stage-del-copy")!]).toBe("original");
-    expect(vm.contents[vm.files.get("box/sub/nofollow")!]).toBe("original");
-    expect(vm.contents[vm.files.get("box/sub/beneath")!]).toBe("original");
-    expect(vm.contents[vm.files.get("box/sub/both")!]).toBe("original");
+    if (fault === "macos13-einval") {
+      expect(report.cloneFlags).toEqual({ nofollowAny: false, resolveBeneath: false, both: false });
+      expect(report.text).toContain("unsupported; macOS 15+");
+      expect(vm.files.has("box/sub/nofollow")).toBe(false);
+      expect(vm.files.has("box/sub/beneath")).toBe(false);
+      expect(vm.files.has("box/sub/both")).toBe(false);
+    } else if (fault === "beneath-einval") {
+      expect(report.cloneFlags).toEqual({ nofollowAny: true, resolveBeneath: false, both: false });
+      expect(vm.contents[vm.files.get("box/sub/nofollow")!]).toBe("original");
+      expect(vm.files.has("box/sub/beneath")).toBe(false);
+      expect(vm.files.has("box/sub/both")).toBe(false);
+    } else {
+      expect(report.cloneFlags).toEqual({ nofollowAny: true, resolveBeneath: true, both: true });
+      expect(vm.contents[vm.files.get("box/sub/nofollow")!]).toBe("original");
+      expect(vm.contents[vm.files.get("box/sub/beneath")!]).toBe("original");
+      expect(vm.contents[vm.files.get("box/sub/both")!]).toBe("original");
+    }
     expect(vm.contents[vm.files.get("swap-live")!]).toBe("new-live");
     expect(vm.contents[vm.files.get("quarantine/swapped")!]).toBe("old-live");
     expect(vm.contents[vm.files.get("quarantine/moved-q")!]).toBe("displaced");
@@ -948,6 +971,48 @@ test("annotates standalone clone-flag outcomes, accepts case-sensitive F_GETPATH
   expect(beneathEopnotsupp.complete).toBe(false);
   expect(beneathEopnotsupp.text).toContain("EOPNOTSUPP");
   expect(beneathEopnotsupp.text).toContain("unsupported");
+
+  // Full macOS 13.7.8 EINVAL across all 3 clone-flag groups passes as informational.
+  const mac13Fields = successFields.slice();
+  for (let i = 8; i <= 17; i++) mac13Fields[i] = "-1,22";
+  const mac13 = parseProbe(mac13Fields.join("|"));
+  expect(mac13.complete).toBe(true);
+  expect(mac13.cloneFlags).toEqual({ nofollowAny: false, resolveBeneath: false, both: false });
+  expect(mac13.text).toContain("unsupported; macOS 15+");
+
+  // Combined flag reporting supported when standalone group is unsupported must fail.
+  const inconsistentFields = successFields.slice();
+  inconsistentFields[8] = "-1,22";
+  inconsistentFields[9] = "-1,22";
+  inconsistentFields[10] = "-1,22";
+  expect(parseProbe(inconsistentFields.join("|")).complete).toBe(false);
+});
+
+test.skipIf(process.platform === "win32")("inspectProbe honors unsupported macOS 15+ clone flags and rejects unexpected files", async () => {
+  const { promises, constants } = await import("node:fs");
+  const original = promises.open;
+  const open = vi.spyOn(promises, "open");
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "probe-mac13-"));
+  try {
+    await createFixture(root);
+    for (const f of ["box/sub/nofollow", "box/sub/beneath", "box/sub/both"]) await fs.rm(join(root, f));
+    open.mockImplementation(async (path, flags) => {
+      if (typeof flags === "number" && (flags & (constants.O_WRONLY | constants.O_RDWR)) &&
+          (String(path).endsWith("/moved") || String(path).endsWith("/stage-del")))
+        throw Object.assign(Error(), { code: "EACCES" });
+      return original(path, flags);
+    });
+    const opts = { cloneFlags: { nofollowAny: false, resolveBeneath: false, both: false } };
+    expect(await inspectProbe(root, opts)).toMatch(/^PASS ·/);
+    await fs.writeFile(join(root, "box/sub/nofollow"), "unexpected", { mode: 0o600 });
+    expect(await inspectProbe(root, opts)).toContain("Unexpected file present: box/sub/nofollow");
+    await fs.rm(join(root, "box/sub/nofollow"));
+    await fs.writeFile(join(root, "box/sub/beneath-sym"), "unexpected", { mode: 0o600 });
+    expect(await inspectProbe(root, opts)).toContain("Unexpected file present: box/sub/beneath-sym");
+  } finally {
+    open.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test.skipIf(process.platform === "win32")("inspection rejects Phase 0 fixture defects", async () => {
