@@ -1599,8 +1599,9 @@ test.skipIf(!["linux", "win32", "darwin"].includes(process.platform)).each(["bef
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }, 30000);
 
-const recoveryPlatforms = ["darwin"];
-if (["linux", "win32"].includes(process.platform)) recoveryPlatforms.push(process.platform);
+// Darwin zero-byte creation flushes the parent directory via POSIX open(root, "r"), which win32 rejects.
+const recoveryPlatforms = process.platform === "win32" ? ["win32"] : ["darwin"];
+if (process.platform === "linux") recoveryPlatforms.push("linux");
 for (const platform of recoveryPlatforms) {
   const content = platform === "darwin" && process.platform !== "darwin" ? "" : "download";
   test.each(["before", "after", "occupied", "changed upstream"])(

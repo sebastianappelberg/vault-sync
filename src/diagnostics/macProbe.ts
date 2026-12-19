@@ -320,8 +320,8 @@ function run() {
       check(leaf.indexOf("/") === -1);
       check($.fchdir(dirfd) === 0);
       checkProtectedDirs();
-      // O_NOFOLLOW_ANY | O_RDWR | O_NOFOLLOW | O_CREAT | O_EXCL
-      var fd = $.openx_np(leaf, 0x20000b02, plain);
+      // O_NOFOLLOW_ANY | O_RDWR | O_CREAT | O_EXCL (XNU rejects O_NOFOLLOW_ANY | O_NOFOLLOW with EINVAL)
+      var fd = $.openx_np(leaf, 0x20000a02, plain);
       check(fd >= 0);
       checkProtectedDirs();
       write(fd, bytes);

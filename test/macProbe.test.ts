@@ -204,6 +204,10 @@ function createDarwinVm(options: DarwinVmOptions = {}): DarwinVm {
     },
     openx_np(name: string, flags: number, security: DarwinFilesec) {
       calls.push(name + "/" + flags);
+      if ((flags & 0x20000000) !== 0 && (flags & 0x100) !== 0) {
+        errno[0] = 22;
+        return -1;
+      }
       const resolved = resolveAt(cwdFd, name);
       if (flags === 0x20100000) {
         if (resolved.hasSymlink || symlinks.has(resolved.path)) {
@@ -231,7 +235,7 @@ function createDarwinVm(options: DarwinVmOptions = {}): DarwinVm {
         errno[0] = 2;
         return -1;
       }
-      const isCreateIn = flags === 0x20000b02;
+      const isCreateIn = flags === 0x20000a02;
       if (isCreateIn) {
         if (name.includes("/") || resolved.hasSymlink || symlinks.has(resolved.path)) {
           externalWrites.push(name);
@@ -572,6 +576,7 @@ test.each([
   }
   if (report.complete) {
     expect(vm.calls.slice(1, 4)).toEqual(["stage/257", "stage/265", "stage/258"]);
+    expect(vm.calls).toContain("swap-live/" + 0x20000a02);
     expect(vm.dirAcls.get("box")).toBe("delete");
     expect(vm.dirAcls.get("box/sub")).toBe("delete");
     expect(vm.dirAcls.get("quarantine")).toBe("delete");
