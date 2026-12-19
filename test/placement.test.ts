@@ -6,7 +6,21 @@ import { spawnSync } from "node:child_process";
 import { expect, test, vi } from "vitest";
 import { digest } from "../src/library/assets";
 import { sendVerified } from "../src/sync/publication";
-import { publishWindows, script as windowsScript, windowsPath, windowsRoot } from "../src/sync/windows";
+import {
+  deleteScript,
+  deleteWindows,
+  publishWindows,
+  removeEmptyFolderWindows,
+  replaceScript,
+  replaceWindows,
+  rmdirScript,
+  runWindowsDelete,
+  runWindowsRmdir,
+  script as windowsScript,
+  sendWindowsCas,
+  windowsPath,
+  windowsRoot,
+} from "../src/sync/windows";
 
 const data = Uint8Array.of(0, 255, 26, 13, 10);
 const hash = digest(data);
@@ -360,7 +374,8 @@ test.skipIf(process.platform !== "win32")("native NTFS exclusive placement and j
     expect(new Uint8Array(await fs.readFile(join(dir, "locked.md")))).toEqual(data);
     await expect(put("retry.md", async () => { throw new Error("journal failed"); })).rejects.toThrow();
     await expect(fs.stat(join(root, "retry.md"))).rejects.toMatchObject({ code: "ENOENT" });
-    const leftover = join(root, (await fs.readdir(root)).find(name => name.endsWith(".part"))!);
+    expect((await fs.readdir(root)).filter(name => name.endsWith(".part"))).toEqual([]);
+    const leftover = join(root, ".forge-vault-sync-owner.part");
     await fs.writeFile(leftover, "owner");
     await put("retry.md");
     expect(await fs.readFile(leftover, "utf8")).toBe("owner");
@@ -470,3 +485,320 @@ test.skipIf(process.platform === "win32")("read-only creation leaves the produce
     } finally { await editor.close(); }
   } finally { await producer.close(); await fs.rm(root, { recursive: true, force: true }); }
 });
+
+test("Windows scripts enforce handle-based cleanup, F2 gate, no dir creation, and two-step quarantine", () => {
+  // publishWindows script cleans up stage via handle in catch only before rename succeeds.
+  expect(windowsScript).toContain("$cleanupStage = $true");
+  expect(windowsScript).toContain("$cleanupStage = $false");
+  const pubCatch = windowsScript.slice(windowsScript.lastIndexOf("\n} catch {"));
+  expect(pubCatch).toContain("MarkDelete $h");
+  expect(pubCatch).toContain("$cleanupStage");
+  expect(windowsScript.lastIndexOf("$cleanupStage = $false")).toBeGreaterThan(
+    windowsScript.indexOf("$api::SetFileInformationByHandle($h,3,$info,$info.Length)"),
+  );
+
+  for (const [label, ps] of [
+    ["publish", windowsScript],
+    ["replace", replaceScript],
+    ["delete", deleteScript],
+    ["rmdir", rmdirScript],
+  ] as const) {
+    for (const forbidden of ["DriveInfo", "Add-Type", "Remove-Item", "DeleteFile"]) {
+      expect(ps, `${label} must not contain ${forbidden}`).not.toContain(forbidden);
+    }
+    expect(ps, label).toContain("GetVolumeInformationByHandleW");
+    expect(ps, label).toContain("'NTFS'");
+    expect(ps, label).toContain("GetDriveTypeW($volRoot) -ne 3");
+    expect(ps, label).toContain("FileDispositionInfoEx");
+    expect(ps, label).toContain("SetFileInformationByHandle($targetHandle,21,$ex,4)");
+    expect(ps, label).toContain("SetFileInformationByHandle($targetHandle,4,$basic,1)");
+    expect(ps, label).toContain("CheckDir $pubLock");
+    expect(ps, label).toContain("[GC]::KeepAlive($pubLock)");
+    expect(ps, label).toContain("[GC]::KeepAlive($locks)");
+  }
+
+  for (const [label, ps] of [
+    ["replace", replaceScript],
+    ["delete", deleteScript],
+    ["rmdir", rmdirScript],
+  ] as const) {
+    expect(ps, `${label} must not create missing directories`).not.toContain("$api::CreateDirectoryW");
+    expect(ps, `${label} must verify directory FinalPath spelling`).toContain("FinalPath $lock 1");
+    expect(ps, `${label} must reject non-exact case`).toContain("[StringComparison]::Ordinal");
+  }
+
+  // replaceScript: dwShareMode = 1 for all locks/H_T until post-commit $pubLock (dwShareMode = 3),
+  // verifies 0x411 + FileStandardInfo + FinalPath + expected SHA-256, and flips $cleanupStage after Step 1.
+  const repCommit = replaceScript.indexOf("$inputStream.ReadByte() -ne 1");
+  const repPubLock = replaceScript.indexOf("$pubLock = $api::CreateFileW($dir,2147483648,3,");
+  const repStep1 = replaceScript.indexOf("RenameHandle $ht $quarantine");
+  const repBoundary = replaceScript.lastIndexOf("$cleanupStage = $false");
+  const repStep2 = replaceScript.indexOf("RenameHandle $h $target");
+  const repStep3 = replaceScript.indexOf("MarkDelete $ht");
+  expect(repCommit).toBeGreaterThan(-1);
+  expect(replaceScript.slice(0, repCommit)).not.toMatch(/CreateFileW\([^,]+,[^,]+,3,/);
+  expect(replaceScript).toContain("2147549184,1,[intptr]::Zero,3,0x00200000");
+  expect(replaceScript).toContain("0x411");
+  expect(replaceScript).toContain("GetFileInformationByHandleEx($ht,1,$std,$std.Length)");
+  expect(replaceScript).toContain("FORGE_EXPECTED_SIZE");
+  expect(replaceScript).toContain("FORGE_EXPECTED_HASH");
+  expect(replaceScript).toContain("FinalPath $ht 1");
+  expect(replaceScript).toContain("'.forge-vault-sync-old-'+[guid]::NewGuid().ToString()+'.part'");
+  expect(repPubLock).toBeGreaterThan(repCommit);
+  expect(repStep1).toBeGreaterThan(repPubLock);
+  expect(repBoundary).toBeGreaterThan(repStep1);
+  expect(repStep2).toBeGreaterThan(repBoundary);
+  expect(repStep3).toBeGreaterThan(repStep2);
+  const repCatch = replaceScript.slice(replaceScript.lastIndexOf("\n} catch {"));
+  expect(repCatch).toContain("MarkDelete $h");
+  expect(repCatch).not.toContain("MarkDelete $ht");
+
+  // deleteScript: handshake ack 2 before post-commit $pubLock (dwShareMode = 3) and MarkDelete $ht.
+  const delCommit = deleteScript.indexOf("$inputStream.ReadByte() -ne 1");
+  const delPubLock = deleteScript.indexOf("$pubLock = $api::CreateFileW($dir,2147483648,3,");
+  expect(delCommit).toBeGreaterThan(-1);
+  expect(deleteScript.slice(0, delCommit)).not.toMatch(/CreateFileW\([^,]+,[^,]+,3,/);
+  expect(deleteScript).toContain("0x411");
+  expect(deleteScript).toContain("FORGE_EXPECTED_SIZE");
+  expect(deleteScript).toContain("FORGE_EXPECTED_HASH");
+  expect(deleteScript).toContain("MarkDelete $ht");
+  expect(delPubLock).toBeGreaterThan(delCommit);
+
+  // rmdirScript: opens with BACKUP_SEMANTICS | OPEN_REPARSE_POINT, verifies IsDir & FinalPath & emptiness, uses MarkDelete $hd.
+  expect(rmdirScript).toContain("2147549184,1,[intptr]::Zero,3,0x02200000");
+  expect(rmdirScript).toContain("IsDir $hd");
+  expect(rmdirScript).toContain("FinalPath $hd 1");
+  expect(rmdirScript).toContain("EnumerateFileSystemEntries($target)");
+  expect(rmdirScript).toContain("MarkDelete $hd");
+});
+
+test.each([
+  "ok",
+  "cas-miss",
+  "cas-miss-early",
+  "prepare-exit-2",
+  "post-commit-exit-1",
+  "post-commit-exit-2",
+  "short",
+  "corrupt",
+  "journal",
+  "bad-ack",
+  "missing",
+  "partial",
+  "readback-fail",
+  "closed",
+])("Windows CAS protocol gate %s", async mode => {
+  const events = new EventEmitter();
+  const output: number[] = [];
+  const end = vi.fn((_commit?: Uint8Array) => {
+    const code = mode === "post-commit-exit-1" ? 1 : mode === "post-commit-exit-2" ? 2 : 0;
+    events.emit("close", code);
+  });
+  const stdout = new EventEmitter();
+  const child = Object.assign(events, {
+    stdout,
+    stdin: Object.assign(new EventEmitter(), {
+      write(bytes: Uint8Array, callback: (error?: Error) => void) {
+        output.push(...bytes);
+        if (mode === "partial") return callback(new Error("broken pipe"));
+        callback();
+        if (output.length === data.length) {
+          if (mode === "cas-miss") events.emit("close", 2);
+          else if (mode === "readback-fail") events.emit("close", 1);
+          else stdout.emit("data", Uint8Array.of(2));
+        }
+      },
+      end,
+    }),
+  });
+  const prepare = vi.fn(async () => {
+    expect(end).not.toHaveBeenCalled();
+    if (mode === "closed") events.emit("close", 0);
+    if (mode === "prepare-exit-2") events.emit("close", 2);
+    if (mode === "journal") throw new Error("journal boom");
+  });
+  const run = sendWindowsCas(child, data.length, hash, async append => {
+    await append(data.slice(0, 2).buffer);
+    if (mode !== "short") await append(mode === "corrupt" ? new ArrayBuffer(3) : data.slice(2).buffer);
+  }, prepare);
+  if (mode === "missing") events.emit("error", new Error("ENOENT"));
+  else if (mode === "cas-miss-early") events.emit("close", 2);
+  else stdout.emit("data", Uint8Array.of(mode === "bad-ack" ? 2 : 1));
+
+  if (mode === "ok") {
+    expect(await run).toBe(true);
+    expect(end).toHaveBeenCalledWith(Uint8Array.of(1));
+  } else if (mode === "cas-miss" || mode === "cas-miss-early") {
+    expect(await run).toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(end).toHaveBeenCalledWith();
+  } else if (mode === "post-commit-exit-1" || mode === "post-commit-exit-2") {
+    // Exit 2 after commit MUST throw rather than returning false!
+    await expect(run).rejects.toThrow();
+    expect(end).toHaveBeenCalledWith(Uint8Array.of(1));
+  } else if (mode === "journal") {
+    await expect(run).rejects.toThrow("journal boom");
+    expect(end).toHaveBeenCalledWith();
+  } else {
+    await expect(run).rejects.toThrow();
+    expect(end).toHaveBeenCalledWith();
+  }
+});
+
+test.each(["ok", "cas-miss", "prepare-exit-2", "post-commit-exit-1", "post-commit-exit-2", "bad-ack", "journal", "error", "closed"])(
+  "Windows delete protocol gate %s", async mode => {
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const end = vi.fn((_commit?: Uint8Array) => {
+      const code = mode === "post-commit-exit-1" ? 1 : mode === "post-commit-exit-2" ? 2 : 0;
+      events.emit("close", code);
+    });
+    const child = Object.assign(events, { stdout, stdin: Object.assign(new EventEmitter(), { write: vi.fn(), end }) });
+    const prepare = vi.fn(async () => {
+      expect(end).not.toHaveBeenCalled();
+      if (mode === "closed") events.emit("close", 0);
+      if (mode === "prepare-exit-2") events.emit("close", 2);
+      if (mode === "journal") throw new Error("journal boom");
+    });
+    const run = runWindowsDelete(child, prepare);
+    if (mode === "error") events.emit("error", new Error("spawn"));
+    else if (mode === "cas-miss") events.emit("close", 2);
+    else stdout.emit("data", Uint8Array.of(mode === "bad-ack" ? 1 : 2));
+
+    if (mode === "ok") {
+      expect(await run).toBe(true);
+      expect(end).toHaveBeenCalledWith(Uint8Array.of(1));
+    } else if (mode === "cas-miss") {
+      expect(await run).toBe(false);
+      expect(prepare).not.toHaveBeenCalled();
+    } else if (mode === "journal") {
+      await expect(run).rejects.toThrow("journal boom");
+      expect(end).toHaveBeenCalledWith();
+    } else {
+      await expect(run).rejects.toThrow();
+      if (mode === "post-commit-exit-1" || mode === "post-commit-exit-2") expect(end).toHaveBeenCalledWith(Uint8Array.of(1));
+      else expect(end).toHaveBeenCalledWith();
+    }
+  },
+);
+
+test.each([
+  ["ok", 0, true],
+  ["stale", 2, false],
+  ["fail", 1, "reject"],
+  ["error", null, "reject"],
+] as const)("Windows rmdir protocol gate %s", async (_label, code, expected) => {
+  const events = new EventEmitter();
+  const run = runWindowsRmdir(events);
+  if (code === null) events.emit("error", new Error("spawn"));
+  else events.emit("close", code);
+  if (expected === "reject") await expect(run).rejects.toThrow();
+  else expect(await run).toBe(expected);
+});
+
+test.skipIf(process.platform !== "win32")("native NTFS locked-handle replace, delete and removeEmptyFolder", async () => {
+  const base = await fs.mkdtemp(join(tmpdir(), "forge-win-cas-"));
+  const root = join(base, "vault");
+  const outside = join(base, "outside");
+  await fs.mkdir(root);
+  await fs.mkdir(outside);
+
+  const bom = Uint8Array.of(0xef, 0xbb, 0xbf, 0x68, 0x69);
+  const v1 = new TextEncoder().encode("version 1\n");
+  const v2 = new TextEncoder().encode("version 2\n");
+  const empty = new Uint8Array(0);
+  const replace = (path: string, expected: Uint8Array, next: Uint8Array, prepare = async () => {}) =>
+    replaceWindows(root, path, expected.length, digest(expected), next.length, digest(next), append => append(next.slice().buffer), prepare);
+  const del = (path: string, expected: Uint8Array) =>
+    deleteWindows(root, path, expected.length, digest(expected));
+
+  try {
+    // Replace root & nested UTF-8, binary, BOM, empty <-> non-empty; zero leftover .part files.
+    await fs.writeFile(join(root, "note.md"), v1);
+    expect(await replace("note.md", v1, v2)).toBe(true);
+    expect(new Uint8Array(await fs.readFile(join(root, "note.md")))).toEqual(v2);
+    expect((await fs.readdir(root)).filter(n => n.endsWith(".part"))).toEqual([]);
+
+    await fs.mkdir(join(root, "Dir", "Sub"), { recursive: true });
+    await fs.writeFile(join(root, "Dir", "Sub", "bin.dat"), v1);
+    expect(await replace("Dir/Sub/bin.dat", v1, data)).toBe(true);
+    expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(data);
+    expect(await replace("Dir/Sub/bin.dat", data, bom)).toBe(true);
+    expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(bom);
+    expect(await replace("Dir/Sub/bin.dat", bom, empty)).toBe(true);
+    expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(empty);
+    expect(await replace("Dir/Sub/bin.dat", empty, v2)).toBe(true);
+    expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(v2);
+    expect((await fs.readdir(join(root, "Dir", "Sub"))).filter(n => n.endsWith(".part"))).toEqual([]);
+
+    // CAS misses return false, leave original untouched, and leave zero .part files.
+    expect(await replace("note.md", v1, data)).toBe(false);
+    expect(new Uint8Array(await fs.readFile(join(root, "note.md")))).toEqual(v2);
+    expect(await replace("missing.md", v1, v2)).toBe(false);
+    expect(await replace("NoSuchDir/file.md", v1, v2)).toBe(false);
+    await expect(fs.stat(join(root, "NoSuchDir"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await replace("Note.md", v2, v1)).toBe(false);
+    expect(await replace("dir/Sub/bin.dat", v2, v1)).toBe(false);
+
+    // Concurrent writer handle causes sharing violation CAS miss.
+    const writer = await fs.open(join(root, "note.md"), "r+");
+    try {
+      expect(await replace("note.md", v2, v1)).toBe(false);
+      expect(await del("note.md", v2)).toBe(false);
+    } finally { await writer.close(); }
+
+    // Read-only file refused for replace and delete.
+    const ro = join(root, "readonly.md");
+    await fs.writeFile(ro, v1);
+    await fs.chmod(ro, 0o444);
+    try {
+      expect(await replace("readonly.md", v1, v2)).toBe(false);
+      expect(await del("readonly.md", v1)).toBe(false);
+    } finally { await fs.chmod(ro, 0o666); }
+
+    // Directory / junction at target or parent refused.
+    await fs.mkdir(join(root, "folder"));
+    expect(await replace("folder", empty, v1)).toBe(false);
+    expect(await del("folder", empty)).toBe(false);
+    await fs.symlink(outside, join(root, "junc"), "junction");
+    expect(await replace("junc/out.md", v1, v2)).toBe(false);
+    expect(await del("junc/out.md", v1)).toBe(false);
+
+    // Journal abort leaves original untouched and zero .part files.
+    await expect(replace("note.md", v2, v1, async () => { throw new Error("journal"); })).rejects.toThrow();
+    expect(new Uint8Array(await fs.readFile(join(root, "note.md")))).toEqual(v2);
+    expect((await fs.readdir(root)).filter(n => n.endsWith(".part"))).toEqual([]);
+
+    // File deletion (root & nested) + CAS misses.
+    expect(await del("note.md", v1)).toBe(false);
+    expect(await del("Note.md", v2)).toBe(false);
+    expect(await del("note.md", v2)).toBe(true);
+    await expect(fs.stat(join(root, "note.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await del("Dir/Sub/bin.dat", v2)).toBe(true);
+    await expect(fs.stat(join(root, "Dir", "Sub", "bin.dat"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Empty folder removal (root & nested) + refusals.
+    expect(await removeEmptyFolderWindows(root, "Dir/Sub")).toBe(true);
+    await expect(fs.stat(join(root, "Dir", "Sub"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await removeEmptyFolderWindows(root, "dir")).toBe(false);
+    expect(await removeEmptyFolderWindows(root, "Dir")).toBe(true);
+    expect(await removeEmptyFolderWindows(root, "missing-dir")).toBe(false);
+    await fs.mkdir(join(root, "nonempty"));
+    await fs.writeFile(join(root, "nonempty", "a.md"), "keep");
+    expect(await removeEmptyFolderWindows(root, "nonempty")).toBe(false);
+    await fs.mkdir(join(root, "dotdir"));
+    await fs.writeFile(join(root, "dotdir", ".hidden"), "secret");
+    expect(await removeEmptyFolderWindows(root, "dotdir")).toBe(false);
+    expect(await removeEmptyFolderWindows(root, "readonly.md")).toBe(false);
+    expect(await removeEmptyFolderWindows(root, "junc")).toBe(false);
+    expect((await fs.stat(outside)).isDirectory()).toBe(true);
+
+    // Junction root rejected for all three operations.
+    const rootLink = join(base, "root-link");
+    await fs.symlink(root, rootLink, "junction");
+    await expect(replaceWindows(rootLink, "readonly.md", v1.length, digest(v1), v2.length, digest(v2),
+      append => append(v2.slice().buffer))).rejects.toThrow();
+    await expect(deleteWindows(rootLink, "readonly.md", v1.length, digest(v1))).rejects.toThrow();
+    await expect(removeEmptyFolderWindows(rootLink, "folder")).rejects.toThrow();
+  } finally { await fs.rm(base, { recursive: true, force: true }); }
+}, 60000);

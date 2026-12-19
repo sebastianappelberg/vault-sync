@@ -6,7 +6,7 @@ import type { Vault as Host } from "obsidian";
 import type { LocalAction, LocalEntry, State, Tracked, Vault } from "../engine";
 import { blobSha, same } from "../engine/content";
 import { note, parents } from "../engine/paths";
-import { publishWindows, windowsPath } from "./windows";
+import { deleteWindows, publishWindows, removeEmptyFolderWindows, replaceWindows, windowsPath } from "./windows";
 import { SyncError } from "./error";
 
 declare function require(module: "child_process"): {
@@ -224,6 +224,10 @@ export class Notes implements Vault {
     }
   }
 
+  private canWindowsReplace(path: string) {
+    return !!this.disk && this.platform === "win32" && safe(path) && note(path, this) && windowsPath(this.root, path);
+  }
+
   manualPull({ kind, path, expected, bytes }: LocalAction) {
     if (!this.disk) return false;
     if (kind === "removeEmptyFolder") {
@@ -232,12 +236,15 @@ export class Notes implements Vault {
       return !this.canRemoveEmptyFolder(path);
     }
     if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
+    if (expected && this.canWindowsReplace(path)) return false;
     return !bytes || !!expected || !this.atomicCreate(path, bytes);
   }
 
   canRemoveEmptyFolder(path: string) {
-    return !!this.disk && (this.platform === "linux" || this.platform === "darwin") &&
-      !path.includes("/") && safe(path) && note(path + "/child", this);
+    return !!this.disk && safe(path) && note(path + "/child", this) && (
+      (this.platform === "linux" || this.platform === "darwin") && !path.includes("/") ||
+      this.platform === "win32" && windowsPath(this.root, path)
+    );
   }
 
   atomicCreate(path: string, bytes: Uint8Array) {
@@ -259,6 +266,7 @@ export class Notes implements Vault {
   private desktopGuard(path: string, expected: Uint8Array | null, bytes: Uint8Array) {
     // Only the open vault root is fixed.
     if (this.disk && !expected && this.atomicCreate(path, bytes)) return;
+    if (this.disk && expected && this.canWindowsReplace(path)) return;
     if (this.disk && (expected || path.includes("/")))
       throw new SyncError(`Pending desktop pull of ${path}. Save your version under a separate name, then copy the GitHub version here manually and retry. Desktop cannot safely replace files or create through subfolders.`);
     if (this.disk && this.platform !== "linux")
@@ -512,8 +520,10 @@ export class Notes implements Vault {
   }
 
   preflight(actions: LocalAction[]) {
-    const pendingRemovals = () =>
-      actions.filter(a => !a.bytes && !(a.kind === "removeEmptyFolder" && this.canRemoveEmptyFolder(a.path))).map(a => a.path);
+    const canRemove = (a: LocalAction) => a.kind === "removeEmptyFolder"
+      ? this.canRemoveEmptyFolder(a.path)
+      : !!a.expected && this.canWindowsReplace(a.path);
+    const pendingRemovals = () => actions.filter(a => !a.bytes && !canRemove(a)).map(a => a.path);
     for (const { kind, path, expected, bytes } of actions) {
       if (kind === "removeEmptyFolder") {
         if (!safe(path) || !note(path + "/child", this))
@@ -524,11 +534,12 @@ export class Notes implements Vault {
       }
       if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
       if (!bytes) {
+        if (expected && this.canWindowsReplace(path)) continue;
         throw new SyncError("Pending local removal of " + pendingRemovals().join(", ") +
           ". Back up and review these paths against GitHub. Move them outside the vault manually or edit notes to keep them. Run Sync now again.");
       }
       this.desktopGuard(path, expected, bytes);
-      if (expected && (text(expected) === null || text(bytes) === null))
+      if (!this.disk && expected && (text(expected) === null || text(bytes) === null))
         throw new SyncError(`Pending binary or BOM update of ${path}. Back it up and reconcile manually before retrying.`);
     }
   }
@@ -561,8 +572,22 @@ export class Notes implements Vault {
   }
 
   async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null) {
-    if (!next || !safe(path) || !note(path, this)) throw incomplete();
+    if (!safe(path) || !note(path, this)) throw incomplete();
+    if (!next) {
+      if (!expected || !this.canWindowsReplace(path)) throw incomplete();
+      const removed = await deleteWindows(this.root, path, expected.length, bytesToHex(sha256(expected)));
+      if (!removed) return false;
+      if (!await this.absent(path)) throw incomplete();
+      return true;
+    }
     this.desktopGuard(path, expected, next);
+    if (expected && this.canWindowsReplace(path)) {
+      const replaced = await replaceWindows(this.root, path, expected.length, bytesToHex(sha256(expected)),
+        next.length, bytesToHex(sha256(next)), append => append(next.slice().buffer));
+      if (!replaced) return false;
+      if (!same(await this.read(path), next)) throw incomplete();
+      return true;
+    }
     if (this.disk && this.platform === "darwin" && !next.length) {
       // Only a zero-byte root note is complete at the instant of O_EXCL.
       // No subsequent writes, metadata changes or cleanup by name.
@@ -625,6 +650,7 @@ export class Notes implements Vault {
   }
   async removeEmptyFolder(path: string): Promise<boolean> {
     if (!this.canRemoveEmptyFolder(path)) throw incomplete();
+    if (this.platform === "win32") return removeEmptyFolderWindows(this.root, path);
     let items: Item[];
     try { items = await this.list(""); }
     catch (error) {

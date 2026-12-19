@@ -14,6 +14,12 @@ import type { Http } from "../src/github/http";
 import { Manual } from "../src/sync/manual";
 import { activate, connection, Journal } from "../src/sync/store";
 import { linkHelpers, linkUnnamed, Notes } from "../src/sync/vault";
+import {
+  deleteScript as winDeleteScript,
+  replaceScript as winReplaceScript,
+  rmdirScript as winRmdirScript,
+  script as winPublishScript,
+} from "../src/sync/windows";
 import { respond } from "./fakeHttp";
 
 import { Chunks } from "../src/library/chunks";
@@ -2243,3 +2249,425 @@ exec(compile(script, "<rmdir>", "exec"), {"__name__": "__main__"})
     await fs.rm(base, { recursive: true, force: true });
   }
 });
+
+async function putBytes(s: Server, path: string, value: Uint8Array | null, mode = "100644") {
+  const tree = s.entries().filter(e => e.path !== path);
+  if (value !== null) {
+    const parts = path.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join("/");
+      if (!tree.some(e => e.path === dir)) tree.push({ path: dir, type: "tree", mode: "040000", sha: s.hash() });
+    }
+    const sha = await blobSha(value);
+    s.blobs.set(sha, value);
+    tree.push({ path, sha, type: "blob", mode });
+  } else {
+    // Drop empty parent tree entries to mirror GitHub's tree model.
+    let dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    while (dir) {
+      if (tree.some(e => e.path.startsWith(dir + "/"))) break;
+      const idx = tree.findIndex(e => e.path === dir);
+      if (idx !== -1) tree.splice(idx, 1);
+      dir = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
+    }
+  }
+  const root = s.hash(), head = s.hash();
+  s.trees.set(root, tree);
+  s.roots.set(head, root);
+  s.parents.set(head, s.head);
+  s.head = head;
+}
+
+test("Windows local NTFS automation handles updates, binary/BOM, merges, conflicts, deletions, empty folders, CAS miss and post-Step-1 failure", async () => {
+  const realRoot = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-auto-"));
+  const fakeRoot = "C:\\vault";
+  const origPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const origSystemRoot = process.env.SystemRoot;
+  const origSpawn = childProcess.spawn;
+  const bin1 = Uint8Array.of(0x00, 0xff, 0x1a, 0x0d, 0x0a);
+  const bin2 = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x00, 0xfe);
+  const bom1 = Uint8Array.of(0xef, 0xbb, 0xbf, ...bytes("bom v1\n"));
+  const bom2 = Uint8Array.of(0xef, 0xbb, 0xbf, ...bytes("bom v2\n"));
+  let faultMode: "" | "cas-miss-once" | "post-step1-fail" = "";
+
+  const winChild = String.raw`
+    const fs = require("node:fs"), path = require("node:path"), crypto = require("node:crypto");
+    const [op, realRoot, fault] = process.argv.slice(1);
+    const rel = process.env.FORGE_PATH;
+    const target = path.join(realRoot, ...rel.split("/"));
+    const sha256 = b => crypto.createHash("sha256").update(b).digest("hex");
+    const readExact = n => {
+      const chunks = [];
+      let got = 0;
+      while (got < n) {
+        const buf = Buffer.alloc(Math.min(65536, n - got));
+        const r = fs.readSync(0, buf);
+        if (!r) break;
+        chunks.push(buf.subarray(0, r));
+        got += r;
+      }
+      return Buffer.concat(chunks);
+    };
+    const exactExists = () => {
+      const parts = rel.split("/");
+      let dir = realRoot;
+      for (const part of parts) {
+        if (!fs.existsSync(dir) || !fs.readdirSync(dir).includes(part)) return false;
+        dir = path.join(dir, part);
+      }
+      return true;
+    };
+    if (op === "rmdir") {
+      if (!exactExists() || !fs.lstatSync(target).isDirectory()) process.exit(2);
+      if (fs.readdirSync(target).length > 0) process.exit(2);
+      fs.rmdirSync(target);
+      process.exit(0);
+    }
+    if (op === "delete") {
+      if (!exactExists() || !fs.lstatSync(target).isFile()) process.exit(2);
+      const cur = fs.readFileSync(target);
+      if (cur.length !== Number(process.env.FORGE_EXPECTED_SIZE) || sha256(cur) !== process.env.FORGE_EXPECTED_HASH.toLowerCase()) process.exit(2);
+      fs.writeSync(1, Buffer.of(2));
+      if (readExact(1)[0] !== 1 || readExact(1).length) process.exit(1);
+      fs.unlinkSync(target);
+      process.exit(0);
+    }
+    if (op === "publish") {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeSync(1, Buffer.of(1));
+      const data = readExact(Number(process.env.FORGE_SIZE));
+      if (sha256(data) !== process.env.FORGE_HASH.toLowerCase()) process.exit(1);
+      fs.writeSync(1, Buffer.of(2));
+      if (readExact(1)[0] !== 1 || readExact(1).length) process.exit(1);
+      fs.writeFileSync(target, data, { flag: "wx" });
+      process.exit(0);
+    }
+    if (op === "replace") {
+      if (!exactExists() || !fs.lstatSync(target).isFile()) process.exit(2);
+      const dir = path.dirname(target);
+      const stage = path.join(dir, ".forge-vault-sync-" + crypto.randomUUID() + ".part");
+      let stageCreated = false;
+      const dropStage = () => { if (stageCreated) { try { fs.unlinkSync(stage); } catch {} } };
+      try {
+        fs.writeSync(1, Buffer.of(1));
+        const next = readExact(Number(process.env.FORGE_SIZE));
+        fs.writeFileSync(stage, next, { flag: "wx" });
+        stageCreated = true;
+        if (sha256(next) !== process.env.FORGE_HASH.toLowerCase()) { dropStage(); process.exit(1); }
+        if (fault === "cas-miss-once") {
+          fs.writeFileSync(target, "concurrent-edit");
+          dropStage();
+          process.exit(2);
+        }
+        const cur = fs.readFileSync(target);
+        if (cur.length !== Number(process.env.FORGE_EXPECTED_SIZE) || sha256(cur) !== process.env.FORGE_EXPECTED_HASH.toLowerCase()) {
+          dropStage();
+          process.exit(2);
+        }
+        fs.writeSync(1, Buffer.of(2));
+        if (readExact(1)[0] !== 1 || readExact(1).length) { dropStage(); process.exit(1); }
+        const q = path.join(dir, ".forge-vault-sync-old-" + crypto.randomUUID() + ".part");
+        // Step 1: Move target into hidden quarantine before checking post-Step-1 fault.
+        fs.renameSync(target, q);
+        if (fault === "post-step1-fail") process.exit(1);
+        // Step 2: Rename stage into target.
+        fs.renameSync(stage, target);
+        stageCreated = false;
+        // Step 3: Remove quarantined original.
+        fs.unlinkSync(q);
+        process.exit(0);
+      } catch {
+        dropStage();
+        process.exit(1);
+      }
+    }
+    process.exit(1);
+  `;
+
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    process.env.SystemRoot = "C:\\Windows";
+    const s = await server();
+    await s.put("merge.md", "one\ntwo\nthree\n");
+    await s.put("conflict.md", "base line\n");
+    await putBytes(s, "Dir/Sub/bin.dat", bin1);
+    await putBytes(s, "bom.md", bom1);
+    await putBytes(s, "Nested/Sub/old.md", bytes("remove nested"));
+    await putBytes(s, "old-root.md", bytes("remove root"));
+
+    const mapPath = (p: string) => {
+      const rel = p.replace(/^C:\\vault\/?/, "").replace(/\\/g, "/");
+      return rel ? join(realRoot, rel) : realRoot;
+    };
+    const disk: ConstructorParameters<typeof Notes>[1] = {
+      open: (p, flags, mode) => fs.open(mapPath(p), flags, mode),
+      readdir: p => fs.readdir(mapPath(p)),
+      lstat: ((p: string, opts?: { bigint: true }) => opts ? fs.lstat(mapPath(p), opts) : fs.lstat(mapPath(p))) as typeof fs.lstat,
+    };
+
+    const launch = vi.spyOn(childProcess, "spawn").mockImplementation((cmd, args, opts) => {
+      expect(cmd).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+      const ps = String(args[4]);
+      const op = ps === winPublishScript ? "publish"
+        : ps === winReplaceScript ? "replace"
+        : ps === winDeleteScript ? "delete"
+        : ps === winRmdirScript ? "rmdir"
+        : "unknown";
+      expect(op).not.toBe("unknown");
+      const activeFault = op === "replace" ? faultMode : "";
+      if (activeFault === "cas-miss-once") faultMode = "";
+      return origSpawn(process.execPath, ["-e", winChild, op, realRoot, activeFault], {
+        env: opts.env as NodeJS.ProcessEnv,
+        stdio: opts.stdio as ("pipe" | "ignore")[],
+      });
+    });
+
+    const d = await device(s);
+    const host = { ...d.host, adapter: { ...d.adapter, getFullPath: () => fakeRoot,
+      exists: (p: string) => fs.lstat(join(realRoot, p)).then(() => true, () => false) } };
+    const vault = new Notes(host as unknown as Vault, disk, "win32");
+    const manualVault = new Notes(host as unknown as Vault, disk, "manual");
+    const run = async (approve = false) => {
+      let outcome!: Outcome;
+      await new Manual(d.app, s.http).run(vault, "fake", "WindowsPC", r => { outcome = r; }, async () => approve);
+      return outcome;
+    };
+
+    // Windows allows updates (text, binary, BOM), deletions, and root/nested rmdir; durableWrites stays false (F1).
+    expect(vault.durableWrites).toBe(false);
+    expect(vault.manualPull({ kind: "replace", path: "a.md", expected: bytes("old"), bytes: bytes("new"), after: [] })).toBe(false);
+    expect(vault.manualPull({ kind: "replace", path: "Dir/a.md", expected: bin1, bytes: bin2, after: [] })).toBe(false);
+    expect(vault.manualPull({ kind: "replace", path: "Dir/a.md", expected: bytes("old"), bytes: null, after: [] })).toBe(false);
+    expect(vault.manualPull({ kind: "removeEmptyFolder", path: "EmptyRoot", expected: null, bytes: null, after: [] })).toBe(false);
+    expect(vault.manualPull({ kind: "removeEmptyFolder", path: "Dir/Sub", expected: null, bytes: null, after: [] })).toBe(false);
+    expect(() => vault.preflight([
+      { kind: "replace", path: "a.md", expected: bin1, bytes: bin2, after: [] },
+      { kind: "replace", path: "bom.md", expected: bom1, bytes: bom2, after: [] },
+      { kind: "replace", path: "Dir/old.md", expected: bytes("x"), bytes: null, after: [] },
+      { kind: "removeEmptyFolder", path: "Dir/Sub", expected: null, bytes: null, after: [] },
+    ])).not.toThrow();
+    // Android keeps binary/BOM restriction; manual mode keeps all pulls manual.
+    expect(() => d.vault.preflight([{ kind: "replace", path: "b.dat", expected: bin1, bytes: bin2, after: [] }]))
+      .toThrow("Pending binary or BOM");
+    expect(manualVault.manualPull({ kind: "replace", path: "a.md", expected: bytes("old"), bytes: bytes("new"), after: [] })).toBe(true);
+
+    // 1. Initial pull.
+    expect((await run()).status).toBe("synced");
+    expect(new Uint8Array(await fs.readFile(join(realRoot, "Dir", "Sub", "bin.dat")))).toEqual(bin1);
+    expect(new Uint8Array(await fs.readFile(join(realRoot, "bom.md")))).toEqual(bom1);
+
+    // 2. Updates (text, binary, BOM), 3-way merge, conflict copy, deletions, and root+nested empty-folder removals.
+    await s.put("README.md", "remote updated");
+    await putBytes(s, "Dir/Sub/bin.dat", bin2);
+    await putBytes(s, "bom.md", bom2);
+    await fs.writeFile(join(realRoot, "merge.md"), "local one\ntwo\nthree\n");
+    await s.put("merge.md", "one\ntwo\nremote three\n");
+    await fs.writeFile(join(realRoot, "conflict.md"), "local conflict\n");
+    await s.put("conflict.md", "remote conflict\n");
+    await putBytes(s, "Nested/Sub/old.md", null);
+    await putBytes(s, "Nested", bytes("file replacing nested empty dirs"));
+    await putBytes(s, "old-root.md", null);
+    await fs.mkdir(join(realRoot, "EmptyRoot"));
+    await putBytes(s, "emptyroot", bytes("file replacing root empty dir"));
+    await fs.mkdir(join(realRoot, "Dir", "EmptySub"));
+    await putBytes(s, "Dir/emptysub", bytes("file replacing nested empty dir"));
+
+    const res = await run(true);
+    expect(res.status).toBe("synced");
+    expect(await fs.readFile(join(realRoot, "README.md"), "utf8")).toBe("remote updated");
+    expect(new Uint8Array(await fs.readFile(join(realRoot, "Dir", "Sub", "bin.dat")))).toEqual(bin2);
+    expect(new Uint8Array(await fs.readFile(join(realRoot, "bom.md")))).toEqual(bom2);
+    expect(await fs.readFile(join(realRoot, "merge.md"), "utf8")).toBe("local one\ntwo\nremote three\n");
+    expect(s.read("merge.md")).toBe("local one\ntwo\nremote three\n");
+    expect(await fs.readFile(join(realRoot, "conflict.md"), "utf8")).toBe("remote conflict\n");
+    const conflictFile = (await fs.readdir(realRoot)).find(n => n.startsWith("conflict (conflict "));
+    expect(conflictFile).toBeDefined();
+    expect(await fs.readFile(join(realRoot, conflictFile!), "utf8")).toBe("local conflict\n");
+    expect(s.read(conflictFile!)).toBe("local conflict\n");
+    expect((await fs.lstat(join(realRoot, "Nested"))).isFile()).toBe(true);
+    expect(await fs.readFile(join(realRoot, "Nested"), "utf8")).toBe("file replacing nested empty dirs");
+    await expect(fs.lstat(join(realRoot, "old-root.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(join(realRoot, "emptyroot"), "utf8")).toBe("file replacing root empty dir");
+    const rootEntries = await fs.readdir(realRoot);
+    expect(rootEntries).toContain("emptyroot");
+    expect(rootEntries).not.toContain("EmptyRoot");
+    expect(await fs.readFile(join(realRoot, "Dir", "emptysub"), "utf8")).toBe("file replacing nested empty dir");
+    const dirEntries = await fs.readdir(join(realRoot, "Dir"));
+    expect(dirEntries).toContain("emptysub");
+    expect(dirEntries).not.toContain("EmptySub");
+
+    // 3. Pre-Step-1 CAS miss (exit 2) triggers clean rescan without aborting and preserves concurrent edit.
+    await s.put("README.md", "remote v3");
+    faultMode = "cas-miss-once";
+    const afterCas = await run(true);
+    expect(afterCas.status).toBe("synced");
+    expect(await fs.readFile(join(realRoot, "README.md"), "utf8")).toBe("remote v3");
+    const casConflict = (await fs.readdir(realRoot)).find(n => n.startsWith("README (conflict "));
+    expect(casConflict).toBeDefined();
+    expect(await fs.readFile(join(realRoot, casConflict!), "utf8")).toBe("concurrent-edit");
+
+    // 4. Post-Step-1 quarantine crash leaves target absent and both versions in hidden .part files;
+    //    verify full restart and recovery across remote update, clean 3-way merge, and conflict overwrite.
+    const listParts = async () => new Set((await fs.readdir(realRoot)).filter(n => n.endsWith(".part")));
+    const expectNewQuarantineAndStage = async (beforeParts: Set<string>, expectedOld: string, expectedNext: string) => {
+      const added = [...await listParts()].filter(n => !beforeParts.has(n));
+      const oldPart = added.find(n => /^\.forge-vault-sync-old-.+\.part$/.test(n));
+      const stagePart = added.find(n => /^\.forge-vault-sync-(?!old-).+\.part$/.test(n));
+      expect(added).toHaveLength(2);
+      expect(oldPart).toBeDefined();
+      expect(stagePart).toBeDefined();
+      expect(await fs.readFile(join(realRoot, oldPart!), "utf8")).toBe(expectedOld);
+      expect(await fs.readFile(join(realRoot, stagePart!), "utf8")).toBe(expectedNext);
+      return { oldPart: oldPart!, stagePart: stagePart! };
+    };
+
+    // 4a. Clean remote update (README.md: "remote v3" -> "remote v4").
+    await s.put("README.md", "remote v4");
+    const parts4a = await listParts();
+    faultMode = "post-step1-fail";
+    await expect(run(true)).rejects.toThrow("Windows replacement");
+    await expect(fs.lstat(join(realRoot, "README.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    const files4a = await expectNewQuarantineAndStage(parts4a, "remote v3", "remote v4");
+    expect((await new Journal(connection(d.app)!).load()).pending).toBeDefined();
+    faultMode = "";
+    const review4a = await run(false);
+    expect(review4a.status).toBe("approval");
+    expect(review4a.approvals).toEqual([expect.objectContaining({ direction: "rollback", observed: null, paths: ["README.md"] })]);
+    expect((await new Journal(connection(d.app)!).load()).pending).toBeUndefined();
+    expect((await run(true)).status).toBe("synced");
+    expect(await fs.readFile(join(realRoot, "README.md"), "utf8")).toBe("remote v4");
+    expect(await fs.readFile(join(realRoot, files4a.oldPart), "utf8")).toBe("remote v3");
+    expect(await fs.readFile(join(realRoot, files4a.stagePart), "utf8")).toBe("remote v4");
+    expect((await run(false)).status).toBe("synced");
+
+    // 4b. Clean 3-way merge (merge.md): follows the buffered F7 contract — no auto-written conflict copy
+    //     before approval; both localMergeEdit (archived as "Observed on device" during rollback review
+    //     because durableWrites is false) and mergedText ("Intended write") survive in Journal.backups and hidden .part files.
+    const localMergeEdit = "local four\ntwo\nremote three\n";
+    const remoteMergeEdit = "local one\ntwo\nremote four\n";
+    const mergedText = "local four\ntwo\nremote four\n";
+    await fs.writeFile(join(realRoot, "merge.md"), localMergeEdit);
+    await s.put("merge.md", remoteMergeEdit);
+    const parts4b = await listParts();
+    const entriesBefore4b = new Set(await fs.readdir(realRoot));
+    faultMode = "post-step1-fail";
+    await expect(run(true)).rejects.toThrow("Windows replacement");
+    await expect(fs.lstat(join(realRoot, "merge.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    const files4b = await expectNewQuarantineAndStage(parts4b, localMergeEdit, mergedText);
+    expect((await new Journal(connection(d.app)!).load()).pending).toBeDefined();
+    faultMode = "";
+    const review4b = await run(false);
+    expect(review4b.status).toBe("approval");
+    expect(review4b.approvals).toEqual([expect.objectContaining({ direction: "rollback", observed: null, paths: ["merge.md"] })]);
+    const stateAfter4bReview = await new Journal(connection(d.app)!).load();
+    expect(stateAfter4bReview.pending).toBeUndefined();
+    await expect(fs.lstat(join(realRoot, "merge.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    const newNonPart4b = (await fs.readdir(realRoot)).filter(n => !entriesBefore4b.has(n) && !n.endsWith(".part"));
+    expect(newNonPart4b).toEqual([]);
+    expect(stateAfter4bReview.backups).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: "merge.md", source: "Observed on device", bytes: bytes(localMergeEdit) }),
+      expect.objectContaining({ path: "merge.md", source: "Intended write", bytes: bytes(mergedText) }),
+    ]));
+    expect((await run(true)).status).toBe("synced");
+    expect(await fs.readFile(join(realRoot, "merge.md"), "utf8")).toBe(remoteMergeEdit);
+    expect(s.read("merge.md")).toBe(remoteMergeEdit);
+    const stateAfter4bSync = await new Journal(connection(d.app)!).load();
+    expect(stateAfter4bSync.backups).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: "merge.md", source: "Observed on device", bytes: bytes(localMergeEdit) }),
+      expect.objectContaining({ path: "merge.md", source: "Intended write", bytes: bytes(mergedText) }),
+    ]));
+    expect(await fs.readFile(join(realRoot, files4b.oldPart), "utf8")).toBe(localMergeEdit);
+    expect(await fs.readFile(join(realRoot, files4b.stagePart), "utf8")).toBe(mergedText);
+    expect((await run(false)).status).toBe("synced");
+
+    // 4c. Conflict overwrite (conflict.md): conflict copy exists before replace crashes after Step 1.
+    await fs.writeFile(join(realRoot, "conflict.md"), "local conflict 2\n");
+    await s.put("conflict.md", "remote conflict 2\n");
+    const parts4c = await listParts();
+    const conflictsBefore4c = new Set((await fs.readdir(realRoot)).filter(n => n.startsWith("conflict (conflict ")));
+    faultMode = "post-step1-fail";
+    await expect(run(true)).rejects.toThrow("Windows replacement");
+    await expect(fs.lstat(join(realRoot, "conflict.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    const newConflict4c = (await fs.readdir(realRoot)).find(n => n.startsWith("conflict (conflict ") && !conflictsBefore4c.has(n));
+    expect(newConflict4c).toBeDefined();
+    expect(await fs.readFile(join(realRoot, newConflict4c!), "utf8")).toBe("local conflict 2\n");
+    await expectNewQuarantineAndStage(parts4c, "local conflict 2\n", "remote conflict 2\n");
+    expect((await new Journal(connection(d.app)!).load()).pending).toBeDefined();
+    faultMode = "";
+    const review4c = await run(false);
+    expect(review4c.status).toBe("approval");
+    expect(review4c.approvals).toEqual([expect.objectContaining({ direction: "rollback", observed: null, paths: ["conflict.md"] })]);
+    expect((await run(true)).status).toBe("synced");
+    expect(await fs.readFile(join(realRoot, "conflict.md"), "utf8")).toBe("remote conflict 2\n");
+    expect(s.read("conflict.md")).toBe("remote conflict 2\n");
+    expect(await fs.readFile(join(realRoot, newConflict4c!), "utf8")).toBe("local conflict 2\n");
+    expect(s.read(newConflict4c!)).toBe("local conflict 2\n");
+    expect((await run(false)).status).toBe("synced");
+    expect(launch).toHaveBeenCalled();
+  } finally {
+    Object.defineProperty(process, "platform", origPlatform);
+    if (origSystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = origSystemRoot;
+    vi.restoreAllMocks();
+    await fs.rm(realRoot, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "win32")("win32 native NTFS reconcile updates, merges, conflicts, deletes and removes empty folders", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-e2e-"));
+  const bin1 = Uint8Array.of(0x00, 0xff, 0x1a, 0x0d, 0x0a);
+  const bin2 = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x00, 0xfe);
+  const bom1 = Uint8Array.of(0xef, 0xbb, 0xbf, ...bytes("bom v1\n"));
+  const bom2 = Uint8Array.of(0xef, 0xbb, 0xbf, ...bytes("bom v2\n"));
+  try {
+    const s = await server();
+    await s.put("merge.md", "one\ntwo\nthree\n");
+    await s.put("conflict.md", "base line\n");
+    await putBytes(s, "Dir/Sub/bin.dat", bin1);
+    await putBytes(s, "bom.md", bom1);
+    await putBytes(s, "Nested/Sub/old.md", bytes("remove nested"));
+    await putBytes(s, "old-root.md", bytes("remove root"));
+
+    const d = await desktop(s, root, "win32");
+    expect((await d.run()).status).toBe("synced");
+
+    await s.put("README.md", "remote updated");
+    await putBytes(s, "Dir/Sub/bin.dat", bin2);
+    await putBytes(s, "bom.md", bom2);
+    await fs.writeFile(join(root, "merge.md"), "local one\ntwo\nthree\n");
+    await s.put("merge.md", "one\ntwo\nremote three\n");
+    await fs.writeFile(join(root, "conflict.md"), "local conflict\n");
+    await s.put("conflict.md", "remote conflict\n");
+    await putBytes(s, "Nested/Sub/old.md", null);
+    await putBytes(s, "Nested", bytes("file replacing nested empty dirs"));
+    await putBytes(s, "old-root.md", null);
+    await fs.mkdir(join(root, "EmptyRoot"));
+    await putBytes(s, "emptyroot", bytes("file replacing root empty dir"));
+    await fs.mkdir(join(root, "Dir", "EmptySub"));
+    await putBytes(s, "Dir/emptysub", bytes("file replacing nested empty dir"));
+
+    expect((await d.run(true)).status).toBe("synced");
+    expect(await fs.readFile(join(root, "README.md"), "utf8")).toBe("remote updated");
+    expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(bin2);
+    expect(new Uint8Array(await fs.readFile(join(root, "bom.md")))).toEqual(bom2);
+    expect(await fs.readFile(join(root, "merge.md"), "utf8")).toBe("local one\ntwo\nremote three\n");
+    expect(await fs.readFile(join(root, "conflict.md"), "utf8")).toBe("remote conflict\n");
+    const conflictFile = (await fs.readdir(root)).find(n => n.startsWith("conflict (conflict "));
+    expect(conflictFile).toBeDefined();
+    expect(await fs.readFile(join(root, conflictFile!), "utf8")).toBe("local conflict\n");
+    expect((await fs.lstat(join(root, "Nested"))).isFile()).toBe(true);
+    expect(await fs.readFile(join(root, "Nested"), "utf8")).toBe("file replacing nested empty dirs");
+    await expect(fs.lstat(join(root, "old-root.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(join(root, "emptyroot"), "utf8")).toBe("file replacing root empty dir");
+    const rootEntries = await fs.readdir(root);
+    expect(rootEntries).toContain("emptyroot");
+    expect(rootEntries).not.toContain("EmptyRoot");
+    expect(await fs.readFile(join(root, "Dir", "emptysub"), "utf8")).toBe("file replacing nested empty dir");
+    const dirEntries = await fs.readdir(join(root, "Dir"));
+    expect(dirEntries).toContain("emptysub");
+    expect(dirEntries).not.toContain("EmptySub");
+    expect((await fs.readdir(root)).filter(n => n.endsWith(".part"))).toEqual([]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}, 60000);
