@@ -1,6 +1,6 @@
 {
   "name": "forge-vault-sync",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Manually sync notes and optional library files through a private GitHub repository. Test with disposable vaults only.",
   "private": true,
   "type": "module",
