@@ -84,6 +84,8 @@ export type Pending =
   | { kind: "local"; action: LocalAction; beforeHash: SHA | null; afterHash: SHA | null; quarantine?: string }
   | (Publication & { kind: "push"; paths: string[] });
 export interface State {
+  /** Main must still contain the commit behind our note observations. */
+  noteHead?: SHA;
   /** Multiple verified versions can await manual placement at one path. */
   notePlacements?: [string, SHA | null, SHA | null][]; // path, offered bytes, upstream blob
   libraryPlacements?: [string, string][];

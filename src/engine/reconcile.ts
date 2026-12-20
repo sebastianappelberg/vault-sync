@@ -229,6 +229,12 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
   return deliver(ports, rules, outcome, state);
 }
 
+// A stale ref can look exactly like a remote deletion or revert, even on
+// repeated reads. Only compare journaled bases against their own history.
+async function follows(git: Git, head: SHA, previous?: SHA) {
+  return !previous || head === previous || git.contains(head, previous);
+}
+
 async function recover(ports: Ports, rules: Options & PathRules, state: State, outcome: Outcome): Promise<State> {
   const { vault, git, store } = ports;
   const { pending, ...settled } = state;
@@ -237,6 +243,7 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
   let next: State = settled;
   let displaced: Partial<Rescue> | null = null;
   if (pending.kind === "push") {
+    if (!await follows(git, tree.head, pending.parent)) return state;
     // The branch may have advanced or reverted our commit since the lost reply.
     let landed = await git.contains(tree.head, pending.commit);
     if (!landed && tree.head === pending.parent) {
@@ -255,11 +262,11 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
       landed = await git.publish(pending.commit);
       if (!landed) {
         const latest = await git.tree();
-        if (latest.head === pending.parent) return state;
+        if (latest.head === pending.parent || !await follows(git, latest.head, pending.parent)) return state;
         landed = await git.contains(latest.head, pending.commit);
       }
     }
-    if (landed) next = confirmed(settled, pending, rules);
+    if (landed) next = confirmed({ ...settled, noteHead: pending.commit }, pending, rules);
   } else if (pending.action.kind === "replace") {
     const { path, copy, expected, after } = pending.action;
     if (pending.quarantine) displaced = await vault.rescue?.(pending.quarantine, pending.action) ?? null;
@@ -406,6 +413,12 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     state = await reclaim(ports, state);
     const local = await scan();
     const remote = await git.tree();
+    const advanced = remote.head !== state.noteHead;
+    if (advanced) {
+      if (!await follows(git, remote.head, state.noteHead ?? state.watch?.parent)) return outcome;
+      // Persist alongside the observations or intent, never ahead of verification.
+      state = { ...state, noteHead: remote.head };
+    }
     state = await restore(ports, rules, state, local, remote, outcome);
     const review = await reviewEffects(ports, state, local, remote, rules);
     state = review.state;
@@ -470,7 +483,8 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
       work.conflicts = [];
     }
     if (!work.approvals.length) vault.preflight?.(work.local);
-    if (JSON.stringify(state.tracked) !== JSON.stringify(work.initial)) {
+    const trackingChanged = JSON.stringify(state.tracked) !== JSON.stringify(work.initial);
+    if (trackingChanged) {
       state = { ...state, tracked: work.initial };
       await store.save(state);
     }
@@ -529,6 +543,9 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     if (!work.remote.length) {
       if (work.local.length || (await git.tree()).head !== remote.head ||
           !current(local, [], await scan())) continue;
+      // Even identical notes can follow a deletion and restoration. Remember
+      // the verified head on a clean pass with no other tracking changes.
+      if (advanced && !trackingChanged && state.tracked.length && !work.skipped.length) await store.save(state);
       return { ...outcome, status: "synced" };
     }
     const fresh = async () => current(local, work.local, await scan()) && (await git.tree()).head === remote.head;
@@ -555,7 +572,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
       if (++refusals >= 5) break;
       continue;
     }
-    state = confirmed(state, pending, rules);
+    state = confirmed({ ...state, noteHead: commit }, pending, rules);
     await store.save(state);
     state = await deliver(ports, rules, outcome, state);
   }

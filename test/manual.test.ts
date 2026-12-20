@@ -23,6 +23,7 @@ import {
   script as winPublishScript,
 } from "../src/sync/windows";
 import { AndroidHost } from "./androidHost";
+import { macHost } from "./macHost";
 import { respond } from "./fakeHttp";
 
 import { Chunks } from "../src/library/chunks";
@@ -44,6 +45,7 @@ class Server {
   offline = false;
   lost = false;
   truncated = false;
+  staleHead?: string;
   pushes = 0;
   private = true;
   id = 1;
@@ -69,9 +71,9 @@ class Server {
     const path = req.url.split("/repos/me/test")[1]!;
     const data = JSON.parse(String(req.body ?? "{}"));
     const hash = path.split("?")[0]!.split("/").pop()!;
-    const ref = () => ({ ref: "refs/heads/main", object: { type: "commit", sha: this.head } });
+    const ref = (sha = this.head) => ({ ref: "refs/heads/main", object: { type: "commit", sha } });
     if (!path) return respond(200, { full_name: "me/test", private: this.private, id: this.id, archived: false, permissions: { push: true } });
-    if (path === "/git/ref/heads/main") return respond(200, ref());
+    if (path === "/git/ref/heads/main") return respond(200, ref(this.staleHead));
     if (path === "/git/blobs") {
       if (!this.write) return respond(403);
       const b = Uint8Array.from(Buffer.from(data.content, "base64")), sha = await blobSha(b);
@@ -159,6 +161,101 @@ async function server() {
   await s.put("README.md", "initial", "100755");
   return s;
 }
+
+async function staleAfterUpload(s: Server, root: string, run: () => Promise<Outcome>) {
+  const path = "New note.md";
+  await fs.writeFile(join(root, path), "draft");
+  const pushes = s.pushes;
+  s.staleHead = s.head;
+  const first = await run();
+  expect(s.read(path)).toBe("draft");
+  expect(first.status).toBe("retry");
+  expect(await fs.readFile(join(root, path), "utf8")).toBe("draft");
+  expect((await run()).status).toBe("retry");
+  expect(await fs.readFile(join(root, path), "utf8")).toBe("draft");
+  s.staleHead = undefined;
+  expect((await run()).status).toBe("synced");
+  expect(s.pushes - pushes).toBe(1);
+  expect(s.read(path)).toBe("draft");
+  expect(await fs.readFile(join(root, path), "utf8")).toBe("draft");
+
+  // A normal upload can finish before a later run sees the old parent.
+  const parent = s.head;
+  const later = "Later note.md";
+  await fs.writeFile(join(root, later), "second draft");
+  expect((await run()).status).toBe("synced");
+  expect(s.read(later)).toBe("second draft");
+  s.staleHead = parent;
+  expect((await run()).status).toBe("retry");
+  expect(await fs.readFile(join(root, later), "utf8")).toBe("second draft");
+  s.staleHead = undefined;
+  expect((await run()).status).toBe("synced");
+
+  // A deletion reverted between syncs leaves identical bytes at a newer head.
+  await s.put(path, null);
+  const deleted = s.head;
+  await s.put(path, "draft");
+  expect((await run()).status).toBe("synced");
+  s.staleHead = deleted;
+  expect((await run()).status).toBe("retry");
+  expect(await fs.readFile(join(root, path), "utf8")).toBe("draft");
+  s.staleHead = undefined;
+
+  // A genuine descendant deletion still reaches disk without another push.
+  await s.put(path, null);
+  expect((await run()).status).toBe("synced");
+  expect(await fs.readdir(root)).not.toContain(path);
+  expect(await fs.readFile(join(root, later), "utf8")).toBe("second draft");
+  expect(s.read(later)).toBe("second draft");
+  expect(s.pushes - pushes).toBe(2);
+}
+
+test.skipIf(process.platform === "win32")("Mac keeps a new note across stale main reads after upload", async () => {
+  const s = await server(), d = await device(s), mac = await macHost();
+  try {
+    await fs.writeFile(join(mac.root, "README.md"), "initial");
+    const run = async () => {
+      let outcome!: Outcome;
+      await d.manual.run(mac.vault, "fake", "Mac", r => { outcome = r; }, async () => false);
+      return outcome;
+    };
+    expect((await run()).status).toBe("synced");
+    await staleAfterUpload(s, mac.root, run);
+  } finally { await mac.close(); }
+});
+
+test("a second device rejects a rewind after pulling a renamed note", async () => {
+  const s = await server(), a = await device(s), b = await device(s);
+  a.files.set("Untitled.md", bytes("draft"));
+  await a.run();
+  const old = s.head;
+  a.files.delete("Untitled.md");
+  a.files.set("Named.md", bytes("draft"));
+  expect((await a.run()).status).toBe("synced");
+  expect((await b.run()).status).toBe("synced");
+  s.staleHead = old;
+  expect((await b.run()).status).toBe("retry");
+  expect(decode(b.files.get("Named.md"))).toBe("draft");
+  expect(b.files.has("Untitled.md")).toBe(false);
+  s.staleHead = undefined;
+  expect((await b.run()).status).toBe("synced");
+  expect(s.pushes).toBe(2);
+});
+
+test("a read older than the push parent cannot settle a lost reply", async () => {
+  const s = await server(), a = await device(s);
+  const old = s.head;
+  await s.put("other.md", "other");
+  a.files.set("New.md", bytes("draft"));
+  s.lost = true;
+  await expect(a.run()).rejects.toThrow("lost");
+  s.staleHead = old;
+  expect((await a.run()).status).toBe("retry");
+  expect((await new Journal(connection(a.app)!).load()).pending?.kind).toBe("push");
+  s.staleHead = undefined;
+  expect((await a.run()).status).toBe("synced");
+  expect(s.pushes).toBe(1);
+});
 
 test("two devices preserve conflicts, protected entries and executable modes across a ref race", async () => {
   const s = await server();
@@ -2861,6 +2958,7 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
     expect(s.read(newConflict4c!)).toBe("local conflict 2\n");
     expect((await run(false)).status).toBe("synced");
     expect(launch).toHaveBeenCalled();
+    await staleAfterUpload(s, realRoot, run);
   } finally {
     Object.defineProperty(process, "platform", origPlatform);
     if (origSystemRoot === undefined) delete process.env.SystemRoot;
@@ -2868,7 +2966,7 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
     vi.restoreAllMocks();
     await fs.rm(realRoot, { recursive: true, force: true });
   }
-});
+}, 15000);
 
 test.skipIf(process.platform !== "win32")("win32 native NTFS reconcile updates, merges, conflicts, deletes and removes empty folders", async () => {
   const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-e2e-"));
