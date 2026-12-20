@@ -1,6 +1,8 @@
 import * as fs from "node:fs/promises";
+import os from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { blobSha, type LocalAction } from "../src/engine";
+import { isJournaledMacFolder } from "../src/sync/macDirectory";
 import { Notes } from "../src/sync/vault";
 import { AndroidHost } from "./androidHost";
 import { Crashes } from "./crashes";
@@ -365,6 +367,17 @@ describe("Android note deletion", () => {
       await expect(async () => desktop.rescue(place, action)).rejects.toThrow("Invalid private Mac folder");
       await expect(desktop.reclaim(await heldAs(place, "base"))).rejects.toThrow("Invalid held note");
       expect(open).not.toHaveBeenCalled();
+    });
+
+    it("is refused as a Mac folder without needing a Mac home", async () => {
+      const { place } = await setup();
+      const home = vi.spyOn(os, "userInfo").mockReturnValue({ homedir: "C:\\Users\\runneradmin" } as never);
+      try {
+        expect(await isJournaledMacFolder(place)).toBe(false);
+        // A plausible name is still checked against the real base.
+        await expect(isJournaledMacFolder("/Users/me/Library/Application Support/forge-vault-sync/" +
+          "forge-sync-0123456789abcdef-123e4567-e89b-42d3-a456-426614174000")).rejects.toThrow("Can't use the private Mac folder");
+      } finally { home.mockRestore(); }
     });
   });
 

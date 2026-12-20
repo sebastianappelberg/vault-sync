@@ -35,7 +35,7 @@ jobs:
       - run: npm ci
 
       - name: Run typecheck and tests
-        run: npm test -- --reporter=default --reporter=json "--outputFile=${{ runner.temp }}/vitest-report.json"
+        run: npm test -- --reporter=default --reporter=github-actions --reporter=json "--outputFile=${{ runner.temp }}/vitest-report.json"
 
       - name: Verify required native tests executed
         env:

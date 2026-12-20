@@ -62,7 +62,8 @@ export const isMacFolder = (base: string, path: string) =>
   path.startsWith(base + "/") && folder.test(path.slice(base.length + 1));
 export const isLegacyMacFolder = (path: string) => legacy.test(path);
 /** Every place a journal may name. Nothing else there may be opened. */
-export const isJournaledMacFolder = async (path: string) => isLegacyMacFolder(path) || isMacFolder(await macBase(), path);
+export const isJournaledMacFolder = async (path: string) => isLegacyMacFolder(path) ||
+  folder.test(path.slice(path.lastIndexOf("/") + 1)) && isMacFolder(await macBase(), path);
 
 export async function makeMacDirectory(name: string) {
   await new Promise<void>((resolve, reject) => {

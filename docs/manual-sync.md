@@ -11,6 +11,35 @@
 9. On GitHub add a file named `X`. Before pulling it, create `X/n.md` on Android and sync. Check that the notice identifies the remote conflict copy and that both files appear on GitHub.
 10. Run the library test below before cleanup. Open **Run diagnostics** and check its separate setup. Revoke test keys and discard the test data after testing.
 
+## 0.3.8 device check
+
+Use only disposable vaults and a disposable private repository, set up as in steps 1 to 3 above. None of this has been proven on a real device yet. Start with at least 15 small notes, some in folders, and one small image, synced to the Mac and the tablet. "On GitHub" means changing `main` on the website or from a Git checkout. After each such change, choose **Sync now** on the device.
+
+**Mac** (the vault must be on [a supported volume](#macos-creation-limits))
+
+1. On GitHub, add a note in a new subfolder, change another note and delete a third. Sync after each. Each change should arrive without manual placement.
+2. Change the same line of one note differently on GitHub and on the Mac, then sync. GitHub's version should be at the note's path and yours in a conflict copy beside it, both also on GitHub.
+3. Sync again without changing anything. GitHub should show no new commit.
+4. Change one note on GitHub and sync while typing in another note. Note how many seconds Obsidian stops responding. Repeat with about 20 changed notes. If a prompt lists them, approve it and time from there.
+5. After a finished sync, [look in the private folder](#macos-private-folder) `~/Library/Application Support/forge-vault-sync`. The `forge-sync-…` folders inside should be gone. If some remain, sync once more, then report what is left.
+
+**Tablet**
+
+1. Delete a closed note on GitHub and sync. It should disappear without a prompt. **Pending local removal** means Obsidian refused the move, so report it.
+2. Do the same with a note in a folder and with the image.
+3. Open **Settings → Forge Vault Sync → Recovery versions → Inspect** and find the text of a deleted note.
+4. Open a note in the editor and delete it on GitHub. Type in it during the sync and after it, then sync again. Everything you typed should still exist, at the old name or in a conflict copy. A prompt about an incomplete write can appear. Approve it, because the edit is yours.
+5. Edit a note on the tablet, delete it on GitHub, then sync. The same prompt can appear. Approve it. Your edited note should stay and return to GitHub.
+6. With at least ten notes left, delete more than a fifth of them on GitHub, for example 4 of 12. Sync and cancel the prompt: nothing should be removed. Sync again and approve: only the listed notes should go.
+7. Delete several more on GitHub, sync, approve if asked, and force-close Obsidian while it works. Reopen it and sync. The deletions should finish and no other note should be missing. You may be asked again, and a deleted note may come back as a conflict copy.
+8. Restart Obsidian once more and sync. The hidden folder `.forge-vault-sync-held` should now be empty. The folder itself stays. [How to see hidden files](#android-note-deletions).
+
+**Both at once**
+
+Change notes through GitHub's `main`, as the AI workspace does, while you type in Obsidian on the Mac, then sync. Try different notes, then the same note. Both edits should survive, in the note or in a conflict copy. If the sync says it is incomplete, stop typing and sync again.
+
+**Report** what differed from the above, the exact message, the pause times from Mac step 4, and the versions of the operating system and Obsidian. Leave out keys and private text.
+
 ## Limits
 
 Manual sync covers visible notes and small attachments. Use small vaults without links, custom configuration directories or other writers. The engine reads eligible files into memory and checks full snapshots. New files of 20 MiB or more normally stay out of Git. Already tracked notes can grow. Library transfer is off by default.
@@ -89,20 +118,11 @@ If a sync was interrupted and that folder, or only the files in it, has since be
 
 Known limit: such an edit is really lost only if another app changed the note in the instant before it moved, the sync was then interrupted, and someone or something deleted the private folder before the next sync. That takes more than one fault at once, which is outside the current failure model. macOS does not clear this location by itself. A change interrupted before the upgrade is still in `/private/tmp`, so for that one a restart or periodic cleanup has the same effect. Sync once after upgrading, before restarting.
 
-### Mac 0.3.6 disposable vault check
-
-The owner reported both the 0.3.4 probe and 0.3.5 synthetic trial passed on macOS 13.7.8 in `/private/tmp`. That trial simulated the journal callback. Check the actual vault separately.
-
-1. Install 0.3.6 in an empty disposable vault on the startup data volume. Connect a disposable private repository seeded by another device with a nonempty root note and indexed PDF and EPUB, one over 5 MiB. Select all library files.
-2. Run **Sync now**. Compare all three files with the originals byte for byte, check editability and repeat sync. Expect no duplicate, manual stage in the vault or new commit.
-3. Separately interrupt a book transfer and retry. Check for complete bytes or a pending review. Separately damage or remove a finished download and decline review. Confirm GitHub stayed unchanged.
-4. Try an occupied name, an existing note update and a nested pull separately. Preserve local content and check manual review. On an unsupported volume try **Sync with manual pulls**. Report the OS, volume, exact stop phase and any unexpected files.
-
 ### Disposable desktop checks
 
 1. Run `npx vitest run test/placement.test.ts` on each device. Portable tests simulate the child protocol. Linux and macOS exercise the retained-writer race. Windows exercises the native rename, locked directory and stage, interrupted retry and junction refusal inside, at and above the vault root. On macOS use APFS and check the edit, substitution, occupied-name, read-only clone and unlock cases separately. Run the root note recovery cases in `test/manual.test.ts` too. Linux exercises the macOS routing against Linux file operations.
 2. On disposable local NTFS, receive a new note, PDF and EPUB at root and nested paths. Compare hashes and retry. Separately interrupt a large transfer, race the final name and substitute a junction. Expect only complete downloads or pending work, untouched owner files and no outside writes.
-3. On APFS receive a zero-byte root note, retry and confirm it is editable. Confirm a new nonempty root note arrives and nested pulls remain pending. On Linux check automatic root creation and pending nested paths. Test existing-file conflicts on each device and check both versions remain available.
+3. On APFS receive a zero-byte root note, retry and confirm it is editable. Confirm a new nonempty root note and a new note in a subfolder both arrive. On Linux check automatic root creation and pending nested paths. Test existing-file conflicts on each device and check both versions remain available.
 
 Repeat on Windows, macOS and Linux. Receive an Android Markdown note, edit it on desktop, sync back and receive another edit. Repeat inside a folder. Check a second retry makes no commit. Edit the same line on both sides and preserve both versions. Separately use an Ubuntu Git checkout to edit mixed-case paths on main, then test conflicting spellings. Ubuntu Git needs no plugin. Test an occupied destination, an external edit and a parent replaced by a link separately. Confirm outside bytes stay untouched. Run the F9 filesystem regressions for substitution immediately before link and immediately before cleanup. Check binary placement separately below. Host download handling, native filesystem behavior and power loss require real-device checks. Simulated platform tests on Linux cannot establish those guarantees.
 

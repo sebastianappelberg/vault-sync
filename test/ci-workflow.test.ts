@@ -92,7 +92,7 @@ describe("CI workflow configuration", () => {
     expect(testYaml).toContain(`node-version: ${releaseNode![2]}`);
     expect(testYaml).toContain(`cache: ${releaseNode![3]}`);
     expect(testYaml).toContain("run: npm ci");
-    expect(testYaml).toContain("npm test -- --reporter=default --reporter=json");
+    expect(testYaml).toContain("npm test -- --reporter=default --reporter=github-actions --reporter=json ");
     expect(testYaml).toContain("node scripts/verify-native-tests.mjs");
     expect(testYaml).toContain("run: npm run build");
   });
