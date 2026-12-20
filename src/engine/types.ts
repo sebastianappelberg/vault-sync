@@ -37,6 +37,9 @@ export interface Vault {
    * holds nothing. Null if the place is gone, so whatever it held is unknown.
    * Throw while it holds anything but a note, keeping the intent. */
   rescue?(quarantine: string, action: LocalAction): Promise<Partial<Rescue> | null>;
+  /** Remove places this vault has finished with, never one the saved intent
+   * names. Briefly, after a sync, and never throws. */
+  tidy?(load: () => Promise<State>): Promise<void>;
   removeEmptyFolder(path: string): Promise<boolean>;
 }
 export interface Git {

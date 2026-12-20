@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, closeSync, constants, openSync, promises as disk, readSync, renameSync } from "node:fs";
+import { chmodSync, closeSync, constants, openSync, promises as disk, readSync, renameSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { createServer } from "node:net";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { reconcile, type Approval, type State } from "../src/engine";
-import { prepareMac, replaceMac, rescueMac } from "../src/sync/mac";
+import { prepareMac, publishMac, replaceMac, rescueMac, tidyMac } from "../src/sync/mac";
+import { makeMacDirectory } from "../src/sync/macDirectory";
+import { digest } from "../src/library/assets";
 import { bytes, copy, Fixture, options } from "./engineFixture";
 import { crash, macHost } from "./macHost";
 
@@ -16,7 +18,7 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
   let quarantine: string;
   beforeEach(async () => {
     mac = await macHost();
-    quarantine = await prepareMac();
+    quarantine = await prepareMac(mac.root);
   });
   afterEach(() => mac.close());
 
@@ -28,7 +30,7 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
   const text = (path: string) => fs.readFile(at(path), "utf8");
   const gone = (path: string) => fs.lstat(at(path)).then(() => false, () => true);
   const change = async (path: string, expected: Uint8Array, next: Uint8Array | null, place?: string) =>
-    replaceMac(mac.root, place ?? await prepareMac(), path, expected, next, directly);
+    replaceMac(mac.root, place ?? await prepareMac(mac.root), path, expected, next, directly);
   const string = (value: Uint8Array) => new TextDecoder().decode(value);
   // The displaced note stays whole until the journal has settled the change.
   const settle = async (result: Awaited<ReturnType<typeof change>>, held: Uint8Array, rescued?: Uint8Array) => {
@@ -221,7 +223,11 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
     if (kind === "symlink") await fs.symlink(mac.outside + "/other", held);
     if (kind === "hard link") await fs.link(mac.outside + "/other", held);
     if (kind === "folder") await fs.mkdir(held);
-    if (kind === "socket") await new Promise<void>(resolve => server.listen(held, resolve));
+    if (kind === "socket") {
+      // A socket's own path must be short.
+      await new Promise<void>(resolve => server.listen(mac.outside + "/socket", resolve));
+      await fs.rename(mac.outside + "/socket", held);
+    }
     try {
       await expect(rescueMac(quarantine, "Note.md", v1, v2)).rejects.toThrow(`Note.md may be held in ${quarantine}`);
       expect(await slots(quarantine)).toHaveLength(1);
@@ -398,6 +404,461 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
     expect(await text("Note.md")).toBe("version 1");
   });
 
+  const baseOf = () => mac.library + "/forge-vault-sync";
+  const create = (path: string, value: Uint8Array, during = async () => {}) =>
+    publishMac(mac.root, path, value.length, digest(value), async append => {
+      await during();
+      await append(value.slice().buffer);
+    }, async () => {});
+
+  test("native Mac creation, update and deletion create and use the folder in Application Support", async () => {
+    await mac.clear(baseOf());
+    expect(await fs.readdir(mac.library)).toEqual([]);
+    expect(await mac.vault.replace("Dir/New.md", null, v1)).toBe(true);
+    expect(await text("Dir/New.md")).toBe("version 1");
+    await settle(await change("Dir/New.md", v1, v2), v1);
+    await settle(await change("Dir/New.md", v2, null), v2);
+    expect((await fs.stat(baseOf())).mode & 0o7777).toBe(0o700);
+    const used = mac.folders.slice(-3);
+    expect((await fs.readdir(baseOf())).map(name => baseOf() + "/" + name).sort()).toEqual([...used].sort());
+    for (const folder of used) expect((await fs.stat(folder)).mode & 0o7777).toBe(0o700);
+  }, 60000);
+
+  test("native Mac change flushes a new folder, its base and the base's parent before it is named", async () => {
+    await mac.clear(baseOf());
+    const probe = await disk.open(mac.root);
+    const flushed: bigint[] = [];
+    const proto = Object.getPrototypeOf(probe) as typeof probe, sync = proto.sync;
+    await probe.close();
+    vi.spyOn(proto, "sync").mockImplementation(async function (this: typeof probe) {
+      flushed.push((await this.stat({ bigint: true })).ino);
+      return sync.call(this);
+    });
+    const folder = await prepareMac(mac.root);
+    const ino = async (path: string) => (await fs.stat(path, { bigint: true })).ino;
+    expect(flushed).toEqual([await ino(folder), await ino(baseOf()), await ino(mac.library)]);
+  }, 30000);
+
+  // Stat results as if the folder were on another volume.
+  const elsewhere = (path: string) => {
+    // On Linux the host already stands in for open.
+    const open = vi.mocked(disk.open).getMockImplementation?.() ?? disk.open;
+    vi.spyOn(disk, "open").mockImplementation((async (name: string, ...rest: unknown[]) => {
+      const file = await (open as (...args: unknown[]) => ReturnType<typeof open>)(name, ...rest);
+      if (name === path) {
+        const stat = file.stat.bind(file);
+        file.stat = (async (options: { bigint: true }) => {
+          const found = await stat(options);
+          found.dev += 1n;
+          return found;
+        }) as never;
+      }
+      return file;
+    }) as never);
+  };
+
+  test.each([
+    ["a link", "is a link or not a folder"], ["a file", "is a link or not a folder"],
+    ["too open", "only you can open"], ["on another volume", "on a different volume"],
+    ["missing its Library", "Library folder could not be found (ENOENT)"],
+  ])("native Mac refuses a base that is %s before it touches a note", async (kind, cause) => {
+    const f = new Fixture();
+    f.ports.vault = mac.vault;
+    await put("n.md", v1);
+    expect((await reconcile(f.ports, options)).status).toBe("synced");
+    await f.setRemote("n.md", "remote");
+    await mac.clear(baseOf());
+    const made = mac.folders.length;
+    if (kind === "a link") {
+      await fs.mkdir(mac.outside + "/target", { mode: 0o700 });
+      await fs.symlink(mac.outside + "/target", baseOf());
+    }
+    if (kind === "a file") await fs.writeFile(baseOf(), "");
+    if (kind === "too open") {
+      await fs.mkdir(baseOf());
+      await fs.chmod(baseOf(), 0o755);
+    }
+    if (kind === "on another volume") elsewhere(mac.library);
+    if (kind === "missing its Library") await fs.rm(mac.library, { recursive: true });
+    const refused = { message: expect.stringMatching(/Can't use the private Mac folder ~\/Library\/Application Support\/forge-vault-sync: .*This attempt changed no note/) };
+    for (const attempt of [() => reconcile(f.ports, options), () => create("New.md", v1)]) {
+      const error = await attempt().then(() => null, (reason: Error) => reason);
+      expect(error).toMatchObject(refused);
+      expect(error!.message).toContain(cause);
+    }
+    expect(f.state?.pending).toBeUndefined();
+    expect(mac.folders.length).toBe(made);
+    expect(mac.helper).not.toHaveBeenCalled();
+    expect(await text("n.md")).toBe("version 1");
+    expect(await gone("New.md")).toBe(true);
+    if (kind === "a link") expect(await fs.readdir(mac.outside + "/target")).toEqual([]);
+    if (kind === "too open") expect((await fs.stat(baseOf())).mode & 0o7777).toBe(0o755);
+  }, 30000);
+
+  test("native Mac never creates its base inside the vault", async () => {
+    await mac.clear(baseOf());
+    await fs.writeFile(mac.home + "/Note.md", v1);
+    await expect(prepareMac(mac.home)).rejects.toThrow("it is inside this vault");
+    await expect(publishMac(mac.home, "New.md", 1, digest(bytes("x")), async () => {}, async () => {})).rejects.toThrow("it is inside this vault");
+    expect(await fs.readdir(mac.library)).toEqual([]);
+    expect((await fs.readdir(mac.home)).sort()).toEqual(["Library", "Note.md"]);
+    // The vault can also be the base itself.
+    const folder = await prepareMac(mac.root), made = mac.folders.length;
+    await expect(replaceMac(baseOf(), folder, "Note.md", v1, v2, directly)).rejects.toThrow("it is inside this vault");
+    expect(mac.folders.length).toBe(made);
+  }, 30000);
+
+  test("native Mac recovery opens only old folders and folders directly in the base", async () => {
+    const id = crypto.randomUUID(), hash = "0".repeat(16);
+    const open = vi.spyOn(disk, "open").mockClear();
+    for (const path of [baseOf(), baseOf() + "/", baseOf() + "/notes", `${baseOf()}/forge-sync-${id}`, `${quarantine}/..`, quarantine + "/",
+      `${quarantine}/forge-sync-${hash}-${id}`, `${mac.library}/forge-sync-${hash}-${id}`, `${mac.outside}/forge-vault-sync/forge-sync-${hash}-${id}`,
+      `/private/tmp/forge-sync-${hash}-${id}`, `/private/tmp/forge-sync-${id}/x`, `/private/tmp/x/../forge-sync-${id}`, "/private/tmp/forge-trial-x", at("Folder"), ""]) {
+      await expect(rescueMac(path, "Note.md", v1, v2), path).rejects.toThrow("Invalid private Mac folder");
+      expect(open).not.toHaveBeenCalled();
+    }
+    // A change itself never uses an old folder again.
+    await put("Note.md", v1);
+    await expect(change("Note.md", v1, v2, `/private/tmp/forge-sync-${id}`)).rejects.toThrow("Unsupported Mac path");
+    expect(open).not.toHaveBeenCalled();
+    expect(await rescueMac(`${baseOf()}/forge-sync-${hash}-${id}`, "Note.md", v1, v2)).toBeNull();
+    expect(await rescueMac(`/private/tmp/forge-sync-${id}`, "Note.md", v1, v2)).toBeNull();
+  }, 30000);
+
+  const looser = [["too open", "only you can open"], ["a link", "is a link or not a folder"]] as const;
+  const loosen = async (kind: string) => {
+    if (kind === "too open") return fs.chmod(baseOf(), 0o755);
+    await fs.rename(baseOf(), mac.outside + "/moved");
+    await fs.symlink(mac.outside + "/moved", baseOf());
+  };
+  const tighten = async (kind: string) => {
+    if (kind === "too open") return fs.chmod(baseOf(), 0o700);
+    await fs.rm(baseOf());
+    await fs.rename(mac.outside + "/moved", baseOf());
+  };
+
+  test.each(looser)("native Mac change refuses a base that became %s after its folder was made", async (kind, cause) => {
+    await put("Note.md", v1);
+    await loosen(kind);
+    for (const next of [v2, null])
+      await expect(change("Note.md", v1, next, quarantine)).rejects.toThrow(cause);
+    expect(mac.helper).not.toHaveBeenCalled();
+    expect(await text("Note.md")).toBe("version 1");
+    await tighten(kind);
+    await settle(await change("Note.md", v1, v2, quarantine), v1);
+  }, 30000);
+
+  test.each(looser)("native Mac recovery refuses a base that became %s and keeps what it holds", async (kind, cause) => {
+    await put("Note.md", v1);
+    mac.race({ move: `printf 'late edit' > '${at("Note.md")}'`, directory: crash });
+    await expect(change("Note.md", v1, null, quarantine)).rejects.toThrow("stopped during directory");
+    await loosen(kind);
+    const unused = quarantine.slice(0, -36) + crypto.randomUUID();
+    // Not even a missing folder counts as cleared there.
+    for (const folder of [quarantine, unused]) {
+      const error = await rescueMac(folder, "Note.md", v1, null).then(() => null, (reason: Error) => reason);
+      expect(error?.message).toContain(cause);
+      expect(error?.message).toContain(`Note.md may be held in ${folder}`);
+    }
+    await tighten(kind);
+    const found = await rescueMac(quarantine, "Note.md", v1, null);
+    expect(found).toEqual({ rescued: bytes("late edit"), releaseQuarantine: expect.any(Function) });
+    await loosen(kind);
+    await expect(found!.releaseQuarantine!()).rejects.toThrow(cause);
+    await tighten(kind);
+    expect(await mac.held()).toEqual({ ".held": "late edit" });
+    await found!.releaseQuarantine!();
+    expect(await mac.held()).toEqual({});
+  }, 30000);
+
+  test("native Mac recovery of an old folder never needs the new location", async () => {
+    const old = await makeMacDirectory("/private/tmp/forge-sync-" + crypto.randomUUID());
+    await fs.writeFile(`${mac.real(old)}/.forge-${crypto.randomUUID()}.part.held`, "late edit");
+    await mac.clear(mac.library);
+    const found = await rescueMac(old, "Note.md", v1, v2);
+    expect(found).toEqual({ rescued: bytes("late edit"), releaseQuarantine: expect.any(Function) });
+    await found!.releaseQuarantine!();
+    expect(await mac.held()).toEqual({});
+    await mac.clear(old);
+    expect(await rescueMac(old, "Note.md", v1, v2)).toBeNull();
+  }, 30000);
+
+  test("native Mac change is unconfirmed when its base opens up during it", async () => {
+    await put("Note.md", v1);
+    mac.race({ move: `/bin/chmod 755 '${baseOf()}'` });
+    await expect(change("Note.md", v1, v2, quarantine)).rejects.toThrow("Mac replacement unconfirmed");
+    await fs.chmod(baseOf(), 0o700);
+    expect(await mac.held()).toEqual({ ".held": "version 1" });
+    expect(await rescueMac(quarantine, "Note.md", v1, v2)).toEqual({ releaseQuarantine: expect.any(Function) });
+  }, 30000);
+
+  describe("cleanup", () => {
+    const id = () => ".forge-" + crypto.randomUUID() + ".part";
+    const left = async () => (await fs.readdir(baseOf())).map(name => baseOf() + "/" + name).sort();
+    const tidy = async (state: Partial<State> = {}) => mac.vault.tidy(async () => ({ tracked: [], ...state }));
+    const naming = (folder: string): Partial<State> => ({ pending: { kind: "local", quarantine: folder, beforeHash: null, afterHash: null,
+      action: { kind: "replace", path: "Note.md", expected: v1, bytes: v2, after: [] } } });
+
+    test("native Mac cleanup removes settled folders and nothing else", async () => {
+      await create("Dir/Created.md", v1);
+      await put("Note.md", v1);
+      await settle(await change("Note.md", v1, v2), v1);
+      // A helper that stopped early leaves its protected, append-only stage.
+      mac.race({ stream: crash });
+      await expect(change("Note.md", v2, v1)).rejects.toThrow("stopped during stream");
+      const [unused, created, updated, stopped] = mac.folders;
+      expect((await fs.readdir(created!)).map(name => name.replace(/.*part/, "")).sort()).toEqual(["", ".control"]);
+      expect((await fs.readdir(updated!)).map(name => name.replace(/.*part/, "")).sort()).toEqual(["", ".control", ".held"]);
+      expect(await left()).toEqual([unused!, created!, updated!, stopped!].sort());
+      const old = await makeMacDirectory("/private/tmp/forge-sync-" + crypto.randomUUID());
+      const other = await prepareMac(mac.outside);
+      await fs.writeFile(baseOf() + "/note", "");
+      await tidy();
+      expect(await left()).toEqual([other, baseOf() + "/note"].sort());
+      expect(await fs.readdir(mac.real(old))).toEqual([]);
+      expect(await text("Note.md")).toBe("version 2");
+      expect(await text("Dir/Created.md")).toBe("version 1");
+      // With nothing left to do it starts no helper.
+      const runs = mac.launched.mock.calls.length;
+      await tidy();
+      expect(mac.launched.mock.calls.length).toBe(runs);
+    }, 60000);
+
+    test("native Mac cleanup keeps the folder a pending intent names", async () => {
+      await put("Note.md", v1);
+      mac.race({ move: `: > '${at("Note.md")}'`, directory: crash });
+      await expect(change("Note.md", v1, null, quarantine)).rejects.toThrow("stopped during directory");
+      // Nothing in it has bytes, yet the empty note there is an edit.
+      expect(await mac.held()).toEqual({});
+      await tidy(naming(quarantine));
+      expect(await rescueMac(quarantine, "Note.md", v1, null)).toEqual({ rescued: empty, releaseQuarantine: expect.any(Function) });
+      await tidy();
+      expect(await left()).toEqual([]);
+    }, 60000);
+
+    test("native Mac cleanup keeps a folder whose helper is alive", async () => {
+      await put("Note.md", v1);
+      const finish = mac.outlive("move");
+      await expect(change("Note.md", v1, null, quarantine)).rejects.toThrow("stopped during");
+      expect(await fs.readdir(quarantine)).toEqual([]);
+      await tidy();
+      expect(await left()).toEqual([quarantine]);
+      await finish();
+      expect(await mac.held()).toEqual({ ".held": "version 1" });
+      await tidy();
+      expect(await mac.held()).toEqual({ ".held": "version 1" });
+    }, 60000);
+
+    test("native Mac cleanup keeps the folder of a creation under way", async () => {
+      await tidy();
+      let during: string[] = [];
+      await create("New.md", v1, async () => {
+        await tidy();
+        during = await left();
+      });
+      expect(during).toEqual([mac.folders.at(-1)]);
+      expect(await text("New.md")).toBe("version 1");
+      await tidy();
+      expect(await left()).toEqual([]);
+    }, 60000);
+
+    test.each(["bytes", "an unexpected name", "a folder", "a symlink", "a hard link", "a FIFO"])(
+      "native Mac cleanup keeps a whole folder that holds %s", async kind => {
+        const folder = quarantine, odd = `${folder}/${id()}.held`;
+        for (const name of [id(), id() + ".control", id() + ".spare"]) await fs.writeFile(folder + "/" + name, "");
+        await fs.writeFile(mac.outside + "/empty", "");
+        if (kind === "bytes") await fs.writeFile(odd, "x");
+        if (kind === "an unexpected name") await fs.writeFile(folder + "/.DS_Store", "");
+        if (kind === "a folder") await fs.mkdir(odd);
+        if (kind === "a symlink") await fs.symlink(mac.outside + "/empty", odd);
+        if (kind === "a hard link") await fs.link(mac.outside + "/empty", odd);
+        if (kind === "a FIFO") execFileSync("/usr/bin/mkfifo", [odd]);
+        const before = await fs.readdir(folder);
+        expect(before).toHaveLength(4);
+        await tidy();
+        expect(await fs.readdir(folder)).toEqual(before);
+      }, 30000);
+
+    // Names the plugin cannot have made.
+    test.each([["only dashes", "-".repeat(36)], ["no dashes", "0".repeat(36)], ["another UUID version", "00000000-0000-1000-8000-000000000000"]])(
+      "native Mac cleanup keeps files and folders whose id is %s", async (_, name) => {
+        const file = `${quarantine}/.forge-${name}.part`, folder = quarantine.slice(0, -36) + name;
+        await fs.writeFile(file, "");
+        mac.guard(file);
+        await fs.mkdir(folder, { mode: 0o700 });
+        await tidy();
+        expect(await left()).toEqual([folder, quarantine].sort());
+        expect(await fs.readdir(quarantine)).toEqual([`.forge-${name}.part`]);
+        expect(mac.guarded(file)).toBe(true);
+        expect(mac.launched).not.toHaveBeenCalled();
+      }, 30000);
+
+    test("native Mac cleanup keeps bytes and files that arrive while it runs", async () => {
+      const held = `${quarantine}/${id()}.held`;
+      await fs.writeFile(held, "");
+      mac.race({ unlink: `printf late > '${held}'` });
+      await tidy();
+      expect(await fs.readFile(held, "utf8")).toBe("late");
+      const folder = await prepareMac(mac.root), name = id();
+      await fs.writeFile(`${folder}/${name}`, "");
+      mac.race({ unlink: `: > '${folder}/new'` });
+      await tidy();
+      expect((await fs.readdir(folder)).sort()).toEqual([name, "new"]);
+      expect(await fs.readFile(held, "utf8")).toBe("late");
+    }, 30000);
+
+    test("native Mac cleanup leaves a folder that is no longer empty protected", async () => {
+      const inner = `${quarantine}/late`;
+      mac.race({ folder: `/bin/mkdir '${inner}'` });
+      await tidy();
+      expect(await fs.readdir(quarantine)).toEqual(["late"]);
+      expect(mac.guarded(quarantine)).toBe(true);
+      await fs.rmdir(inner);
+      await tidy();
+      expect(await left()).toEqual([]);
+    }, 30000);
+
+    test("native Mac cleanup keeps a whole folder that changed after it was listed", async () => {
+      const name = id();
+      await fs.writeFile(`${quarantine}/${name}`, "");
+      const launch = mac.launched.getMockImplementation()!;
+      mac.launched.mockImplementationOnce(((...args: Parameters<typeof launch>) => {
+        writeFileSync(`${quarantine}/${name}.held`, "");
+        return launch(...args);
+      }) as typeof launch);
+      await tidy();
+      expect((await fs.readdir(quarantine)).sort()).toEqual([name, name + ".held"]);
+      expect(mac.guarded(quarantine)).toBe(true);
+    }, 30000);
+
+    test("native Mac cleanup keeps a folder that is no longer private", async () => {
+      await fs.chmod(quarantine, 0o755);
+      await tidy();
+      expect(await left()).toEqual([quarantine]);
+      expect(mac.guarded(quarantine)).toBe(true);
+    }, 30000);
+
+    test("native Mac cleanup keeps a file that took a verified name", async () => {
+      const held = `${quarantine}/${id()}.held`;
+      await fs.writeFile(held, "");
+      mac.race({ unlink: `/bin/mv '${held}' '${mac.outside}/aside' && printf other > '${held}'` });
+      await tidy();
+      expect(await fs.readFile(held, "utf8")).toBe("other");
+      expect(await fs.readFile(mac.outside + "/aside", "utf8")).toBe("");
+    }, 30000);
+
+    test.each([["bytes", (file: string) => `printf late > '${file}'`], ["a second link", (file: string) => `/bin/ln '${file}' '${mac.outside}/linked'`]] as const)(
+      "native Mac cleanup leaves a stage that gained %s protected", async (_, gain) => {
+        const stage = `${quarantine}/${id()}`;
+        await fs.writeFile(stage, "");
+        mac.guard(stage);
+        mac.race({ unlink: gain(stage) });
+        await tidy();
+        const { size, nlink } = await fs.stat(stage);
+        expect(size + nlink).toBeGreaterThan(1);
+        expect(mac.guarded(stage)).toBe(true);
+        expect(mac.guarded(quarantine)).toBe(true);
+      }, 30000);
+
+    test("native Mac cleanup keeps folders that belong to another user", async () => {
+      const launch = mac.launched.getMockImplementation()!;
+      // The helper takes itself for someone else.
+      mac.launched.mockImplementationOnce(((command: string, args: string[], options: never) => {
+        const script = args[3]!.replace("$.geteuid()", "$.geteuid() + 1");
+        expect(script).not.toBe(args[3]);
+        return launch(command, [...args.slice(0, 3), script, ...args.slice(4)], options);
+      }) as typeof launch);
+      await tidy();
+      expect(mac.launched).toHaveBeenCalledOnce();
+      expect(await left()).toEqual([quarantine]);
+      expect(mac.guarded(quarantine)).toBe(true);
+      await tidy();
+      expect(await left()).toEqual([]);
+    }, 30000);
+
+    test.skipIf(process.platform === "darwin").each(["folder", "file"])("cleanup keeps another user's %s", async kind => {
+      const stage = `${quarantine}/${id()}`;
+      await fs.writeFile(stage, "");
+      mac.guard(stage);
+      mac.disown(kind === "folder" ? quarantine : stage);
+      await tidy();
+      expect(await fs.readdir(quarantine)).toHaveLength(1);
+      expect(mac.guarded(stage)).toBe(true);
+      expect(mac.guarded(quarantine)).toBe(true);
+    }, 30000);
+
+    test.each(["unlink", "folder"])("native Mac cleanup stopped at %s finishes next time", async phase => {
+      await create("New.md", v1);
+      mac.race({ [phase]: crash });
+      await tidy();
+      expect(await left()).not.toEqual([]);
+      await tidy();
+      expect(await left()).toEqual([]);
+      expect(await text("New.md")).toBe("version 1");
+    }, 30000);
+
+    test("native Mac cleanup is bounded", async () => {
+      const tag = quarantine.slice(0, -36);
+      for (let i = 0; i < 119; i++) await fs.mkdir(tag + crypto.randomUUID(), { mode: 0o700 });
+      const now = vi.spyOn(Date, "now").mockImplementation(() => 5000 * mac.launched.mock.calls.length);
+      await tidy();
+      now.mockRestore();
+      expect(mac.launched).toHaveBeenCalledOnce();
+      expect(await left()).toHaveLength(70);
+      await tidy();
+      expect(await left()).toEqual([]);
+    }, 60000);
+
+    test.each(["unexpected", "eligible"])("native Mac cleanup stops reading %s folders at its deadline", async kind => {
+      const tag = quarantine.slice(0, -36);
+      for (let i = 0; i < 29; i++) await fs.mkdir(tag + crypto.randomUUID(), { mode: 0o700 });
+      if (kind === "unexpected") for (const folder of await left()) await fs.writeFile(folder + "/.DS_Store", "");
+      const { mock } = vi.spyOn(disk, "readdir");
+      const before = mock.calls.length, read = () => mock.calls.length - before;
+      const now = vi.spyOn(Date, "now").mockImplementation(() => 500 * read());
+      await tidy();
+      now.mockRestore();
+      // The base itself, then folders until the time is up. No helper after it.
+      expect(read()).toBe(5);
+      expect(mac.launched).not.toHaveBeenCalled();
+      expect(await left()).toHaveLength(30);
+    }, 30000);
+
+    test("native Mac cleanup starts no last batch after its deadline", async () => {
+      const { mock } = vi.spyOn(disk, "readdir");
+      const before = mock.calls.length;
+      const now = vi.spyOn(Date, "now").mockImplementation(() => mock.calls.length - before > 1 ? 5000 : 0);
+      await tidy();
+      now.mockRestore();
+      expect(mac.launched).not.toHaveBeenCalled();
+      expect(await left()).toEqual([quarantine]);
+    }, 30000);
+
+    test("native Mac cleanup never reads through a link", async () => {
+      const link = quarantine.slice(0, -36) + crypto.randomUUID();
+      await fs.mkdir(mac.outside + "/elsewhere");
+      await fs.symlink(mac.outside + "/elsewhere", link);
+      const { mock } = vi.spyOn(disk, "readdir");
+      const before = mock.calls.length;
+      await tidy();
+      expect(mock.calls.slice(before).map(([path]) => path)).toEqual([baseOf(), quarantine]);
+      expect(await left()).toEqual([link]);
+    }, 30000);
+
+    test("cleanup never fails a sync or uses a base it would refuse", async () => {
+      await mac.vault.tidy(async () => { throw Error("journal"); });
+      expect(await left()).toEqual([quarantine]);
+      await fs.chmod(baseOf(), 0o755);
+      await tidy();
+      expect(await left()).toEqual([quarantine]);
+      expect(mac.launched).not.toHaveBeenCalled();
+      await fs.chmod(baseOf(), 0o700);
+      await mac.clear(baseOf());
+      await tidy();
+      expect(await fs.readdir(mac.library)).toEqual([]);
+    }, 30000);
+  });
+
   describe("through the engine", () => {
     const start = async () => {
       const f = new Fixture();
@@ -433,6 +894,29 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
         if (remote) expect(await text("n.md")).toBe(remote);
         else expect(await gone("n.md")).toBe(true);
         expect(await mac.held()).toEqual({});
+      }, 120000);
+
+    // Folders journaled before they moved out of /private/tmp.
+    test.each([["update", "remote"], ["deletion", null]] as const)(
+      "native Mac interrupted %s recovers from an old folder in /private/tmp", async (_, remote) => {
+        const f = await start();
+        await f.setRemote("n.md", remote);
+        mac.race({ move: `printf 'late edit' > '${at("n.md")}'`, directory: crash });
+        await expect(run(f)).rejects.toThrow("stopped during directory");
+        const pending = f.state?.pending;
+        if (pending?.kind !== "local") throw Error("no intent");
+        const old = await makeMacDirectory("/private/tmp/forge-sync-" + crypto.randomUUID());
+        for (const name of await slots(pending.quarantine!))
+          await fs.rename(pending.quarantine + "/" + name, mac.real(old) + "/" + name);
+        f.state = { ...f.state!, pending: { ...pending, quarantine: old } };
+        expect(await run(f)).toMatchObject({ conflicts: [{ path: "n.md", copy }] });
+        expect(f.state?.pending).toBeUndefined();
+        expect(await text(copy)).toBe("late edit");
+        expect(f.get(copy)).toBe("late edit");
+        if (remote) expect(await text("n.md")).toBe(remote);
+        else expect(await gone("n.md")).toBe(true);
+        const [held] = await slots(old);
+        expect((await fs.stat(mac.real(old) + "/" + held)).size).toBe(0);
       }, 120000);
 
     test("an edit displaced as the note reappears is recovered", async () => {

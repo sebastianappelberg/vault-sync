@@ -1,4 +1,4 @@
-import { MacOccupiedError, noFollowAny, prepareMac, publishMac, replaceMac, rescueMac, validMacPath } from "./mac";
+import { MacOccupiedError, noFollowAny, prepareMac, publishMac, replaceMac, rescueMac, tidyMac, validMacPath } from "./mac";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -330,11 +330,19 @@ export class Notes implements Vault {
   }
 
   async quarantine({ path, expected }: LocalAction) {
-    return expected && this.canMacReplace(path) ? prepareMac() : undefined;
+    return expected && this.canMacReplace(path) ? prepareMac(this.root) : undefined;
   }
 
   rescue(quarantine: string, { path, expected, bytes }: LocalAction) {
     return rescueMac(quarantine, path, expected, bytes);
+  }
+
+  async tidy(load: () => Promise<State>) {
+    if (!this.disk || !this.macReplacer) return;
+    try {
+      const { pending } = await load();
+      await tidyMac(this.root, pending?.kind === "local" ? pending.quarantine : undefined);
+    } catch { /* leftovers cost only space */ }
   }
 
   // Obsidian runs its file operations one at a time, and process is the public

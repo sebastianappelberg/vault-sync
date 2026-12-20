@@ -1,4 +1,4 @@
-import { macDirectory, macDirectoryName, makeMacDirectory } from "./macDirectory";
+import { isJournaledMacFolder, isLegacyMacFolder, isMacFolder, macBase, macFolderPrefix, macPlace, macStorageError, makeMacDirectory, uuid } from "./macDirectory";
 import { checkDirectory } from "../diagnostics/macProbe";
 import { sendVerified, type Child, type Transfer } from "./publication";
 import { SyncError } from "./error";
@@ -10,6 +10,8 @@ declare function require(module: "process"): { platform: string };
 declare function require(module: "child_process"): {
   spawn(command: string, args: string[], options: { env: object; stdio: (string | number)[]; timeout: number }):
     Child & { stderr: { on(event: "data", callback: (data: Uint8Array) => void): void } };
+  spawn(command: string, args: string[], options: { env: object; stdio: (string | number)[]; timeout: number }):
+    { once(event: "error" | "close", callback: () => void): void };
   spawnSync(command: string, args: string[], options: {
     env: object; input: Uint8Array; stdio: (string | number)[]; timeout: number;
   }): { status: number | null; stderr: Uint8Array | null };
@@ -31,6 +33,8 @@ declare function require(module: "fs"): {
     open(path: string, flags: number): Promise<Directory>;
     realpath(path: string): Promise<string>;
     readdir(path: string): Promise<string[]>;
+    readdir(path: string, options: { withFileTypes: true }): Promise<{ name: string; isDirectory(): boolean }[]>;
+    mkdir(path: string, mode: number): Promise<void>;
   };
 };
 
@@ -523,6 +527,108 @@ function run(args) {
 }
 `;
 
+// Remove settled folders from the base on fd 3. A name is unlinked only relative
+// to its locked folder and just after its open descriptor proved to be there,
+// this user's, empty, regular and singly linked. Every file is verified before
+// any goes, and again before it loses its protection. The folder must be this
+// user's, private and hold exactly the files left to remove before each change,
+// so one that gained an entry keeps it and its protection. Stopping anywhere
+// leaves only empty files for the next pass.
+export const macTidyScript = macLibrary + String.raw`
+function run(args) {
+  function bind(name, result, args) { ObjC.bindFunction(name, [result, args]); }
+  var ptr = "void *", str = "char *", int = "int", word = "unsigned long";
+  bind("__error", "int *", []);
+  bind("__fcntl", int, [int, int, ptr]);
+  bind("calloc", ptr, [word, word]);
+  bind("fchdir", int, [int]);
+  bind("filesec_init", ptr, []);
+  bind("openx_np", int, [str, int, ptr]);
+  bind("fgetattrlist", int, [int, ptr, ptr, word, word]);
+  bind("pread", "long", [int, ptr, word, "long"]);
+  bind("fchflags", int, [int, "unsigned int"]);
+  bind("geteuid", "unsigned int", []);
+  bind("acl_init", ptr, [int]);
+  bind("acl_set_fd", int, [int, ptr]);
+  bind("unlinkat", int, [int, str, int]);
+  bind("close", int, [int]);
+  errno = $.__error();
+  pathBuf = $.calloc(1024, 1);
+  attrs = $.calloc(24, 1);
+  result = $.calloc(16, 1);
+  buf = $.calloc(1, 1);
+  plain = $.filesec_init();
+  var none = $.acl_init(1), user = Number($.geteuid());
+  check(errno && pathBuf && attrs && result && buf && plain && none);
+  function number(at) {
+    return result[at] + 256 * result[at + 1] + 65536 * result[at + 2] + 16777216 * result[at + 3];
+  }
+  function tidy(folder, names) {
+    var handles = [];
+    function open(dir, name, flags) {
+      check($.fchdir(dir) === 0);
+      var handle = $.openx_np(name, flags, plain);
+      check(handle >= 0);
+      handles.push(handle);
+      return handle;
+    }
+    function verify(dir, name, handle) {
+      var parent = getPath(dir);
+      check(parent !== null && getPath(handle) === parent + "/" + name);
+    }
+    function verifyFile(name, handle) {
+      check(readAttrs(handle, 128, 5) && result[0] === 12 && number(4) === user); // ATTR_CMN_OWNERID
+      check(isRegularSingleLink(handle) && Number($.pread(handle, buf, 1, 0)) === 0);
+      verify(dir, name, handle);
+    }
+    // ATTR_CMN_OWNERID, ATTR_CMN_ACCESSMASK and ATTR_DIR_ENTRYCOUNT of the
+    // locked folder itself.
+    function verifyFolder(entries) {
+      for (var i = 0; i < 24; ++i) attrs[i] = 0;
+      for (i = 0; i < 16; ++i) result[i] = 0;
+      attrs[0] = 5;
+      attrs[5] = 128;
+      attrs[6] = 2;
+      attrs[12] = 2;
+      check($.fgetattrlist(dir, attrs, result, 16, 0) === 0 && result[0] === 16);
+      check(number(4) === user && number(12) === entries);
+      check(result[8] === 192 && (result[9] & 15) === 1); // 0700
+      verify(3, folder, dir);
+    }
+    try {
+      // O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_EXLOCK | O_NOFOLLOW_ANY. A live
+      // helper holds this lock until it exits, so this fails at once.
+      var dir = open(3, folder, 0x20100024);
+      // O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY. The stage denies writing.
+      var files = names.map(function (name) { return open(dir, name, 0x20000004); });
+      names.forEach(function (name, i) { verifyFile(name, files[i]); });
+      names.forEach(function (name, i) {
+        phase("unlink");
+        verifyFolder(names.length - i);
+        verifyFile(name, files[i]);
+        // Only the stage was created with a deny-delete ACL, and a stopped
+        // helper can leave it append-only.
+        if (/\.part$/.test(name)) {
+          check($.fchflags(files[i], 0) === 0 && $.acl_set_fd(files[i], none) === 0);
+          verifyFile(name, files[i]);
+        }
+        check($.unlinkat(dir, name, 0) === 0);
+      });
+      phase("folder");
+      verifyFolder(0);
+      check($.acl_set_fd(dir, none) === 0);
+      verifyFolder(0);
+      check($.unlinkat(3, folder, 0x80) === 0); // AT_REMOVEDIR
+    } finally {
+      while (handles.length) $.close(handles.pop());
+    }
+  }
+  JSON.parse(args[0]).forEach(function (entry) {
+    try { tidy(entry[0], entry[1]); } catch (_) { /* uncertain, so it stays */ }
+  });
+}
+`;
+
 class MacFailure extends SyncError {}
 export class MacOccupiedError extends MacFailure {}
 
@@ -575,9 +681,47 @@ export const noFollowAny = 0x20000000;
 // descriptor, so the lock outlives a crashed app for as long as its helper runs.
 const exclusiveLock = 0x20;
 
+// Open the base for this user's private folders, or null if there is none.
+// Another owner, looser mode, link or other file type there is refused, never
+// repaired.
+async function openMacBase(base: string): Promise<Directory | null> {
+  const { promises: disk, constants } = require("fs");
+  let dir: Directory;
+  try { dir = await disk.open(base, constants.O_DIRECTORY | constants.O_NONBLOCK | noFollowAny); }
+  catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === "ENOENT") return null;
+    throw macStorageError(code === "ELOOP" || code === "ENOTDIR" ? "it is a link or not a folder" : "it could not be opened", error);
+  }
+  try { await checkDirectory(base, dir); }
+  catch {
+    await dir.close();
+    throw macStorageError("it must be a folder that belongs to you and that only you can open (mode 0700)");
+  }
+  return dir;
+}
+
+// Check the base again just before using a folder that was made in it earlier.
+// False means the base is gone. Old folders in /private/tmp never had one, so
+// their recovery must not depend on the new location at all.
+async function confirmMacBase(folder: string) {
+  if (isLegacyMacFolder(folder)) return true;
+  const dir = await openMacBase(await macBase());
+  await dir?.close();
+  return !!dir;
+}
+
+// Create a fresh folder for one change by this vault.
+async function makeMacFolder(root: string, base: string) {
+  try { return await makeMacDirectory(base + "/" + macFolderPrefix(root) + crypto.randomUUID()); }
+  catch { throw macStorageError("macOS could not create a folder in it. Check its free space and access, and that osascript may run"); }
+}
+
+// Pin the vault, the base and one private folder in it, the given one or else a
+// fresh one. The base is created on first use.
 async function withPinnedMacDirs<T>(
   root: string,
-  directory: () => Promise<string>,
+  folder: string | null,
   action: (ctx: {
     dir: Directory;
     temp: Directory;
@@ -591,61 +735,125 @@ async function withPinnedMacDirs<T>(
   const { promises: disk, constants } = require("fs");
   const pin = (name: string, flags = 0) => disk.open(name, constants.O_DIRECTORY | noFollowAny | flags);
   const physical = await disk.realpath(root);
-  if (!root.startsWith("/") || physical !== root.replace(/\/+$/, "")) throw Error();
+  if (!root.startsWith("/") || physical !== root.replace(/\/+$/, ""))
+    throw new MacFailure("This vault is open through a link or alias. Open its real folder in Obsidian.");
   const dir = await pin(physical);
   try {
     const vault = await dir.stat({ bigint: true });
-    const name = await directory();
-    const tempPhysical = await disk.realpath(name);
-    if (tempPhysical !== name) throw Error();
     // Compare identities too, since an alias can expose the same temp
     // directory under another spelling. Never stage inside the vault.
-    for (let parent = name.slice(0, name.lastIndexOf("/")); ; parent = parent.slice(0, parent.lastIndexOf("/"))) {
-      const ancestor = await pin(parent || "/");
-      try {
-        const stat = await ancestor.stat({ bigint: true });
-        if (stat.dev === vault.dev && stat.ino === vault.ino) throw Error();
-      } finally { await ancestor.close(); }
-      if (!parent) break;
-    }
-    const temp = await pin(name, lock && lock | constants.O_NONBLOCK);
-    try {
-      const stage = await temp.stat({ bigint: true });
-      if (!vault.ino || !stage.ino || vault.dev !== stage.dev || vault.ino === stage.ino) throw Error();
-      const check = async (path: string, expected: typeof vault) => {
-        const current = await pin(path);
+    const checkPlace = async (start: string) => {
+      for (let parent = start; ; parent = parent.slice(0, parent.lastIndexOf("/"))) {
+        const ancestor = await pin(parent || "/");
         try {
-          const stat = await current.stat({ bigint: true });
-          if (!stat.isDirectory() || stat.dev !== expected.dev || stat.ino !== expected.ino) throw Error();
-        } finally { await current.close(); }
-      };
-      const confirm = async () => {
-        await check(name, stage);
-        await checkDirectory(name, temp);
-        await check(physical, vault);
-      };
-      return await action({ dir, temp, vaultPhysical: physical, tempPhysical, confirm });
-    } finally { await temp.close(); }
+          const stat = await ancestor.stat({ bigint: true });
+          if (stat.dev === vault.dev && stat.ino === vault.ino) throw macStorageError("it is inside this vault");
+          if (parent === start && stat.dev !== vault.dev) throw macStorageError("it is on a different volume than this vault");
+        } finally { await ancestor.close(); }
+        if (!parent) break;
+      }
+    };
+    const base = await macBase();
+    if (!folder) {
+      await checkPlace(base.slice(0, base.lastIndexOf("/")));
+      try { await disk.mkdir(base, 0o700); }
+      catch (error) {
+        if ((error as { code?: string })?.code !== "EEXIST") throw macStorageError("it could not be created", error);
+      }
+    }
+    const parent = await openMacBase(base);
+    if (!parent) throw macStorageError("it is missing");
+    try {
+      const name = folder ?? await makeMacFolder(physical, base);
+      const tempPhysical = await disk.realpath(name);
+      if (tempPhysical !== name) throw Error();
+      await checkPlace(base);
+      const temp = await pin(name, lock && lock | constants.O_NONBLOCK);
+      try {
+        const stage = await temp.stat({ bigint: true });
+        if (!vault.ino || !stage.ino || vault.dev !== stage.dev || vault.ino === stage.ino) throw Error();
+        const check = async (path: string, expected: typeof vault) => {
+          const current = await pin(path);
+          try {
+            const stat = await current.stat({ bigint: true });
+            if (!stat.isDirectory() || stat.dev !== expected.dev || stat.ino !== expected.ino) throw Error();
+          } finally { await current.close(); }
+        };
+        const confirm = async () => {
+          await checkDirectory(base, parent);
+          await check(name, stage);
+          await checkDirectory(name, temp);
+          await check(physical, vault);
+        };
+        return await action({ dir, temp, vaultPhysical: physical, tempPhysical, confirm });
+      } finally { await temp.close(); }
+    } finally { await parent.close(); }
   } finally { await dir.close(); }
 }
 
-// Create the private directory for one change and flush it with its parent, so
+// Create the private directory for one change and flush it with its parents, so
 // once its name is journaled a missing directory can only mean it was cleared.
-export async function prepareMac(): Promise<string> {
+export async function prepareMac(root: string): Promise<string> {
   const { promises: disk, constants } = require("fs");
   try {
-    const name = await makeMacDirectory(macDirectoryName());
-    for (const path of [name, name.slice(0, name.lastIndexOf("/"))]) {
-      const dir = await disk.open(path, constants.O_DIRECTORY | noFollowAny);
-      try {
-        if (path === name) await checkDirectory(path, dir);
-        await (dir as unknown as MacFileHandle).sync();
-      } finally { await dir.close(); }
-    }
-    return name;
-  } catch {
-    throw new SyncError("Could not prepare private Mac storage in /private/tmp. Check its free space and access, then retry or use Sync with manual pulls in settings.");
+    return await withPinnedMacDirs(root, null, async ({ temp, tempPhysical: name, confirm }) => {
+      await confirm();
+      await (temp as unknown as MacFileHandle).sync();
+      // Flush the base's own entry every time. The sync that first created it
+      // may have stopped before doing so.
+      for (let path = name, i = 0; i < 2; i++) {
+        path = path.slice(0, path.lastIndexOf("/"));
+        const dir = await disk.open(path, constants.O_DIRECTORY | noFollowAny);
+        try { await (dir as unknown as MacFileHandle).sync(); } finally { await dir.close(); }
+      }
+      return name;
+    });
+  } catch (error) {
+    if (error instanceof SyncError) throw error;
+    throw macStorageError("a new folder in it could not be verified and saved", error);
   }
+}
+
+// The only names a helper gives its files.
+const helperFile = RegExp(`^\\.forge-${uuid}\\.part(\\.(control|pub|held|spare))?$`);
+
+// Remove this vault's settled folders, now that macOS won't. A folder the
+// journal still names stays, and so does another vault's. The helper decides
+// about the rest. After two seconds no further folder is read and no helper
+// starts, so the sync never waits long. Anything left here costs only space.
+export async function tidyMac(root: string, pending?: string) {
+  if (require("process").platform !== "darwin") return;
+  const { promises: disk } = require("fs");
+  const base = await macBase();
+  const dir = await openMacBase(base);
+  if (!dir) return;
+  try {
+    const started = Date.now(), prefix = macFolderPrefix(root);
+    const late = () => Date.now() - started > 2000;
+    let batch: [string, string[]][] = [];
+    const flush = async () => {
+      if (late()) return;
+      const args = ["-l", "JavaScript", "-e", macTidyScript, JSON.stringify(batch)];
+      batch = [];
+      await new Promise<void>(resolve => {
+        const child = require("child_process").spawn("/usr/bin/osascript", args,
+          { env: {}, stdio: ["ignore", "ignore", "ignore", dir.fd], timeout: 5000 });
+        child.once("error", () => resolve());
+        child.once("close", () => resolve());
+      });
+    };
+    for (const entry of await disk.readdir(base, { withFileTypes: true })) {
+      if (late()) return;
+      const { name } = entry, path = base + "/" + name;
+      // Reading a link would list a folder elsewhere.
+      if (!entry.isDirectory() || !name.startsWith(prefix) || !isMacFolder(base, path) || path === pending) continue;
+      const files = await disk.readdir(path).catch(() => null);
+      if (!files?.every(file => helperFile.test(file))) continue;
+      batch.push([name, files]);
+      if (batch.length === 50) await flush();
+    }
+    if (batch.length) await flush();
+  } finally { await dir.close(); }
 }
 
 // Open what a helper displaced, if anything, and verify one regular note by
@@ -673,6 +881,7 @@ async function readHeld(quarantine: string, dir: Directory): Promise<Partial<Mac
   try { rescued = Uint8Array.from(await file.readFile()); }
   finally { await file.close(); }
   return { rescued, releaseQuarantine: async () => {
+    if (!await confirmMacBase(quarantine)) throw Error();
     const held = await open(constants.O_RDWR, ino);
     try {
       await held.file.truncate(0);
@@ -696,11 +905,17 @@ const uninspected = (quarantine: string, path: string) =>
 
 // Inspect an interrupted change. Its helper may have outlived the app and still
 // be about to move the note, so nothing is decided before its lock is gone. No
-// other helper ever uses this directory. Null means the directory was cleared.
+// other helper ever uses this directory. Null means the directory was cleared,
+// which only a base that is gone or still private can show.
 export async function rescueMac(quarantine: string, path: string, expected: Uint8Array | null,
   next: Uint8Array | null): Promise<Partial<MacRescue> | null> {
-  if (!macDirectory.test(quarantine)) throw new SyncError("Invalid private Mac folder in the journal. Preserve device storage for recovery.");
+  if (!await isJournaledMacFolder(quarantine)) throw new SyncError("Invalid private Mac folder in the journal. Preserve device storage for recovery.");
   const { promises: disk, constants } = require("fs");
+  try { if (!await confirmMacBase(quarantine)) return null; }
+  catch (error) {
+    throw error instanceof SyncError
+      ? new SyncError(`${error.message} Keep that folder: an item that was at ${path} may be held in ${quarantine}.`) : error;
+  }
   let dir: Directory;
   try { dir = await disk.open(quarantine, constants.O_DIRECTORY | constants.O_NONBLOCK | exclusiveLock | noFollowAny); }
   catch (error) {
@@ -718,12 +933,12 @@ export async function rescueMac(quarantine: string, path: string, expected: Uint
 export async function publishMac(root: string, path: string, size: number, hash: string,
   transfer: Transfer, prepare: () => Promise<void>) {
   try {
-    await withPinnedMacDirs(root, () => makeMacDirectory(macDirectoryName()), ({ dir, temp, vaultPhysical, tempPhysical, confirm }) =>
-      produce(dir, temp, confirm, path, size, hash, transfer, prepare, vaultPhysical, tempPhysical));
+    await withPinnedMacDirs(root, null, ({ dir, temp, vaultPhysical, tempPhysical, confirm }) =>
+      produce(dir, temp, confirm, path, size, hash, transfer, prepare, vaultPhysical, tempPhysical), exclusiveLock);
   } catch (error) {
     if (error instanceof SyncError && !(error instanceof MacFailure)) throw error;
     const message = error instanceof MacFailure ? error.message : "Mac creation unconfirmed.";
-    const full = message + " Check the destination and same-volume APFS temporary storage. Preserve both versions. Retry or use Sync with manual pulls in settings.";
+    const full = `${message} Check the destination and the private folder ${macPlace}. Preserve both versions. Retry or use Sync with manual pulls in settings.`;
     if (error instanceof MacOccupiedError) throw new MacOccupiedError(full);
     throw new SyncError(full);
   }
@@ -737,8 +952,8 @@ export async function replaceMac(root: string, quarantine: string, path: string,
   next: Uint8Array | null, exclusively: Exclusively): Promise<MacReplaceResult> {
   const verb = next ? "replacement" : "deletion";
   try {
-    if (!validMacPath(path) || !macDirectory.test(quarantine)) throw new MacFailure("Unsupported Mac path.");
-    return await withPinnedMacDirs(root, async () => quarantine, async ({ dir, temp, vaultPhysical, tempPhysical, confirm }) => {
+    if (!validMacPath(path) || !isMacFolder(await macBase(), quarantine)) throw new MacFailure("Unsupported Mac path.");
+    return await withPinnedMacDirs(root, quarantine, async ({ dir, temp, vaultPhysical, tempPhysical, confirm }) => {
       const header = new TextEncoder().encode(JSON.stringify([
         expected.length, bytesToHex(sha256(expected)), next && next.length, next && bytesToHex(sha256(next)),
         encodeURIComponent(path), encodeURIComponent(vaultPhysical), encodeURIComponent(tempPhysical),
@@ -767,6 +982,6 @@ export async function replaceMac(root: string, quarantine: string, path: string,
   } catch (error) {
     if (error instanceof SyncError && !(error instanceof MacFailure)) throw error;
     const message = error instanceof MacFailure ? error.message : `Mac ${verb} unconfirmed.`;
-    throw new SyncError(`${message} Check ${path} and same-volume APFS temporary storage in ${quarantine}. Preserve both versions. Retry or use Sync with manual pulls in settings.`);
+    throw new SyncError(`${message} Check ${path} and the private folder ${quarantine}. Preserve both versions. Retry or use Sync with manual pulls in settings.`);
   }
 }

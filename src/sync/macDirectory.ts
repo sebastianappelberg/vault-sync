@@ -1,7 +1,13 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
+import { SyncError } from "./error";
+
 declare function require(module: "child_process"): {
   execFile(command: string, args: string[], options: { env: object; timeout: number },
     callback: (error: unknown) => void): void;
 };
+declare function require(module: "fs"): { promises: { realpath(path: string): Promise<string> } };
+declare function require(module: "os"): { userInfo(): { homedir: string } };
 
 // Apply the move restriction at birth. Setting an ACL on a directory
 // reopened after mkdtemp could change an unrelated replacement.
@@ -26,8 +32,37 @@ function run(args) {
 }
 `;
 
-export const macDirectory = /^\/private\/tmp\/forge-sync-[0-9a-f-]{36}$/;
-export const macDirectoryName = () => "/private/tmp/forge-sync-" + crypto.randomUUID();
+// macOS may clear /private/tmp, which held these folders before 2026-12-20.
+const legacy = /^\/private\/tmp\/forge-sync-[0-9a-f-]{36}$/;
+// Exactly what crypto.randomUUID makes. Cleanup takes these names for its own.
+export const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+const folder = RegExp(`^forge-sync-[0-9a-f]{16}-${uuid}$`);
+export const macPlace = "~/Library/Application Support/forge-vault-sync";
+
+export function macStorageError(cause: string, error?: unknown) {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return new SyncError(`Can't use the private Mac folder ${macPlace}: ${cause}${typeof code === "string" ? ` (${code})` : ""}. This attempt changed no note. Fix this and retry, or use Sync with manual pulls in settings.`);
+}
+
+/** The physical path of the base folder, which may not exist yet. The home
+ * folder comes from the account record, not from the environment. */
+export async function macBase() {
+  try {
+    const { homedir } = require("os").userInfo();
+    if (!homedir.startsWith("/")) throw Error();
+    return await require("fs").promises.realpath(homedir + "/Library/Application Support") + "/forge-vault-sync";
+  } catch (error) { throw macStorageError("your Library folder could not be found", error); }
+}
+
+/** Names carry a hash of the vault's path. Vaults share the base, and each
+ * cleans up only after itself because it cannot see another one's journal. */
+export const macFolderPrefix = (root: string) =>
+  "forge-sync-" + bytesToHex(sha256(utf8ToBytes(root.replace(/\/+$/, "")))).slice(0, 16) + "-";
+export const isMacFolder = (base: string, path: string) =>
+  path.startsWith(base + "/") && folder.test(path.slice(base.length + 1));
+export const isLegacyMacFolder = (path: string) => legacy.test(path);
+/** Every place a journal may name. Nothing else there may be opened. */
+export const isJournaledMacFolder = async (path: string) => isLegacyMacFolder(path) || isMacFolder(await macBase(), path);
 
 export async function makeMacDirectory(name: string) {
   await new Promise<void>((resolve, reject) => {

@@ -1,13 +1,12 @@
 import childProcess, { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import nodeFs, { constants as c } from "node:fs";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { vi } from "vitest";
 import type { Vault } from "obsidian";
 import * as macDirectory from "../src/sync/macDirectory";
-import type { publishMac } from "../src/sync/mac";
 import { Notes } from "../src/sync/vault";
-import { darwin, type Spawned } from "./macDarwin";
+import { darwin, disown, isProtected, protect, type Spawned } from "./macDarwin";
 
 export { crash } from "./macDarwin";
 
@@ -24,6 +23,9 @@ export async function macHost() {
   const root = base + "/vault", outside = base + "/outside";
   await disk.mkdir(root, { mode: 0o700 });
   await disk.mkdir(outside);
+  const home = base + "/home", library = home + "/Library/Application Support";
+  await disk.mkdir(library, { recursive: true });
+  vi.spyOn(os, "userInfo").mockImplementation((() => ({ homedir: home })) as never);
   const real = (path: string) => !native && /^\/private(\/|$)/.test(path) ? base + path : path;
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   const folders: string[] = [];
@@ -32,6 +34,7 @@ export async function macHost() {
     folders.push(name);
     if (native) return make(name);
     await disk.mkdir(real(name), { mode: 0o700 });
+    protect(base, real(name));
     return name;
   });
   const spawnSync = childProcess.spawnSync;
@@ -69,7 +72,7 @@ export async function macHost() {
   let survivor: ChildProcess | undefined, outlive = false;
   // Start the helper, return as it pauses and leave it running, as when the app
   // dies there. The caller closes its own descriptors, as process exit would.
-  const abandon = (command: string, args: string[], { stdio, input }: Spawned) => {
+  const abandon = (command: string, args: string[], { stdio, input }: Spawned & { input: Uint8Array }) => {
     nodeFs.writeFileSync(base + "/input", input);
     const fd = nodeFs.openSync(base + "/input", "r");
     survivor = spawn(command, args, { env: {}, stdio: [fd, "ignore", "ignore", ...stdio.slice(3)] });
@@ -80,8 +83,7 @@ export async function macHost() {
     }
     return { status: null, stderr: null };
   };
-  const helper = vi.spyOn(childProcess, "spawnSync").mockImplementation(((command: string, args: string[], options: Spawned) => {
-    let script = args[3]!;
+  const inject = (script: string) => {
     for (const [phase, shell] of Object.entries(races)) {
       const at = `phase("${phase}");`;
       if (script.split(at).length !== 2) throw Error("Ambiguous phase " + phase);
@@ -90,13 +92,28 @@ export async function macHost() {
         check($.system(${JSON.stringify(shell)}) === 0);`);
     }
     races = {};
+    return script;
+  };
+  const shim = (mode: string, script: string, args: string[]) => ["--experimental-strip-types", "--no-warnings",
+    fileURLToPath(new URL("macDarwin.ts", import.meta.url)), mode, base, script, ...args];
+  const helper = vi.spyOn(childProcess, "spawnSync").mockImplementation(((command: string, args: string[], options: Spawned & { input: Uint8Array }) => {
+    const script = inject(args[3]!);
     const changed = [...args.slice(0, 3), script, ...args.slice(4)];
     if (outlive) {
       outlive = false;
       return native ? abandon(command, changed, options) : abandon(process.execPath,
-        ["--experimental-strip-types", fileURLToPath(new URL("macDarwin.ts", import.meta.url)), "outlive", base, script, ...changed.slice(4)], options);
+        shim("outlive", script, changed.slice(4)), options);
     }
     return native ? spawnSync(command, changed, options as never) : darwin(base, script, changed.slice(4), options);
+  }) as never);
+
+  // Creation and cleanup talk to a separate process.
+  const launch = childProcess.spawn;
+  const launched = vi.spyOn(childProcess, "spawn").mockImplementation(((command: string, args: string[], options: object) => {
+    if (command !== "/usr/bin/osascript") return launch(command, args, options);
+    const script = inject(args[3]!);
+    return native ? launch(command, [...args.slice(0, 3), script, ...args.slice(4)], options)
+      : launch(process.execPath, shim("serve", script, args.slice(4)), options);
   }) as never);
 
   // Like Obsidian, run one file operation at a time.
@@ -127,19 +144,8 @@ export async function macHost() {
     }),
   };
   const host = { configDir: ".obsidian", getAllLoadedFiles: () => [], adapter };
-  // Creation has its own helper and tests.
-  class Simulated extends Notes {
-    protected override get producer(): typeof publishMac {
-      return async (_, path, _size, _hash, transfer, prepare) => {
-        const chunks: Uint8Array[] = [];
-        await transfer(async chunk => { chunks.push(new Uint8Array(chunk)); });
-        await prepare();
-        await disk.writeFile(root + "/" + path, Buffer.concat(chunks), { flag: "wx" });
-      };
-    }
-  }
   return {
-    /** As macOS may do to /private/tmp at restart. Native protections deny deletion. */
+    /** As the owner may do, or macOS to an old /private/tmp folder. Native protections deny deletion. */
     async clear(folder: string) {
       if (native) execFileSync("/bin/chmod", ["-R", "-N", folder]);
       await disk.rm(real(folder), { recursive: true });
@@ -150,8 +156,8 @@ export async function macHost() {
       if (native && files.length) execFileSync("/bin/chmod", ["-N", ...files]);
       for (const file of files) await disk.rm(file);
     },
-    root, outside, helper, folders, queue,
-    vault: new (native ? Notes : Simulated)(host as unknown as Vault, disk as never, "darwin"),
+    root, outside, home, library, helper, launched, folders, queue,
+    vault: new Notes(host as unknown as Vault, disk as never, "darwin"),
     race(next: Record<string, string>) { races = next; },
     /** Act once, just before Obsidian's next read inside process. */
     beforeRead(act: () => void) { intrusion = act; },
@@ -166,10 +172,21 @@ export async function macHost() {
         await exited;
       };
     },
+    /** Whether this private item still denies its own deletion. */
+    guarded: (path: string) => native
+      ? execFileSync("/bin/ls", ["-lde", path], { encoding: "utf8" }).includes("deny delete")
+      : isProtected(base, real(path)),
+    /** Deny an item's deletion, as a helper does for its stage. */
+    guard(path: string) {
+      if (native) execFileSync("/bin/chmod", ["+a", "everyone deny delete", path]);
+      else protect(base, real(path));
+    },
+    /** Make an item look like another user's. Linux only. */
+    disown: (path: string) => disown(base, real(path)),
     /** Every private file that still has bytes. */
     async held() {
       const files: Record<string, string> = {};
-      for (const folder of folders) for (const name of await disk.readdir(folder)) {
+      for (const folder of folders) for (const name of await disk.readdir(folder).catch(() => [])) {
         const path = real(folder + "/" + name);
         const stat = nodeFs.lstatSync(path);
         if (!stat.isFile()) files[name.replace(/.*\.part/, "")] = "folder";
@@ -183,7 +200,10 @@ export async function macHost() {
       survivor?.kill("SIGKILL");
       vi.restoreAllMocks();
       Object.defineProperty(process, "platform", platform);
-      await disk.rm(base, { recursive: true, force: true });
+      for (const path of [base, ...folders.filter(name => name.startsWith("/private/tmp/")).map(real)]) try {
+        if (native) execFileSync("/bin/chmod", ["-R", "-N", path], { stdio: "ignore" });
+        await disk.rm(path, { recursive: true, force: true });
+      } catch (error) { if (!native) throw error; /* else leave it in /private/tmp */ }
     },
   };
 }

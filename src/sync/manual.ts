@@ -62,9 +62,13 @@ export class Manual {
         onLoss: path => report({ status: "retry", conflicts: [], losses: [path], skipped: [], approvals: [] }),
       });
       report(result);
-      if (result.status === "synced" && library && library.selection.mode !== "none") {
-        const assets = new Assets(this.http, git.name, key, () => git.identity(), library.progress);
-        await syncLibrary(git, assets, await store.load(), next => store.save(next), device, library, target);
+      try {
+        if (result.status === "synced" && library && library.selection.mode !== "none") {
+          const assets = new Assets(this.http, git.name, key, () => git.identity(), library.progress);
+          await syncLibrary(git, assets, await store.load(), next => store.save(next), device, library, target);
+        }
+      } finally {
+        if (result.status !== "approval") await vault.tidy?.(() => store.load());
       }
       if (result.status !== "approval") return;
       if (!await approve(target.name, result.approvals)) return;

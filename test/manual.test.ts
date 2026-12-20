@@ -2903,6 +2903,7 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
 
     let replacerCalls = 0;
     const late = new Map<string, Uint8Array>();
+    const tidied: State["pending"][] = [];
     const events: string[] = [];
     const qFiles: string[] = [];
 
@@ -2930,6 +2931,7 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
         };
       }
       override async quarantine() { return "private"; }
+      override async tidy(load: () => Promise<State>) { tidied.push((await load()).pending); }
       protected override get macReplacer() {
         return async (_r: string, _q: string, path: string, _expected: Uint8Array,
           next: Uint8Array | null): Promise<MacReplaceResult> => {
@@ -2990,6 +2992,8 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
     // 1. Initial pull.
     expect((await run()).status).toBe("synced");
     expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(bin1);
+    // Leftovers go once per finished sync, with the journal to say what to keep.
+    expect(tidied).toEqual([undefined]);
 
     // 2. Updates (text, binary, BOM, zero-byte), 3-way merge, conflict copy, deletions, empty folder removal.
     await s.put("README.md", "remote updated");
@@ -3005,7 +3009,10 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
     await putBytes(s, "old-root.md", null);
 
     const bulkApprovals: Approval[] = [];
+    expect((await run()).status).toBe("approval");
+    expect(tidied).toHaveLength(1);
     expect((await run(true, bulkApprovals)).status).toBe("synced");
+    expect(tidied).toEqual([undefined, undefined]);
     expect(bulkApprovals.every(a => a.direction !== "rollback")).toBe(true);
     expect(await fs.readFile(join(root, "README.md"), "utf8")).toBe("remote updated");
     expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(bin2);
