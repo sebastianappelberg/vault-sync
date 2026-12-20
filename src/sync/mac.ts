@@ -1,5 +1,4 @@
-import { isJournaledMacFolder, isLegacyMacFolder, isMacFolder, macBase, macFolderPrefix, macPlace, macStorageError, makeMacDirectory, uuid } from "./macDirectory";
-import { checkDirectory } from "../diagnostics/macProbe";
+import { checkDirectory, isJournaledMacFolder, isLegacyMacFolder, isMacFolder, macBase, macFolderPrefix, macPlace, macStorageError, makeMacDirectory, uuid } from "./macDirectory";
 import { sendVerified, type Child, type Transfer } from "./publication";
 import { SyncError } from "./error";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -75,7 +74,7 @@ export function createStderrPhaseTracker(onPhase: (phase: string) => void) {
 // the original descriptor. fd 3 is the vault root, fd 4 the private directory.
 const macLibrary = String.raw`
 var errno, plain, acl, pathBuf, attrs, result, buf, ctx, digest;
-var stage, synced, dest, parts, vaultPhysical, tempPhysical;
+var stage, dest, parts, vaultPhysical, tempPhysical;
 var fd = -1, clone = -1, slot = null, openedDirs = [], block = 65536;
 function phase(label) { console.log("forge-" + label); }
 function check(ok) { if (!ok) throw Error("Mac helper stopped"); }
@@ -114,7 +113,7 @@ function checkACL(handle, wanted) {
 }
 // The synthetic diagnostic uses one disposable directory for both roles.
 // Normal sync requires a private parent that cannot itself be renamed.
-function checkTemp() { if (synced) checkACL(4, deny("delete")); }
+function checkTemp() { checkACL(4, deny("delete")); }
 
 // Bind the native calls, read the header and verify both pinned directories.
 // The header's last three fields are always the note, vault and private paths.
@@ -163,8 +162,7 @@ function start(args, fields) {
   vaultPhysical = decodeURIComponent(meta[fields - 2]);
   tempPhysical = decodeURIComponent(meta[fields - 1]);
   stage = args[0];
-  synced = args[1] === "sync";
-  check(synced || args[1] === "trial");
+  check(args[1] === "sync");
   check(/^\.forge-[a-f0-9-]+\.part$/.test(stage));
   checkPhysical(vaultPhysical);
   checkPhysical(tempPhysical);
@@ -240,7 +238,7 @@ function matches(handle, size, expected) {
 function openStage() {
   acl = deny("write,append,delete");
   var sec = $.filesec_init(), address = Ref("void **");
-  // Same aligned mode_t storage and independent readback as probe 0.3.4.
+  // Use aligned mode_t storage and verify the mode independently.
   var mode = $.calloc(2, 1), actual = $.calloc(2, 1);
   check(sec && mode && actual);
   mode[0] = 128;
@@ -649,7 +647,7 @@ export async function produce(dir: Directory, temp: Directory, confirm: () => Pr
     size, hash, encodeURIComponent(path), encodeURIComponent(vaultPhysical), encodeURIComponent(tempPhysical),
   ]) + "\n");
   const args = ["-l", "JavaScript", "-e", macProducerScript,
-    ".forge-" + crypto.randomUUID() + ".part", dir === temp ? "trial" : "sync"];
+    ".forge-" + crypto.randomUUID() + ".part", "sync"];
   const child = require("child_process").spawn("/usr/bin/osascript", args,
     { env: {}, stdio: ["pipe", "pipe", "pipe", dir.fd, temp.fd], timeout: 600000 });
   let phase = "launch";

@@ -6,8 +6,23 @@ declare function require(module: "child_process"): {
   execFile(command: string, args: string[], options: { env: object; timeout: number },
     callback: (error: unknown) => void): void;
 };
-declare function require(module: "fs"): { promises: { realpath(path: string): Promise<string> } };
+interface DirectoryStat {
+  dev: bigint; ino: bigint; nlink: bigint; mode: bigint; uid: bigint; isDirectory(): boolean;
+}
+declare function require(module: "process"): { getuid(): number };
+declare function require(module: "fs"): { promises: {
+  realpath(path: string): Promise<string>;
+  lstat(path: string, options: { bigint: true }): Promise<DirectoryStat>;
+} };
 declare function require(module: "os"): { userInfo(): { homedir: string } };
+
+export async function checkDirectory(root: string, dir: { stat(options: { bigint: true }): Promise<DirectoryStat> }) {
+  const pinned = await dir.stat({ bigint: true });
+  const named = await require("fs").promises.lstat(root, { bigint: true });
+  if (!named.isDirectory() || named.dev !== pinned.dev || named.ino !== pinned.ino ||
+      pinned.uid !== BigInt(require("process").getuid()) || (pinned.mode & 0o7777n) !== 0o700n)
+    throw Error("Unexpected temporary directory");
+}
 
 // Apply the move restriction at birth. Setting an ACL on a directory
 // reopened after mkdtemp could change an unrelated replacement.

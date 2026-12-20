@@ -1,4 +1,6 @@
-// Fixed JXA in the BRAT bundle. No vault paths, preferences or secrets.
+import { checkDirectory } from "../src/sync/macDirectory";
+
+// Standalone JXA for native filesystem tests. No vault paths, preferences or secrets.
 // fd 3 pins the disposable directory. Never unlink anything, reopen a name
 // for truncation, or write through a descriptor obtained without O_EXCL.
 export const macProbeScript = String.raw`
@@ -674,16 +676,6 @@ export async function inspectProbe(root: string, options?: { cloneFlags?: CloneF
     }
   }
   return "PASS · Ordinary write, append and read/write opens blocked. Move, substitution, occupied target, bytes, independent clone, editable mode 0600, clone flags, F_GETPATH spelling, deny:delete stage truncate and renameatx_np checked.";
-}
-
-// Check the printed path against the open directory before and after inspection.
-// All creation and writes in the child stay relative to the passed descriptor.
-export async function checkDirectory(root: string, dir: Pick<File, "stat">) {
-  const pinned = await dir.stat({ bigint: true });
-  const named = await require("fs").promises.lstat(root, { bigint: true });
-  if (!named.isDirectory() || named.dev !== pinned.dev || named.ino !== pinned.ino ||
-      pinned.uid !== BigInt(require("process").getuid()) || (pinned.mode & 0o7777n) !== 0o700n)
-    throw Error("Unexpected temporary directory");
 }
 
 export async function runMacProbe() {

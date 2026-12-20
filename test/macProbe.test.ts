@@ -5,7 +5,8 @@ import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
-import { checkDirectory, inspectProbe, measureSources, macProbeScript, parseProbe, runMacProbe } from "../src/diagnostics/macProbe";
+import { checkDirectory } from "../src/sync/macDirectory";
+import { inspectProbe, measureSources, macProbeScript, parseProbe, runMacProbe } from "./macProbe";
 
 interface DarwinFilesec {
   mode?: number;

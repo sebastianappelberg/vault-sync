@@ -1,9 +1,9 @@
-import { checkDirectory } from "../diagnostics/macProbe";
-import type { Transfer } from "./publication";
-import { Notes } from "./vault";
-import { SyncError } from "./error";
+import { checkDirectory, macBase, makeMacDirectory } from "../src/sync/macDirectory";
+import type { Transfer } from "../src/sync/publication";
+import { Notes } from "../src/sync/vault";
+import { SyncError } from "../src/sync/error";
 import type { Vault } from "obsidian";
-import { produce } from "./mac";
+import { produce } from "../src/sync/mac";
 
 declare function require(module: "process"): { platform: string };
 type Directory = Parameters<typeof checkDirectory>[1] & { fd: number; close(): Promise<void> };
@@ -22,14 +22,21 @@ export async function disposableMacVault(parent: string) {
   const root = await disk.realpath(await disk.mkdtemp(parent + "/forge-trial-"));
   // Pin once for the entire trial. A new directory at the printed name
   // must never become the destination of the next file.
+  const staging = await macBase() + "-trial-" + crypto.randomUUID();
   const dir = await disk.open(root, constants.O_DIRECTORY | 0x20000000); // O_NOFOLLOW_ANY
+  // Keep the protected stage separate, under the test home from setup.ts.
+  let temp: Directory;
   class Trial extends Notes {
+    readonly staging = staging;
     protected override get producer() {
       return (_root: string, path: string, size: number, hash: string, transfer: Transfer, prepare: () => Promise<void>) =>
-        produce(dir, dir, () => checkDirectory(root, dir), path, size, hash, transfer, prepare, root, root);
+        produce(dir, temp, async () => {
+          await checkDirectory(root, dir);
+          await checkDirectory(staging, temp);
+        }, path, size, hash, transfer, prepare, root, staging);
     }
     confirmRoot() { return checkDirectory(root, dir); }
-    close() { return dir.close(); }
+    async close() { await Promise.all([dir.close(), temp.close()]); }
   }
   const host = { configDir: ".obsidian", getAllLoadedFiles: () => [], adapter: {
     getFullPath: () => root,
@@ -52,7 +59,10 @@ export async function disposableMacVault(parent: string) {
     await checkDirectory(root, dir);
     if ((await disk.readdir(root)).length) throw new SyncError("Expected an empty trial directory.");
     await checkDirectory(root, dir);
-    return new Trial(host as unknown as Vault, disk, "darwin");
+    const vault = new Trial(host as unknown as Vault, disk, "darwin");
+    await makeMacDirectory(staging);
+    temp = await disk.open(staging, constants.O_DIRECTORY | 0x20000000);
+    return vault;
   } catch (error) {
     await dir.close();
     throw error;
@@ -81,7 +91,7 @@ export function syntheticTransfer(seed: number): Transfer {
 // The test journal callback simulates the durable boundary without touching
 // the owner's IndexedDB. No probe result is persisted as a capability.
 export async function runMacTrial() {
-  const vault = await disposableMacVault("/private/tmp");
+  const vault = await disposableMacVault(process.env.FORGE_TRIAL_PARENT ?? "/private/tmp");
   let phase = "note";
   try {
     const note = new TextEncoder().encode("Disposable note\r\nα\n");

@@ -14,12 +14,6 @@
   white-space: pre-line;
 }
 
-.forge-vault-sync-probe {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-
 .forge-mobile-sync {
   position: fixed;
   right: 8px;

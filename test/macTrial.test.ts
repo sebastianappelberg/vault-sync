@@ -15,7 +15,7 @@ import {
   publishMac,
   validMacPath,
 } from "../src/sync/mac";
-import { disposableMacVault, runMacTrial, syntheticTransfer, trialBooks, trialSize } from "../src/sync/macTrial";
+import { disposableMacVault, runMacTrial, syntheticTransfer, trialBooks, trialSize } from "./macTrial";
 import { digest } from "../src/library/assets";
 
 const data = Uint8Array.from({ length: 131073 }, (_, i) => i % 256);
@@ -453,11 +453,11 @@ test.skipIf(process.platform !== "darwin")("native disposable journal abort, ret
       vault.publishBook(name, data.length, digest(data), append => append(data.buffer), prepare);
     await expect(put("Book.pdf", async () => { throw Error("stop"); })).rejects.toThrow("stop");
     expect(await vault.absent("Book.pdf")).toBe(true);
-    const before = new Set(await fs.readdir(vault.root));
+    const before = new Set(await fs.readdir(vault.staging));
     let stageFile = "";
     await put("Book.pdf", async () => {
-      const name = (await fs.readdir(vault.root)).find(n => n.endsWith(".part") && !before.has(n))!;
-      stageFile = join(vault.root, name);
+      const name = (await fs.readdir(vault.staging)).find(n => n.endsWith(".part") && !before.has(n))!;
+      stageFile = join(vault.staging, name);
       await expect(fs.rename(stageFile, join(vault.root, "moved"))).rejects.toMatchObject({
         code: expect.stringMatching(/^(EACCES|EPERM)$/),
       });
@@ -485,11 +485,11 @@ test.skipIf(process.platform !== "darwin")("native Mac nested creation, zero-byt
     expect((await fs.stat(join(vault.root, "Dir/Sub/Empty.md"))).size).toBe(0);
 
     // Nested PDF publication reclaims stage bytes to 0.
-    const before = new Set(await fs.readdir(vault.root));
+    const before = new Set(await fs.readdir(vault.staging));
     await vault.publishBook("Books/Nested.pdf", data.length, digest(data), append => append(data.buffer), async () => {});
     expect((await fs.readFile(join(vault.root, "Books/Nested.pdf"))).equals(data)).toBe(true);
-    const stageName = (await fs.readdir(vault.root)).find(n => n.endsWith(".part") && !n.endsWith(".control") && !n.endsWith(".pub") && !before.has(n));
-    if (stageName) expect((await fs.stat(join(vault.root, stageName))).size).toBe(0);
+    const stageName = (await fs.readdir(vault.staging)).find(n => n.endsWith(".part") && !n.endsWith(".control") && !n.endsWith(".pub") && !before.has(n));
+    if (stageName) expect((await fs.stat(join(vault.staging, stageName))).size).toBe(0);
 
     // Occupied destination returns false from Notes.replace (CAS rescan).
     expect(await vault.replace("Dir/Sub/Note.md", null, Buffer.from("overwrite"))).toBe(false);
