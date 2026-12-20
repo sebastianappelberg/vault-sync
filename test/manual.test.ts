@@ -22,6 +22,7 @@ import {
   rmdirScript as winRmdirScript,
   script as winPublishScript,
 } from "../src/sync/windows";
+import { AndroidHost } from "./androidHost";
 import { respond } from "./fakeHttp";
 
 import { Chunks } from "../src/library/chunks";
@@ -198,7 +199,7 @@ test("offline and lost publish followed by revert recover through compare", asyn
   expect(s.pushes).toBe(1);
 });
 
-test("approval is explicit, local removal stays pending without changing the note", async () => {
+test("approval is explicit before notes are deleted on GitHub", async () => {
   const s = await server(), a = await device(s);
   for (let i = 0; i < 5; i++) a.files.set(i + ".md", bytes(String(i)));
   await a.run();
@@ -208,10 +209,51 @@ test("approval is explicit, local removal stays pending without changing the not
   expect(s.read("1.md")).toBe("1");
   await a.run(true);
   expect(s.read("1.md")).toBe("");
-  await s.put("README.md", null);
-  await expect(a.run()).rejects.toThrow("Pending local removal");
-  expect(decode(a.files.get("README.md"))).toBe("initial");
-  expect((await new Journal(connection(a.app)!).load()).pending).toBeUndefined();
+});
+
+test("Android receives deletions from GitHub, keeps a late edit and reopens cleanly", async () => {
+  const s = await server(), a = await device(s), host = new AndroidHost();
+  await s.put("Keep.md", "keep");
+  await s.put("Gone.md", "gone");
+  let outcome!: Outcome;
+  const lines: string[] = [], asked: Approval[] = [];
+  const run = async () => {
+    await a.manual.run(host.open(), "fake", "Tablet", o => { outcome = o; lines.push(...o.conflicts.map(c => c.copy)); },
+      async (_, changes) => { asked.push(...changes); return true; });
+    return outcome.status;
+  };
+  const load = () => new Journal(connection(a.app)!).load();
+  expect(await run()).toBe("synced");
+  expect(host.visible()).toEqual(["Gone.md", "Keep.md", "README.md"]);
+
+  // A plain deletion needs no prompt, makes no commit and leaves no note behind.
+  await s.put("Gone.md", null);
+  const pushes = s.pushes;
+  expect(await run()).toBe("synced");
+  expect(host.visible()).toEqual(["Keep.md", "README.md"]);
+  expect([host.held().length, asked, lines, s.pushes]).toEqual([1, [], [], pushes]);
+  const state = await load();
+  expect(state.pending).toBeUndefined();
+  expect(state.backups).toContainEqual(expect.objectContaining({ path: "Gone.md", bytes: bytes("gone") }));
+  expect(state.tracked.some(t => t.path.startsWith("."))).toBe(false);
+
+  // An edit just before the move comes back as a conflict copy on both sides.
+  await s.put("Keep.md", null);
+  host.hook = (when, op, path) => { if (when === "before" && op === "rename" && path === "Keep.md") host.put(path, "typed"); };
+  expect(await run()).toBe("synced");
+  const copy = host.visible().find(path => path.includes("(conflict"))!;
+  expect(lines).toContain(copy);
+  expect([host.text(copy), s.read(copy), host.text("Keep.md"), s.read("Keep.md")]).toEqual(["typed", "typed", undefined, ""]);
+  // Obsidian restarted for this sync, so only the note it deleted is held.
+  expect(host.held().map(path => host.text(path))).toEqual(["typed"]);
+
+  // A note deleted here goes to GitHub, and one restored there comes back.
+  host.hook = null;
+  host.drop(copy);
+  await s.put("Gone.md", "again");
+  expect(await run()).toBe("synced");
+  expect(s.read(copy)).toBe("");
+  expect(host.text("Gone.md")).toBe("again");
 });
 
 test("strict structured journal, failed intent and isolated reconnect", async () => {

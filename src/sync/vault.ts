@@ -1,9 +1,10 @@
 import { MacOccupiedError, noFollowAny, prepareMac, publishMac, replaceMac, rescueMac, tidyMac, validMacPath } from "./mac";
+import { deleteAndroid, prepareAndroid, reclaimAndroid, rescueAndroid, type AndroidVault } from "./android";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Vault as Host } from "obsidian";
-import type { LocalAction, LocalEntry, ReplaceOutcome, State, Tracked, Vault } from "../engine";
+import type { Held, LocalAction, LocalEntry, ReplaceOutcome, Rescue, State, Tracked, Vault } from "../engine";
 import { blobSha, same } from "../engine/content";
 import { note, parents } from "../engine/paths";
 import { deleteWindows, publishWindows, removeEmptyFolderWindows, replaceWindows, windowsPath } from "./windows";
@@ -20,7 +21,7 @@ declare function require(module: "child_process"): {
 declare function require(module: "fs"): { constants: { O_RDONLY: number; O_WRONLY: number; O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number; O_NONBLOCK?: number } };
 declare function require(module: "process"): { platform: string };
 
-type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "configDir">;
+type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "configDir" | "on" | "offref">;
 interface Identity { dev: bigint; ino: bigint; isFile(): boolean; isFIFO(): boolean; isSymbolicLink(): boolean; nlink: bigint }
 interface Disk {
   open(path: string, flags: string | number, mode?: number): Promise<{
@@ -329,12 +330,43 @@ export class Notes implements Vault {
     return this.canWindowsReplace(path) || this.canMacReplace(path);
   }
 
-  async quarantine({ path, expected }: LocalAction) {
+  // Notes whose move Android refused this sync. They wait for the owner.
+  private refused = new Set<string>();
+
+  private canAndroidDelete(path: string) {
+    return !this.disk && this.platform === "android" && safe(path) && note(path, this) && !this.refused.has(path);
+  }
+
+  private get android(): AndroidVault {
+    return {
+      adapter: this.host.adapter,
+      absent: path => this.absent(path),
+      unchanged: (path, expected) => this.unchanged(path, expected),
+      indexed: path => this.host.getAllLoadedFiles().some(f => this.pathKey(f.path) === this.pathKey(path)),
+      watchSpelling: path => {
+        const names = [...parents(path), path], keys = new Set(names.map(p => this.pathKey(p)));
+        let changed = false;
+        const ref = this.host.on("rename", ({ path: now }) => {
+          if (keys.has(this.pathKey(now)) && !names.includes(now)) changed = true;
+        });
+        return { changed: () => changed, stop: () => this.host.offref(ref) };
+      },
+    };
+  }
+
+  async quarantine({ path, expected, bytes }: LocalAction) {
+    if (expected && !bytes && this.canAndroidDelete(path)) return prepareAndroid(this.android);
     return expected && this.canMacReplace(path) ? prepareMac(this.root) : undefined;
   }
 
-  rescue(quarantine: string, { path, expected, bytes }: LocalAction) {
+  rescue(quarantine: string, { path, expected, bytes }: LocalAction): Promise<Partial<Rescue> | null> {
+    if (!this.disk) return rescueAndroid(this.android, quarantine, path, expected);
     return rescueMac(quarantine, path, expected, bytes);
+  }
+
+  async reclaim(item: Held) {
+    if (this.disk) throw new SyncError("Invalid held note in the journal. Preserve device storage for recovery.");
+    return reclaimAndroid(this.android, item);
   }
 
   async tidy(load: () => Promise<State>) {
@@ -398,7 +430,7 @@ export class Notes implements Vault {
     }
   }
 
-  private async macPrecheck(path: string, expected: Uint8Array): Promise<boolean> {
+  private async unchanged(path: string, expected: Uint8Array): Promise<boolean> {
     let dir = "";
     for (const part of [...parents(path), path]) {
       let items: Item[];
@@ -424,7 +456,7 @@ export class Notes implements Vault {
       if (!stat || stat.type !== "file" || stat.size !== expected.length) return false;
     }
     try {
-      return await this.withFile(path, async file => same(new Uint8Array(await file.readFile()), expected));
+      return same(await this.read(path), expected);
     } catch (error) {
       const code = (error as { code?: string })?.code;
       if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return false;
@@ -728,7 +760,7 @@ export class Notes implements Vault {
   preflight(actions: LocalAction[]) {
     const canRemove = (a: LocalAction) => a.kind === "removeEmptyFolder"
       ? this.canRemoveEmptyFolder(a.path)
-      : !!a.expected && this.canAutoReplace(a.path);
+      : !!a.expected && (this.canAutoReplace(a.path) || this.canAndroidDelete(a.path));
     const pendingRemovals = () => actions.filter(a => !a.bytes && !canRemove(a)).map(a => a.path);
     for (const { kind, path, expected, bytes } of actions) {
       if (kind === "removeEmptyFolder") {
@@ -740,7 +772,7 @@ export class Notes implements Vault {
       }
       if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
       if (!bytes) {
-        if (expected && this.canAutoReplace(path)) continue;
+        if (expected && (this.canAutoReplace(path) || this.canAndroidDelete(path))) continue;
         throw new SyncError("Pending local removal of " + pendingRemovals().join(", ") +
           ". Back up and review these paths against GitHub. Move them outside the vault manually or edit notes to keep them. Run Sync now again.");
       }
@@ -782,11 +814,18 @@ export class Notes implements Vault {
     if (expected && this.canMacReplace(path)) {
       // Only a journaled location may receive the displaced note.
       if (!quarantine) throw incomplete();
-      if (!await this.macPrecheck(path, expected)) return false;
+      if (!await this.unchanged(path, expected)) return false;
       const result = await this.macReplacer!(this.root, quarantine, path, expected, next,
         commit => this.exclusively(path, commit));
       if (result.landed && !(next ? same(await this.read(path), next) : await this.absent(path))) throw incomplete();
       return result.landed && result;
+    }
+    if (expected && !next && this.canAndroidDelete(path)) {
+      if (!quarantine) throw incomplete();
+      const result = await deleteAndroid(this.android, quarantine, path, expected);
+      if (result !== "refused") return result;
+      this.refused.add(path);
+      return false;
     }
     if (!next) {
       if (!expected || !this.canAutoReplace(path)) throw incomplete();

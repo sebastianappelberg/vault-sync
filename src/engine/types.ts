@@ -8,8 +8,12 @@ export type RemoteEntry =
   | { path: string; kind: "symlink" | "submodule" | "folder" };
 export interface Tree { head: SHA; entries: RemoteEntry[] }
 export interface Change { path: string; bytes: Uint8Array | null }
-/** An edit displaced from the path. Release it only once saved durably. */
-export interface Rescue { rescued: Uint8Array; releaseQuarantine?(): Promise<void> }
+/** An edit displaced from the path. Release it only once saved durably. Held is
+ * what the quarantine holds where nothing stops a writer that still has it open.
+ * The journal then tracks it until reclaim, instead of releasing it. */
+export interface Rescue { rescued: Uint8Array; releaseQuarantine?(): Promise<void>; held?: Uint8Array }
+/** A settled quarantine that may still receive a save, and its last known bytes. */
+export interface Held { place: string; path: string; sha: SHA }
 export type ReplaceOutcome = boolean | { landed: true } & Partial<Rescue>;
 export interface Vault {
   /** Keep an independent durable copy until publication on buffered filesystems. */
@@ -37,6 +41,11 @@ export interface Vault {
    * holds nothing. Null if the place is gone, so whatever it held is unknown.
    * Throw while it holds anything but a note, keeping the intent. */
   rescue?(quarantine: string, action: LocalAction): Promise<Partial<Rescue> | null>;
+  /** Return bytes that differ from the recorded ones, leaving them held. Otherwise
+   * true once nothing is held and no writer can have it open or make it again,
+   * removing it only then. False to ask again next time, even if it is missing.
+   * Throw if it cannot be checked. */
+  reclaim?(held: Held): Promise<Uint8Array | boolean>;
   /** Remove places this vault has finished with, never one the saved intent
    * names. Briefly, after a sync, and never throws. */
   tidy?(load: () => Promise<State>): Promise<void>;
@@ -93,6 +102,8 @@ export interface State {
   backups?: Backup[];
   /** An unreported copy may not exist yet. Absent means its report was queued. */
   retained?: (Conflict & { bytes: Uint8Array; sha: SHA; unreported?: true })[];
+  /** Deleted notes not yet reclaimed. Their edits are still looked for. */
+  held?: Held[];
   pending?: Pending;
   /** Check ancestry for a superseded mixed push, but never retry it. */
   watch?: Publication;

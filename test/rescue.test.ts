@@ -1,45 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { reconcile, type Approval, type Conflict, type State } from "../src/engine";
+import type { State } from "../src/engine";
+import { Crashes, stop } from "./crashes";
 import { bytes, file, Fixture, options } from "./engineFixture";
 
 const text = (value: Uint8Array) => new TextDecoder().decode(value);
-const stop = new Error("stopped");
 
 // A device whose replace moves the note aside, as the Mac helper does. The
 // vault, the journal, GitHub and the quarantine outlive each run. Nothing else
 // does, so a stop anywhere is a crash.
-class Device {
+class Device extends Crashes {
   f = new Fixture();
   places = new Map<string, Uint8Array | null>();
   released: string[] = [];
   lookups = 0;
-  reported: Conflict[] = [];
-  losses: string[] = [];
-  trace: string[] = [];
-  armed = false;
   armAt: "prepare" | "intent" = "prepare";
-  stopAt = -1;
-  private dead = false;
   race: ((path: string) => void) | null = null;
 
-  private async effect<T>(name: string, call: () => Promise<T>) {
-    if (this.dead) throw stop; // even where the engine tolerates an error
-    const boundary = (when: string) => {
-      if (!this.armed) return;
-      this.trace.push(when + " " + name);
-      if (this.trace.length - 1 === this.stopAt) {
-        this.stopAt = -1;
-        this.dead = true;
-        throw stop;
-      }
-    };
-    boundary("before");
-    const result = await call();
-    boundary("after");
-    return result;
-  }
-
   constructor(lookup: boolean) {
+    super();
     const { vault, store } = this.f.ports;
     const replace = vault.replace, save = store.save;
     vault.buffered = true;
@@ -92,19 +70,7 @@ class Device {
     this.f.local = [...this.f.local.filter(e => e.path !== path), file(path, value)];
   }
   copies() { return this.f.local.map(e => e.path).filter(p => p.includes("(conflict")); }
-  // The owner reviews and accepts the usual prompts after an interruption.
-  restart() { this.dead = false; }
-  async sync() {
-    this.restart();
-    let approvals: Approval[] = [];
-    for (let i = 0; i < 4; i++) {
-      const result = await reconcile(this.f.ports, { ...options, approvals,
-        onConflict: c => { this.reported.push(c); }, onLoss: path => { this.losses.push(path); } });
-      if (result.status !== "approval") return result;
-      approvals = [...approvals, ...result.approvals];
-    }
-    throw new Error("Never settled");
-  }
+  sync() { return this.run(this.f.ports); }
 }
 
 const scenarios: Record<string, { edit: string; remote: string | null; conflict?: boolean; lookup?: boolean }> = {

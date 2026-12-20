@@ -4,23 +4,55 @@ The design is in the project document "Design: Vault Sync". This file records th
 
 ## Failure model
 
-- **One fault at a time.** At most one of these happens during a sync and its recovery: the app stops (a crash or power cut) at any point, a GitHub answer is lost or fails, or the owner edits, moves or deletes a file mid-sync.
-- **Private macOS staging exception (owner decision, 2026-12-18; updated 2026-12-19).** Based on the real macOS 13.7.8 `0.3.7` hardware probe, root creation on macOS remains 100% descriptor-only (`fclonefileat` + `ftruncate(0)`). Only deliberate removal or bypass of protections on the plugin’s own private macOS staging files to alter their bytes is outside the model, including deliberately retaining a writable handle for that purpose; for macOS nested creation (`renameatx_np(..., RENAME_EXCL | RENAME_NOFOLLOW_ANY)`) and Phase 2 updates (`renameatx_np(..., RENAME_SWAP | RENAME_NOFOLLOW_ANY)`), external tampering or filename substitution inside the plugin’s own private `0700` `~/Library/Application Support/forge-vault-sync/forge-sync-*` directory (location updated by owner decision, 2026-12-20) outside the vault is also outside the macOS failure model. Ordinary edits (including editor saves), moves, deletion, stage substitution on root creation, occupied destinations and crashes remain covered. All vault files remain protected (symlink refusal via `O_NOFOLLOW_ANY`/`RENAME_NOFOLLOW_ANY`, occupied-slot refusal via `RENAME_EXCL`, F20 exact-casing check via `F_GETPATH`, crash recovery, quarantine rescue, and never unlinking unverified files by pathname). The exception does not permit assuming protections succeeded, publishing by stage name, deleting a substituted file (except as allowed for cleanup below) or weakening CAS. Fail closed if protection cannot be verified.
-- **macOS cleanup of private leftovers (owner decision, 2026-12-20).** The plugin may remove its own settled leftovers inside its private `0700` folder `~/Library/Application Support/forge-vault-sync` by name, relative to the pinned folder. macOS has no conditional delete, so another program swapping a file or folder into that private folder between the last check and the removal is outside the macOS failure model, even if the swapped-in item is deleted. This applies only to this cleanup. Immediately before each removal the plugin must still hold the folder's exclusive lock and verify that the item is its own, empty, regular and single-link, or for a folder that it is its own and empty. It must leave alone anything pending, locked, non-empty, unexpected or uncertain. Vault files are never covered.
-- **Scoped everyday updates/deletions on macOS, Linux, and Android (owner decision, 2026-12-18).** Because these platforms lack mandatory file write/delete share locks, simultaneous in-place edits from a separate external app to the exact same file mid-sync are outside the macOS/Linux/Android model. Automatic updates and deletions must still coordinate with Obsidian in-process, move/swap displaced files into durable quarantine (never blindly unlinking unverified files), rescue any detected pre-swap edit into a conflict copy, and fail closed on symlinks, occupied slots, or unexpected file types. Windows local NTFS retains mandatory handle locks.
-- **macOS missing-subfolder `mkdirat` and nested `removeEmptyFolder` (owner decision, 2026-12-18; updated 2026-12-19).** Accepts the narrow POSIX race where moving a parent folder outside the vault mid-`mkdirat` (or mid-nested-`removeEmptyFolder`) can create or remove an empty folder inside the moved folder; file bytes still publish only via the pinned vault root fd (root creation 100% descriptor-only via `fclonefileat` + `ftruncate(0)`, nested creation via `renameatx_np(..., RENAME_EXCL | RENAME_NOFOLLOW_ANY)`) and cannot escape through symlinks. Linux desktop nested pulls remain manual.
-- **macOS case-insensitive APFS case-only-rename TOCTOU (owner decision, 2026-12-19).** On case-insensitive APFS, XNU provides no case-sensitive `unlinkat` or `renameatx_np` flag and no directory rename/delete share lock, so a simultaneous external case-only rename strictly between the final `F_GETPATH` verification and `unlinkat` (in `removeEmptyFolder`) or `renameatx_np` (in nested creation) is outside the macOS failure model. Implementations must still keep the pre-`unlinkat` `F_GETPATH` check on the open target handle and the post-`renameatx_np` `F_GETPATH` check so pre-existing case mismatches refuse without writing or deleting and a wrong spelling is never silently recorded as synced.
-- **macOS named pipe swapped in before Obsidian's own read (owner decision, 2026-12-20).** Automatic macOS updates and deletions run inside Obsidian's `adapter.process`, which opens the note by path before the plugin's code runs, and the plugin can't set flags on that open. Another program replacing the note with a named pipe (FIFO), or with a symlink to one, between the plugin's last check and that read is outside the macOS failure model. This covers only a stalled sync or Obsidian save, never lost or overwritten content. Every open the plugin or its helper makes itself must still refuse unexpected file types without blocking, and the existing release of a directly substituted FIFO stays.
-- **Desktop `fsync`-confirmed writes (owner decision, 2026-12-18).** Once a desktop write and its parent directory are durably flushed (`fsync`), routine first-edit confirmation prompts (`rollback`) are not required; crash-journal recovery, conflict copies, backups, and the 20% mass-change safeguard remain enforced.
-- Concurrent changes on other devices or on GitHub's `main` are normal operation, not faults.
-- GitHub behaves as documented: a ref update without force refuses anything but a fast-forward, and blobs match their SHAs (the engine checks this). The vault port's `replace` is an atomic compare-and-swap.
-- Scenarios that need several faults at once (say, a second crash during recovery from the first, combined with an edit to a conflict copy) are outside the model. Treat findings that depend on them as follow-ups, not blockers.
+The owner uses one device at a time and doesn't expect heavy concurrent editing. The realistic overlap is Obsidian on the desktop while the AI workspace edits notes, and those edits arrive through GitHub's `main`.
+
+### Always covered
+
+- Concurrent changes on other devices or on GitHub's `main`. They are normal operation, not faults.
+- Anything the owner does in Obsidian on this device, at any moment of a sync: typing, saving, renaming, moving or deleting.
+- Anything another program on this device did before the plugin's last check of that item: edits, moves, deletions, links, other file types, another spelling or an occupied name.
+- **One fault at a time.** At most one of these happens during a sync and its recovery: the app stops (a crash or power cut) at any point, a GitHub answer is lost or fails, a local operation fails, or the owner changes a file in Obsidian mid-sync. Scenarios that need several at once (say, a rename during a move that is then interrupted, or a second crash during recovery from the first) are outside the model. Findings that depend on them are follow-ups, not blockers. Existing recovery that also handles an edit followed by a crash stays.
+- GitHub behaves as documented: a ref update without force refuses anything but a fast-forward, and blobs match their SHAs (the engine checks this).
+
+### The instant between check and act
+
+Owner decision, 2026-12-20. This one rule replaces the earlier exceptions for single platforms and cases.
+
+Some platforms can't check a file and act on it in one step. There, a change by **another program on the same device** is outside the model if it lands between the plugin's last check of an item and the operation that check guards, or in place while that operation runs. It doesn't matter what the change is: an edit, a move, a change of case, a swapped file type or a swapped folder. The result may be wrong, such as a lost rename, a stalled sync or an empty folder in the wrong place. Obsidian is not "another program": its own edits stay covered.
+
+In return, every operation on a vault file must make such a race unlikely and cheap:
+
+1. **Strongest operation available.** Use the platform's conditional, exclusive or locked operation where there is one. The rule gives no cover where one exists and isn't used.
+2. **Check last.** Make the final check as close to the operation as the platform allows.
+3. **Move, don't destroy.** Where check and act can't be one step, move the displaced file into quarantine instead of unlinking or overwriting it, and keep it until the journal has saved the result. Android text updates instead use Obsidian's `adapter.process`, which compares and writes in one call.
+4. **Look afterwards.** Verify the result. Handle a mismatch as a conflict or an error, and never record it as synced.
+5. **Fail closed.** Refuse anything unexpected that a check does see, without blocking on it.
+
+**For reviews:** breaking one of these five is a defect. A finding that needs another program to act in that instant, and breaks none of the five, is not a blocker and needs no new exception here or guard in the code.
+
+### The plugin's private macOS folder
+
+Other programs altering the plugin's own `0700` folder `~/Library/Application Support/forge-vault-sync`, or bypassing the protections on its files, are outside the model at any time. Vault files never are. The plugin must still verify that its protections took effect, never publish by stage name, and leave alone anything there that is pending, locked, non-empty, unexpected or uncertain. Cleanup may remove its own settled leftovers by name, relative to the pinned folder. Immediately before each removal it must hold the folder's exclusive lock and verify that the item is its own and empty, and for a file also regular and single-link.
+
+### Protections that stay
+
+These are how the platforms meet the five rules today. Don't weaken them.
+
+- **Windows (local NTFS):** mandatory handle locks for updates, deletions and folder removal.
+- **macOS:**
+  - Root creation is descriptor-only (`fclonefileat` + `ftruncate(0)`), so a substituted stage is never published. An empty root note is instead created exclusively at its name, with no stage.
+  - Nested creation uses `renameatx_np` with `RENAME_EXCL | RENAME_NOFOLLOW_ANY`, updates use `RENAME_SWAP | RENAME_NOFOLLOW_ANY`, and deletions use `RENAME_EXCL | RENAME_NOFOLLOW_ANY` into quarantine. All go through the pinned vault root.
+  - `F_GETPATH` confirms the exact spelling before removal and after a rename.
+  - Updates and deletions run inside Obsidian's `adapter.process`, so they never overlap an Obsidian save. Every open the plugin makes itself refuses links and other file types without blocking, and a named pipe that took a note's place is released.
+- **Linux desktop:** exclusive creation at the vault root. Nested pulls, note updates and note deletions are manual. Empty root folders are removed automatically only where the filesystem is verified as case-sensitive.
+- **Android:** only Obsidian's public API. Deletions move the note into a hidden quarantine, where it is checked again at every sync and kept until Obsidian restarts.
+- **Desktop writes confirmed by `fsync` (owner decision, 2026-12-18):** once a write and its parent directory are flushed, routine first-edit confirmation prompts (`rollback`) are not required. Crash-journal recovery, conflict copies, backups and the 20% mass-change safeguard remain enforced.
 
 ## Guarantees
 
 - **No silent loss of a note's content.** When it's unclear which version is right, keep both: GitHub's at the path, and this device's as a conflict copy. An extra conflict copy is acceptable noise; a lost edit is not.
 - An edit beats a deletion, in both directions.
-- Local files change only through compare-and-swap, and pushes never force.
+- Local files change only through compare-and-swap or, where the platform has none, under the five rules above. Pushes never force.
 - A rename syncs as a deletion plus an addition. There is no rename tracking: a remote edit to a note renamed or deleted here comes back at its old path.
 - Diagnostics never deletes anything on GitHub. It lists the draft releases it created (each added to the list before its creation request); the owner deletes them on GitHub, then taps **Forget it**, which only clears the list.
 

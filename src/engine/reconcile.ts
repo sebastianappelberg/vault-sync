@@ -154,6 +154,26 @@ async function retain(state: State, path: string, bytes: Uint8Array): Promise<St
   return { ...next, retained: [...(next.retained ?? []), { path, copy: "", bytes, sha, unreported: true }] };
 }
 
+// The save that consumes a quarantine goes on tracking what it holds.
+async function track(state: State, place: string | undefined, path: string, rescue: Partial<Rescue> | null): Promise<State> {
+  if (!place || !rescue?.held) return state;
+  return { ...state, held: [...(state.held ?? []), { place, path, sha: await blobSha(rescue.held) }] };
+}
+
+// A save may still have reached a held note. Keep it in the same commit that
+// records it as seen, so neither a failure nor a crash can forget it.
+async function reclaim(ports: Ports, state: State): Promise<State> {
+  for (const item of state.held ?? []) {
+    const found = await ports.vault.reclaim?.(item) ?? false;
+    if (!found) continue;
+    const others = state.held!.filter(h => h.place !== item.place);
+    state = found === true ? { ...state, held: others }
+      : { ...await retain(state, item.path, found), held: [...others, { ...item, sha: await blobSha(found) }] };
+    await ports.store.save(state);
+  }
+  return state;
+}
+
 // Failing to reclaim a saved edit only leaves a private copy behind.
 async function release(rescue: Partial<Rescue> | null) {
   try { await rescue?.releaseQuarantine?.(); } catch { /* already durable */ }
@@ -171,7 +191,10 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
     // still guards a missing copy even after successful publication.
     if (remote.entries.some(e => e.kind === "file" && e.path === item.copy && e.sha === item.sha)) published.add(i);
     else if (!holds(local, item.copy, item.bytes)) {
-      const copy = slots.conflict(item.path, rules);
+      // A folder above it may have been given another case since.
+      const parent = parents(item.path).at(-1), name = item.path.slice(parent ? parent.length + 1 : 0);
+      const above = parent && local.find(e => e.kind === "folder" && rules.pathKey(e.path) === rules.pathKey(parent))?.path;
+      const copy = slots.conflict(above ? above + "/" + name : item.path, rules);
       const action: LocalAction = { kind: "replace", path: copy, expected: null, bytes: item.bytes, after: [] };
       ports.vault.preflight?.([action]);
       // Owe the report before the copy can exist. A crash may repeat it.
@@ -286,10 +309,11 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
       }
     }
     if (displaced?.rescued) next = await retain(next, path, displaced.rescued);
+    next = await track(next, pending.quarantine, path, displaced);
     // Nothing is held, though the place or its files may have been cleared. An
     // empty place means no move, unless the note shows the write did happen.
     // Without the place, only the unchanged note proves nothing was lost.
-    if (pending.quarantine && !displaced?.rescued && !displaced?.releaseQuarantine) {
+    if (pending.quarantine && !displaced?.rescued && !displaced?.releaseQuarantine && !displaced?.held) {
       const local = await vault.scan(state.tracked, state.notePlacements);
       const landed = bytes ? holds(local, path, bytes) : !local.some(e => e.path === path);
       if (displaced ? landed : !(expected && holds(local, path, expected))) {
@@ -367,6 +391,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
   const scan = () => vault.scan(state.tracked, state.notePlacements);
   let refusals = 0;
   passes: for (let pass = 0; pass < 16; pass++) {
+    state = await reclaim(ports, state);
     const local = await scan();
     const remote = await git.tree();
     state = await restore(ports, rules, state, local, remote, outcome);
@@ -469,6 +494,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
       // settles the quarantine, so recovery must not look there again.
       const rescue = typeof result === "object" ? result : null;
       if (rescue?.rescued) state = await retain(state, path, rescue.rescued);
+      state = await track(state, pending.quarantine, path, rescue);
       const complete = await covered().catch(() => false);
       const intent = rescue ? { ...pending, quarantine: undefined } : pending;
       if (complete) {
