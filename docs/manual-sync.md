@@ -24,7 +24,7 @@ The switch belongs to this vault on this device and resets for a new connection.
 
 Both modes use the same journal, deletion checks, recovery versions and platform limits. Idle checks use the last reconciled main ref and its ETag when available. Pending recovery, including Android notes still held after deletion, can require full passes even when main is unchanged. Check battery use and responsiveness on the tablet.
 
-## 0.3.9 device check
+## 0.3.10 device check
 
 Use only disposable vaults and a disposable private repository, set up as in steps 1 to 3 above. None of this has been proven on a real device yet. Start with at least 15 small notes, some in folders, and one small image, synced to the Mac and the tablet. "On GitHub" means changing `main` on the website or from a Git checkout. After each such change, choose **Sync now** on the device.
 

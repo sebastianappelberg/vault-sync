@@ -1,7 +1,7 @@
 {
   "id": "forge-vault-sync",
   "name": "Forge Vault Sync",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "minAppVersion": "1.5.0",
   "description": "Manually sync notes and optional library files through a private GitHub repository. Test with disposable vaults only.",
   "author": "Forge Vault Sync",
