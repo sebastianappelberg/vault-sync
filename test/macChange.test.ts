@@ -1,3 +1,6 @@
+import "fake-indexeddb/auto";
+import { Journal } from "../src/sync/store";
+import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { chmodSync, closeSync, constants, openSync, promises as disk, readSync, renameSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -868,6 +871,75 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
       return f;
     };
     const run = (f: Fixture) => reconcile(f.ports, options);
+    test("ordinary Mac conflict survives disappearance after publication", async () => {
+      const f = await start();
+      const journal = new Journal({ id: 1, generation: crypto.randomUUID(), name: "test" });
+      await journal.save(f.state!);
+      f.ports.store = journal;
+      await put("n.md", "Mac edit");
+      await f.setRemote("n.md", "GitHub edit");
+      const reports: string[] = [];
+      const result = await f.run({ onConflict: c => {
+        reports.push(c.copy);
+        expect(readFileSync(at(c.copy), "utf8")).toBe("Mac edit");
+        expect(readFileSync(at(c.path), "utf8")).toBe("GitHub edit");
+        expect(f.get(c.copy)).toBeUndefined();
+      } });
+      expect(result.status).toBe("synced");
+      expect(reports).toEqual([copy]);
+      expect(await text(copy)).toBe("Mac edit");
+      expect(f.get(copy)).toBe("Mac edit");
+      expect((await journal.load()).backups).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path: copy, bytes: bytes("Mac edit") }),
+        expect.objectContaining({ path: "n.md", bytes: bytes("Mac edit") }),
+        expect.objectContaining({ path: "n.md", bytes: bytes("GitHub edit") }),
+      ]));
+      await fs.unlink(at(copy));
+      const review = await run(f);
+      expect(f.get(copy)).toBe("Mac edit");
+      expect(review.approvals).toMatchObject([{ direction: "rollback", paths: [copy], observed: null }]);
+      expect((await f.run({ approvals: review.approvals })).status).toBe("synced");
+      expect(f.get(copy)).toBeUndefined();
+    });
+
+    test.each(["persistent", "recreated"])("desktop deletion fails closed on %s occupancy", async mode => {
+      const f = await start();
+      await f.setRemote("n.md", null);
+      let checks = 0;
+      mac.host.adapter.exists = async path => {
+        checks++;
+        if (mode === "recreated") await put(path, "new note");
+        return true;
+      };
+      await expect(run(f)).rejects.toThrow("Incomplete vault scan");
+      expect(f.state?.pending).toMatchObject({ kind: "local", action: { path: "n.md", bytes: null } });
+      if (mode === "recreated") {
+        expect(checks).toBe(1);
+        expect(await text("n.md")).toBe("new note");
+      } else expect(checks).toBeGreaterThan(1);
+    });
+
+    test.each(["exists", "loaded"])("desktop deletion tolerates transient stale %s", async source => {
+      const f = await start();
+      await f.setRemote("n.md", null);
+      let stale = true;
+      const exists = mac.host.adapter.exists;
+      mac.host.adapter.exists = async path => {
+        if (await exists(path)) return true;
+        if (source !== "exists" || !stale) return false;
+        stale = false;
+        return true;
+      };
+      mac.host.getAllLoadedFiles = () => {
+        if (source !== "loaded" || !stale || existsSync(at("n.md"))) return [];
+        stale = false;
+        return [{ path: "n.md" }];
+      };
+      expect((await run(f)).status).toBe("synced");
+      expect(stale).toBe(false);
+      expect(await gone("n.md")).toBe(true);
+    });
+
 
     test.each([["an update", "remote"], ["a deletion", null]] as const)(
       "an edit displaced by %s survives a failed journal save", async (_, remote) => {

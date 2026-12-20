@@ -892,7 +892,20 @@ describe("durableWrites rollback policy", () => {
     expect(f.get("n.md")).toBeUndefined();
   });
 
-  it("retains conflict protection bytes on durableWrites vaults without leaving a rollback prompt", async () => {
+  it("allows deleting a pulled conflict copy from another device without rollback review", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    const path = "n (conflict 2026-12-01 Android).md";
+    await f.setRemote(path, "other device");
+    expect((await f.run()).status).toBe("synced");
+    expect(f.local).toEqual([file(path, "other device")]);
+    f.local = [];
+    expect((await f.run()).status).toBe("synced");
+    expect(f.get(path)).toBeUndefined();
+  });
+
+  it("reviews disappearance of a published durable conflict copy but allows edits", async () => {
     const f = new Fixture();
     f.ports.vault.buffered = true;
     f.ports.vault.durableWrites = true;
@@ -901,13 +914,20 @@ describe("durableWrites rollback policy", () => {
     await f.setRemote("n.md", "theirs");
     const result = await f.run();
     expect(result.status).toBe("synced");
-    expect(f.state?.effects ?? []).toEqual([]);
+    expect(f.state?.effects).toEqual([{ path: copy, current: await blobSha(bytes("mine")), missingOnly: true }]);
     expect(f.state?.backups?.length).toBeGreaterThan(0);
-    // Conflict copy lost before landing remotely is rescued from retained bytes.
+    expect(result.conflicts[0]!.copy).toBe(copy);
+    expect(f.get(copy)).toBe("mine");
     f.local = [file("n.md", "theirs")];
     const resync = await f.run();
-    expect(resync.status).toBe("synced");
-    expect(resync.approvals).toEqual([]);
+    expect(resync.status).toBe("approval");
+    expect(f.get(copy)).toBe("mine");
+    f.local.push(file(copy, "edited"));
+    expect((await f.run()).status).toBe("synced");
+    expect(f.get(copy)).toBe("edited");
+    f.local = [file("n.md", "theirs")];
+    expect((await f.run()).status).toBe("synced");
+    expect(f.get(copy)).toBeUndefined();
     expect(f.get("n.md")).toBe("theirs");
   });
 
@@ -1022,7 +1042,10 @@ describe("quarantine rescue ReplaceOutcome", () => {
     expect(f.local).toContainEqual(file(copy, "pre-swap local edit"));
     expect(result.conflicts).toContainEqual({ path: "n.md", copy });
     expect(f.state?.retained ?? []).toEqual([]);
-    expect(f.state?.effects ?? []).toEqual([]);
+    expect(f.state?.effects).toEqual([{ path: copy, current: rescuedSha, missingOnly: true }]);
+    f.local = [file("n.md", "remote v2")];
+    expect((await f.run()).approvals).toMatchObject([{ direction: "rollback", paths: [copy], observed: null }]);
+    expect(f.get(copy)).toBe("pre-swap local edit");
     expect(f.state?.backups).toContainEqual(expect.objectContaining({ path: "n.md", sha: rescuedSha, source: "Pre-swap edit" }));
   });
 

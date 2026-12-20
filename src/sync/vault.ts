@@ -560,15 +560,32 @@ export class Notes implements Vault {
     return items;
   }
 
+  // Native deletes can finish before Obsidian drops the old name. Only
+  // wait on stale host observations. Any disk obstruction fails immediately.
+  private async verifyDesktopDeletion(path: string) {
+    const key = this.pathKey(path);
+    for (let attempt = 0; ; attempt++) {
+      const result = await this.checkAbsence(path);
+      if (result === "occupied") throw incomplete();
+      if (result === "absent" && !this.host.getAllLoadedFiles().some(f => this.pathKey(f.path) === key)) return;
+      if (attempt === 20) throw incomplete();
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+
   async absent(path: string) {
+    return await this.checkAbsence(path) === "absent";
+  }
+
+  private async checkAbsence(path: string) {
     let dir = "";
     for (const part of [...parents(path), path]) {
       const matches = (await this.list(dir)).filter(i => this.pathKey(i.path) === this.pathKey(part));
-      if (!matches.length) return !await this.host.adapter.exists(part, true);
-      if (matches.length !== 1 || matches[0]!.kind !== "folder" || matches[0]!.path !== part) return false;
+      if (!matches.length) return await this.host.adapter.exists(part, true) ? "unconfirmed" : "absent";
+      if (matches.length !== 1 || matches[0]!.kind !== "folder" || matches[0]!.path !== part) return "occupied";
       dir = part;
     }
-    return false;
+    return "occupied";
   }
 
   async libraryBytes(path: string, size: number) {
@@ -817,7 +834,10 @@ export class Notes implements Vault {
       if (!await this.unchanged(path, expected)) return false;
       const result = await this.macReplacer!(this.root, quarantine, path, expected, next,
         commit => this.exclusively(path, commit));
-      if (result.landed && !(next ? same(await this.read(path), next) : await this.absent(path))) throw incomplete();
+      if (result.landed) {
+        if (!next) await this.verifyDesktopDeletion(path);
+        else if (!same(await this.read(path), next)) throw incomplete();
+      }
       return result.landed && result;
     }
     if (expected && !next && this.canAndroidDelete(path)) {
@@ -831,7 +851,7 @@ export class Notes implements Vault {
       if (!expected || !this.canAutoReplace(path)) throw incomplete();
       const removed = await deleteWindows(this.root, path, expected.length, bytesToHex(sha256(expected)));
       if (!removed) return false;
-      if (!await this.absent(path)) throw incomplete();
+      await this.verifyDesktopDeletion(path);
       return true;
     }
     this.desktopGuard(path, expected, next);

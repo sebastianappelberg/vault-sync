@@ -2672,8 +2672,13 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
     });
 
     const d = await device(s);
+    let staleDelete = false;
     const host = { ...d.host, adapter: { ...d.adapter, getFullPath: () => fakeRoot,
-      exists: (p: string) => fs.lstat(join(realRoot, p)).then(() => true, () => false) } };
+      exists: (p: string) => fs.lstat(join(realRoot, p)).then(() => true, () => {
+        if (p !== "old-root.md" || !staleDelete) return false;
+        staleDelete = false;
+        return true;
+      }) } };
     const vault = new Notes(host as unknown as Vault, disk, "win32");
     const manualVault = new Notes(host as unknown as Vault, disk, "manual");
     const run = async (approve = false) => {
@@ -2716,6 +2721,7 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
     await putBytes(s, "Nested/Sub/old.md", null);
     await putBytes(s, "Nested", bytes("file replacing nested empty dirs"));
     await putBytes(s, "old-root.md", null);
+    staleDelete = true;
     await fs.mkdir(join(realRoot, "EmptyRoot"));
     await putBytes(s, "emptyroot", bytes("file replacing root empty dir"));
     await fs.mkdir(join(realRoot, "Dir", "EmptySub"));
@@ -2735,6 +2741,7 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
     expect(s.read(conflictFile!)).toBe("local conflict\n");
     expect((await fs.lstat(join(realRoot, "Nested"))).isFile()).toBe(true);
     expect(await fs.readFile(join(realRoot, "Nested"), "utf8")).toBe("file replacing nested empty dirs");
+    expect(staleDelete).toBe(false);
     await expect(fs.lstat(join(realRoot, "old-root.md"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await fs.readFile(join(realRoot, "emptyroot"), "utf8")).toBe("file replacing root empty dir");
     const rootEntries = await fs.readdir(realRoot);
@@ -3067,7 +3074,7 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
 
     // No unnecessary rollback prompts after clean durableWrites syncs.
     const savedBefore = await new Journal(connection(d.app)!).load();
-    expect(savedBefore.effects ?? []).toEqual([]);
+    expect(savedBefore.effects).toMatchObject([{ path: expect.stringMatching(/^conflict \(conflict /), missingOnly: true }]);
 
     // 3. In-process precheck catches stale/missing files before invoking macReplacer.
     const beforePrecheck = replacerCalls;
@@ -3117,7 +3124,12 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
         expect.objectContaining({ path: "rescue-del.md", sha: delSha, source: "Pre-swap edit" }),
       ]));
       expect(finalState.retained ?? []).toEqual([]);
-      expect(finalState.effects ?? []).toEqual([]);
+      expect(finalState.effects).toHaveLength(3);
+      expect(finalState.effects).toEqual(expect.arrayContaining([
+        ...savedBefore.effects!,
+        { path: updConflict, current: updSha, missingOnly: true },
+        { path: delConflict, current: delSha, missingOnly: true },
+      ]));
     } finally { saveSpy.mockRestore(); }
   } finally {
     await fs.rm(base, { recursive: true, force: true });

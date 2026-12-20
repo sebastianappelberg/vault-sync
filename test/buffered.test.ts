@@ -56,7 +56,11 @@ test.each(["lost", "retry", "rejected", "normal"])("F8 relocation reports only c
   const f = await relocation();
   const publish = f.ports.git.publish;
   const reports: string[] = [];
-  const run = () => f.run({ onConflict: c => reports.push(c.copy) });
+  const run = () => f.run({ onConflict: c => {
+    expect(f.get(c.copy)).toBe("remote");
+    expect(f.local.some(e => e.path === c.copy)).toBe(false);
+    reports.push(c.copy);
+  } });
   f.ports.git.publish = async id => {
     if (mode === "rejected") return false;
     if (mode !== "retry") await publish(id);
@@ -78,6 +82,7 @@ test.each(["lost", "retry", "rejected", "normal"])("F8 relocation reports only c
   await run();
   expect(reports).toEqual(["X (conflict 2026-01-02 remote)"]);
   expect(f.get(reports[0]!)).toBe("remote");
+  expect(f.local).toContainEqual(file(reports[0]!, "remote"));
   await run();
   expect(reports).toHaveLength(1);
 });

@@ -98,7 +98,7 @@ export interface State {
   reports?: Conflict[];
   /** Notes whose edit during an interrupted write may be gone, until reported. */
   losses?: string[];
-  effects?: { path: string; current: SHA | null }[];
+  effects?: { path: string; current: SHA | null; missingOnly?: true }[];
   backups?: Backup[];
   /** An unreported copy may not exist yet. Absent means its report was queued. */
   retained?: (Conflict & { bytes: Uint8Array; sha: SHA; unreported?: true })[];

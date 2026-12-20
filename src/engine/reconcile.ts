@@ -58,6 +58,15 @@ function forget(state: State, path: string): State {
   return { ...state, effects: state.effects.filter(e => e.path !== path) };
 }
 
+// A flushed copy created here needs review only if it disappears.
+// Keep full rollback checks for buffered and interrupted writes.
+function written(ports: Ports, state: State, path: string, current: SHA | null, generated: boolean): State {
+  if (!ports.vault.durableWrites) return remember(ports, state, path, current);
+  const next = forget(state, path);
+  if (!generated || !ports.vault.buffered) return next;
+  return { ...next, effects: [...(next.effects ?? []), { path, current, missingOnly: true }] };
+}
+
 // Only a confirmed publication advances bases and releases its notices.
 function confirmed(state: State, publication: Publication, rules: PathRules): State {
   const after = publication.after.filter(t => note(t.path, rules));
@@ -67,8 +76,10 @@ function confirmed(state: State, publication: Publication, rules: PathRules): St
   // another placement after deletion is a stale download, not a new copy.
   if (next.notePlacements) next.notePlacements = next.notePlacements.map(([path, sha, source]) =>
     [path, sha, !source && sha && landed.get(path) === sha ? sha : source]);
-  if (next.effects) next.effects = next.effects.map(effect => {
+  if (next.effects) next.effects = next.effects.flatMap(effect => {
     const current = landed.get(effect.path);
+    // A published edit or approved deletion settles the original copy.
+    if (effect.missingOnly && current !== undefined && current !== effect.current) return [];
     return current === undefined ? effect : { ...effect, current };
   });
   for (const conflict of publication.reports ?? []) next = enqueue(next, conflict);
@@ -99,8 +110,9 @@ async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], re
       effects.set(path, offered);
     }
   }
-  for (const { path, current } of next.effects ?? []) {
+  for (const { path, current, missingOnly } of next.effects ?? []) {
     const entry = entries.get(path);
+    if (missingOnly && (entry?.kind === "file" || bases.get(path) !== current || upstream.get(path) !== current)) continue;
     if (entry && entry.kind !== "file" && entry.kind !== "folder") continue;
     const bytes = entry?.kind === "file" ? entry.bytes : null;
     const observed = bytes && (hashes.get(path) ?? await blobSha(bytes));
@@ -203,7 +215,7 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
       state = { ...remember(ports, state, copy, item.sha), retained: [...retained] };
       await ports.store.save(state);
       if (!didLand(await ports.vault.replace(copy, null, item.bytes))) throw new Error("Conflict rescue obstructed");
-      if (ports.vault.durableWrites) state = forget(state, copy);
+      state = written(ports, state, copy, item.sha, true);
       local.push({ kind: "file", path: copy, bytes: item.bytes });
     }
     if (item.unreported) {
@@ -499,7 +511,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
       const intent = rescue ? { ...pending, quarantine: undefined } : pending;
       if (complete) {
         state = protect(ports, update(state, action.after), action, pending.beforeHash);
-        state = vault.durableWrites ? forget(state, path) : remember(ports, state, path, pending.afterHash);
+        state = written(ports, state, path, pending.afterHash, work.conflicts.some(c => c.copy === path));
         if (copy) state = enqueue(state, { path, copy });
       }
       await store.save(complete ? state : { ...state, pending: intent });

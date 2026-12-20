@@ -143,7 +143,7 @@ export async function macHost() {
       return after;
     }),
   };
-  const host = { configDir: ".obsidian", getAllLoadedFiles: () => [], adapter };
+  const host = { configDir: ".obsidian", getAllLoadedFiles: (): { path: string }[] => [], adapter };
   return {
     /** As the owner may do, or macOS to an old /private/tmp folder. Native protections deny deletion. */
     async clear(folder: string) {
@@ -156,7 +156,7 @@ export async function macHost() {
       if (native && files.length) execFileSync("/bin/chmod", ["-N", ...files]);
       for (const file of files) await disk.rm(file);
     },
-    root, outside, home, library, helper, launched, folders, queue,
+    root, outside, home, library, helper, launched, folders, queue, host,
     vault: new Notes(host as unknown as Vault, disk as never, "darwin"),
     race(next: Record<string, string>) { races = next; },
     /** Act once, just before Obsidian's next read inside process. */
