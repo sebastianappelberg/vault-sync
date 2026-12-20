@@ -192,6 +192,11 @@ export async function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
             if (!lines.has(message)) new Notice(message, 0);
             lines.add(message);
           }
+          for (const path of result.losses ?? []) {
+            const message = `A sync of ${path} was interrupted and its private copy has since been cleared. Any edit made to ${path} at that moment could not be recovered. Compare the note with GitHub and your backups.`;
+            if (!lines.has(message)) new Notice(message, 0);
+            lines.add(message);
+          }
           for (const path of result.skipped) lines.add("Skipped obstructed path " + path);
           if (result.status === "synced") status = result.skipped.length ? "Finished with skipped paths." : "Notes synced.";
           if (result.status === "retry") status = "Sync incomplete. Check for changes or branch protection and retry.";

@@ -8,6 +8,9 @@ export type RemoteEntry =
   | { path: string; kind: "symlink" | "submodule" | "folder" };
 export interface Tree { head: SHA; entries: RemoteEntry[] }
 export interface Change { path: string; bytes: Uint8Array | null }
+/** An edit displaced from the path. Release it only once saved durably. */
+export interface Rescue { rescued: Uint8Array; releaseQuarantine?(): Promise<void> }
+export type ReplaceOutcome = boolean | { landed: true } & Partial<Rescue>;
 export interface Vault {
   /** Keep an independent durable copy until publication on buffered filesystems. */
   buffered?: boolean;
@@ -24,7 +27,16 @@ export interface Vault {
   scan(tracked?: Tracked[], placements?: State["notePlacements"]): Promise<LocalEntry[]>;
   /** Atomic, durable, exact spelling including parents. Create missing parents.
    * False means stale (including wrong spelling or occupied slot), no change. */
-  replace(path: string, expected: Uint8Array | null, next: Uint8Array | null): Promise<boolean>;
+  replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome>;
+  /** Durably create a fresh place for whatever this replace may displace. The
+   * intent names it next, so a place that is gone later was cleared, not unused.
+   * Nothing held there is reclaimed before releaseQuarantine. */
+  quarantine?(action: LocalAction): Promise<string | undefined>;
+  /** Inspect that place after an interruption. Return releaseQuarantine whenever it
+   * holds a note, and rescued only if the intent lacks those bytes. Empty if it
+   * holds nothing. Null if the place is gone, so whatever it held is unknown.
+   * Throw while it holds anything but a note, keeping the intent. */
+  rescue?(quarantine: string, action: LocalAction): Promise<Partial<Rescue> | null>;
   removeEmptyFolder(path: string): Promise<boolean>;
 }
 export interface Git {
@@ -54,10 +66,10 @@ export interface Backup {
   path: string;
   sha: SHA;
   bytes: Uint8Array;
-  source: "Before write" | "Intended write" | "Observed on device";
+  source: "Before write" | "Intended write" | "Observed on device" | "Pre-swap edit";
 }
 export type Pending =
-  | { kind: "local"; action: LocalAction; beforeHash: SHA | null; afterHash: SHA | null }
+  | { kind: "local"; action: LocalAction; beforeHash: SHA | null; afterHash: SHA | null; quarantine?: string }
   | (Publication & { kind: "push"; paths: string[] });
 export interface State {
   /** Multiple verified versions can await manual placement at one path. */
@@ -72,9 +84,12 @@ export interface State {
   libraryPushes?: { parent: SHA; commit: SHA; after: [string, string | null][] }[];
   tracked: Tracked[];
   reports?: Conflict[];
+  /** Notes whose edit during an interrupted write may be gone, until reported. */
+  losses?: string[];
   effects?: { path: string; current: SHA | null }[];
   backups?: Backup[];
-  retained?: (Conflict & { bytes: Uint8Array; sha: SHA })[];
+  /** An unreported copy may not exist yet. Absent means its report was queued. */
+  retained?: (Conflict & { bytes: Uint8Array; sha: SHA; unreported?: true })[];
   pending?: Pending;
   /** Check ancestry for a superseded mixed push, but never retry it. */
   watch?: Publication;
@@ -89,6 +104,8 @@ export type Approval = BulkApproval | { direction: "rollback" | "placement"; exp
 export interface Options {
   device: string;
   onConflict?(conflict: Conflict): void;
+  /** An edit made to this note as a write was interrupted could not be recovered. */
+  onLoss?(path: string): void;
   date: string; // YYYY-MM-DD
   syncConfig?: boolean;
   visibleOnly?: boolean;
@@ -120,6 +137,7 @@ export interface Outcome {
   review?: PullReview;
   status: "synced" | "approval" | "retry";
   conflicts: Conflict[];
+  losses?: string[];
   skipped: string[];
   approvals: Approval[];
 }

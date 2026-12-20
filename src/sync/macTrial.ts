@@ -32,9 +32,20 @@ export async function disposableMacVault(parent: string) {
     close() { return dir.close(); }
   }
   const host = { configDir: ".obsidian", getAllLoadedFiles: () => [], adapter: {
-    getFullPath: () => root, exists: async (path: string) => {
+    getFullPath: () => root,
+    exists: async (path: string) => {
       try { await disk.lstat(root + "/" + path); return true; }
       catch (error) { if ((error as { code?: string }).code === "ENOENT") return false; throw error; }
+    },
+    stat: async (path: string) => {
+      try {
+        const s = await disk.lstat(root + "/" + path);
+        if (s.isSymbolicLink()) return null;
+        return { type: s.isDirectory() ? "folder" : "file", size: s.size };
+      } catch (error) {
+        if ((error as { code?: string }).code === "ENOENT") return null;
+        throw error;
+      }
     },
   } };
   try {

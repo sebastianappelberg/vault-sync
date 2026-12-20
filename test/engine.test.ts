@@ -963,3 +963,290 @@ describe("durableWrites rollback policy", () => {
     expect(outcome.approvals[0]?.direction).toBe("rollback");
   });
 });
+
+describe("quarantine rescue ReplaceOutcome", () => {
+  it("archives, saves state before releasing quarantine, writes conflict copy, and pushes it on update", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    await f.setRemote("n.md", "remote v2");
+
+    const order: string[] = [];
+    const rescuedBytes = bytes("pre-swap local edit");
+    const rescuedSha = await blobSha(rescuedBytes);
+    const origSave = f.ports.store.save;
+    const origReplace = f.ports.vault.replace;
+    let injected = false;
+    let savedHadRetained = false;
+    let savedHadBackup = false;
+    let savedClearedPending = false;
+    let released = false;
+
+    f.ports.store.save = async state => {
+      if (released === false && state.retained?.some(r => r.path === "n.md" && r.sha === rescuedSha)) {
+        order.push("save-retained");
+        savedHadRetained = true;
+        savedHadBackup = !!state.backups?.some(b => b.path === "n.md" && b.sha === rescuedSha && b.source === "Pre-swap edit");
+        savedClearedPending = !state.pending;
+      }
+      await origSave(state);
+    };
+    f.ports.vault.replace = async (path, expected, next) => {
+      if (!injected && path === "n.md" && expected !== null && next !== null) {
+        injected = true;
+        await origReplace(path, expected, next);
+        return {
+          landed: true,
+          rescued: rescuedBytes,
+          releaseQuarantine: async () => {
+            order.push("release");
+            released = true;
+          },
+        };
+      }
+      return origReplace(path, expected, next);
+    };
+
+    const result = await f.run();
+    expect(result.status).toBe("synced");
+    expect(released).toBe(true);
+    expect(savedHadRetained).toBe(true);
+    expect(savedHadBackup).toBe(true);
+    expect(savedClearedPending).toBe(true);
+    expect(order.indexOf("save-retained")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("save-retained")).toBeLessThan(order.indexOf("release"));
+    expect(f.get("n.md")).toBe("remote v2");
+    expect(f.get(copy)).toBe("pre-swap local edit");
+    expect(f.local).toContainEqual(file("n.md", "remote v2"));
+    expect(f.local).toContainEqual(file(copy, "pre-swap local edit"));
+    expect(result.conflicts).toContainEqual({ path: "n.md", copy });
+    expect(f.state?.retained ?? []).toEqual([]);
+    expect(f.state?.effects ?? []).toEqual([]);
+    expect(f.state?.backups).toContainEqual(expect.objectContaining({ path: "n.md", sha: rescuedSha, source: "Pre-swap edit" }));
+  });
+
+  it("keeps deletion at path and rescues pre-move edit into a pushed conflict copy", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    await f.setRemote("n.md", null);
+
+    const rescuedBytes = bytes("pre-delete local edit");
+    const origReplace = f.ports.vault.replace;
+    let released = false;
+    let injected = false;
+    f.ports.vault.replace = async (path, expected, next) => {
+      if (!injected && path === "n.md" && expected !== null && next === null) {
+        injected = true;
+        await origReplace(path, expected, next);
+        return {
+          landed: true,
+          rescued: rescuedBytes,
+          releaseQuarantine: async () => { released = true; },
+        };
+      }
+      return origReplace(path, expected, next);
+    };
+
+    const result = await f.run();
+    expect(result.status).toBe("synced");
+    expect(released).toBe(true);
+    expect(f.get("n.md")).toBeUndefined();
+    expect(f.local.some(e => e.path === "n.md")).toBe(false);
+    expect(f.get(copy)).toBe("pre-delete local edit");
+    expect(f.local).toContainEqual(file(copy, "pre-delete local edit"));
+    expect(result.conflicts).toContainEqual({ path: "n.md", copy });
+    expect(f.state?.retained ?? []).toEqual([]);
+  });
+
+  it("rescues zero-byte pre-swap edits cleanly", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    await f.setRemote("n.md", "remote v2");
+
+    const origReplace = f.ports.vault.replace;
+    let injected = false;
+    f.ports.vault.replace = async (path, expected, next) => {
+      if (!injected && path === "n.md" && expected !== null && next !== null) {
+        injected = true;
+        await origReplace(path, expected, next);
+        return { landed: true, rescued: new Uint8Array(0) };
+      }
+      return origReplace(path, expected, next);
+    };
+
+    const result = await f.run();
+    expect(result.status).toBe("synced");
+    expect(f.get("n.md")).toBe("remote v2");
+    expect(f.get(copy)).toBe("");
+    const emptySha = await blobSha(new Uint8Array(0));
+    expect(f.state?.backups).toContainEqual(expect.objectContaining({ path: "n.md", sha: emptySha, source: "Pre-swap edit" }));
+  });
+
+  it("never releases quarantine when store.save fails", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    await f.setRemote("n.md", "remote v2");
+
+    const origSave = f.ports.store.save;
+    const origReplace = f.ports.vault.replace;
+    let failNextSave = false;
+    let released = false;
+    f.ports.store.save = async state => {
+      if (failNextSave) {
+        failNextSave = false;
+        throw new Error("disk full");
+      }
+      await origSave(state);
+    };
+    f.ports.vault.replace = async (path, expected, next) => {
+      if (path === "n.md" && expected !== null && next !== null) {
+        await origReplace(path, expected, next);
+        failNextSave = true;
+        return {
+          landed: true,
+          rescued: bytes("pre-swap edit"),
+          releaseQuarantine: async () => { released = true; },
+        };
+      }
+      return origReplace(path, expected, next);
+    };
+
+    await expect(f.run()).rejects.toThrow("disk full");
+    expect(released).toBe(false);
+  });
+
+  it("completes rescue when releaseQuarantine throws after durable save", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    await f.setRemote("n.md", "remote v2");
+
+    const origReplace = f.ports.vault.replace;
+    let injected = false;
+    f.ports.vault.replace = async (path, expected, next) => {
+      if (!injected && path === "n.md" && expected !== null && next !== null) {
+        injected = true;
+        await origReplace(path, expected, next);
+        return {
+          landed: true,
+          rescued: bytes("saved anyway"),
+          releaseQuarantine: async () => { throw new Error("quarantine close failed"); },
+        };
+      }
+      return origReplace(path, expected, next);
+    };
+
+    const result = await f.run();
+    expect(result.status).toBe("synced");
+    expect(f.get("n.md")).toBe("remote v2");
+    expect(f.get(copy)).toBe("saved anyway");
+  });
+
+  it("recovers rescued edit via restore() after crash between durable save and conflict copy write", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    await f.setRemote("n.md", "remote v2");
+
+    const origReplace = f.ports.vault.replace;
+    let released = false;
+    let crashCopy = true;
+    f.ports.vault.replace = async (path, expected, next) => {
+      if (path === "n.md" && expected !== null && next !== null) {
+        await origReplace(path, expected, next);
+        return {
+          landed: true,
+          rescued: bytes("survives crash"),
+          releaseQuarantine: async () => { released = true; },
+        };
+      }
+      if (crashCopy && path === copy) {
+        crashCopy = false;
+        throw new Error("crash writing copy");
+      }
+      return origReplace(path, expected, next);
+    };
+
+    await expect(f.run()).rejects.toThrow("crash writing copy");
+    expect(released).toBe(true);
+    expect(f.state?.retained).toHaveLength(1);
+    const second = await f.run();
+    expect(second.status).toBe("synced");
+    expect(f.get(copy)).toBe("survives crash");
+    expect(f.local).toContainEqual(file(copy, "survives crash"));
+    expect(f.state?.retained ?? []).toEqual([]);
+  });
+
+  it("recovers the displaced edit through the journaled quarantine when the conflict copy vanishes too", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    await f.setRemote("n.md", "remote");
+    f.local = [file("n.md", "local")];
+
+    const late = { rescued: bytes("late"), releaseQuarantine: async () => { released = true; } };
+    let released = false, held = false;
+    f.ports.vault.quarantine = async action => action.expected ? "held-here" : undefined;
+    f.ports.vault.rescue = async (quarantine, action) => {
+      expect([quarantine, action.path]).toEqual(["held-here", "n.md"]);
+      expect(released).toBe(false);
+      return held ? late : null;
+    };
+    const replace = f.ports.vault.replace;
+    f.ports.vault.replace = async (path, expected, next, quarantine) => {
+      expect(quarantine).toBe(expected ? "held-here" : undefined);
+      if (!expected || held) return replace(path, expected, next);
+      expect(f.state?.pending).toMatchObject({ quarantine: "held-here" });
+      held = await replace(path, expected, next) === true;
+      f.local = f.local.filter(e => e.path !== copy);
+      return { landed: true, ...late };
+    };
+
+    expect((await f.run()).status).toBe("synced");
+    expect(released).toBe(true);
+    expect(f.get("n.md")).toBe("remote");
+    const copies = f.local.filter(e => e.path !== "n.md").map(e => e.kind === "file" && new TextDecoder().decode(e.bytes));
+    expect(copies.sort()).toEqual(["late", "local"]);
+  });
+
+  it("calls releaseQuarantine after store.save even when rescued is absent", async () => {
+    const f = new Fixture();
+    f.ports.vault.buffered = true;
+    f.ports.vault.durableWrites = true;
+    await f.seed("base");
+    await f.setRemote("n.md", "remote v2");
+
+    const order: string[] = [];
+    const origSave = f.ports.store.save;
+    const origReplace = f.ports.vault.replace;
+    let replaceDone = false;
+    f.ports.store.save = async state => {
+      if (replaceDone) order.push("save");
+      await origSave(state);
+    };
+    f.ports.vault.replace = async (path, expected, next) => {
+      if (path === "n.md" && expected !== null && next !== null) {
+        await origReplace(path, expected, next);
+        replaceDone = true;
+        return {
+          landed: true,
+          releaseQuarantine: async () => { order.push("release"); },
+        };
+      }
+      return origReplace(path, expected, next);
+    };
+
+    expect((await f.run()).status).toBe("synced");
+    expect(order.slice(0, 2)).toEqual(["save", "release"]);
+  });
+});

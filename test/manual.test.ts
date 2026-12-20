@@ -1,7 +1,7 @@
 import childProcess from "node:child_process";
 import { runInNewContext } from "node:vm";
 import * as macDirectory from "../src/sync/macDirectory";
-import { MacOccupiedError } from "../src/sync/mac";
+import { MacOccupiedError, type MacReplaceResult } from "../src/sync/mac";
 import "fake-indexeddb/auto";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import type { Vault } from "obsidian";
-import { blobSha, type Outcome, type State } from "../src/engine";
+import { blobSha, type Approval, type Outcome, type State } from "../src/engine";
 import { GitHub } from "../src/github/git";
 import type { Http } from "../src/github/http";
 
@@ -1285,7 +1285,17 @@ test.each(["unchanged", "advanced"])("F10 crash before PATCH never confirms an u
 async function desktop(s: Server, root: string, platform: string) {
   const d = await device(s);
   const host = { ...d.host, adapter: { ...d.adapter, getFullPath: () => root,
-    exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false) } };
+    exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false),
+    stat: async (p: string) => {
+      try {
+        const s = await fs.lstat(join(root, p));
+        if (s.isSymbolicLink()) return null;
+        return { type: s.isDirectory() ? "folder" : "file", size: s.size };
+      } catch (error) {
+        if ((error as { code?: string }).code === "ENOENT") return null;
+        throw error;
+      }
+    } } };
   const vault = new Notes(host as unknown as Vault, fs, platform);
   const run = async (approve = false, library = false) => {
     let result!: Outcome;
@@ -2868,3 +2878,199 @@ test.skipIf(process.platform !== "win32")("win32 native NTFS reconcile updates, 
     await fs.rm(root, { recursive: true, force: true });
   }
 }, 60000);
+
+test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quarantine rescue, and durableWrites", async () => {
+  const base = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "mac-e2e-"));
+  const root = join(base, "vault");
+  const quarantine = join(base, "quarantine");
+  const bin1 = Uint8Array.of(0x00, 0xff, 0x1a, 0x0d, 0x0a);
+  const bin2 = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x00, 0xfe);
+  const bom1 = Uint8Array.of(0xef, 0xbb, 0xbf, ...bytes("bom v1\n"));
+  const bom2 = Uint8Array.of(0xef, 0xbb, 0xbf, ...bytes("bom v2\n"));
+  try {
+    await fs.mkdir(root, { mode: 0o700 });
+    await fs.mkdir(quarantine, { mode: 0o700 });
+    const s = await server();
+    await s.put("merge.md", "one\ntwo\nthree\n");
+    await s.put("conflict.md", "base line\n");
+    await putBytes(s, "Dir/Sub/bin.dat", bin1);
+    await putBytes(s, "bom.md", bom1);
+    await putBytes(s, "empty.md", bytes("non-empty"));
+    await putBytes(s, "Nested/Sub/old.md", bytes("remove nested"));
+    await putBytes(s, "old-root.md", bytes("remove root"));
+    await putBytes(s, "rescue-upd.md", bytes("upd v1"));
+    await putBytes(s, "rescue-del.md", bytes("del v1"));
+
+    let replacerCalls = 0;
+    const late = new Map<string, Uint8Array>();
+    const events: string[] = [];
+    const qFiles: string[] = [];
+
+    const makeRelease = (name: string, data: Uint8Array) => {
+      const qPath = join(quarantine, name);
+      qFiles.push(qPath);
+      return fs.writeFile(qPath, data).then(() => async () => {
+        const fh = await fs.open(qPath, fsConstants.O_RDWR);
+        try { await fh.truncate(0); await fh.sync(); } finally { await fh.close(); }
+        events.push("release:" + name);
+      });
+    };
+
+    class SimMacVault extends Notes {
+      protected override get producer() {
+        return async (_r: string, path: string, _size: number, _hash: string,
+          transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
+          prepare: () => Promise<void>) => {
+          const chunks: Uint8Array[] = [];
+          await transfer(async chunk => { chunks.push(new Uint8Array(chunk)); });
+          await prepare();
+          const full = join(root, path);
+          await fs.mkdir(join(full, ".."), { recursive: true });
+          await fs.writeFile(full, Buffer.concat(chunks), { flag: "wx" });
+        };
+      }
+      override async quarantine() { return "private"; }
+      protected override get macReplacer() {
+        return async (_r: string, _q: string, path: string, _expected: Uint8Array,
+          next: Uint8Array | null): Promise<MacReplaceResult> => {
+          replacerCalls++;
+          if (next) await fs.writeFile(join(root, path), next);
+          else await fs.unlink(join(root, path));
+          const rescued = late.get(path);
+          late.delete(path);
+          return rescued ? { landed: true, rescued, releaseQuarantine: await makeRelease(path, rescued) } : { landed: true };
+        };
+      }
+      override async removeEmptyFolder(path: string): Promise<boolean> {
+        const full = join(root, path);
+        await fs.rmdir(full);
+        return true;
+      }
+    }
+
+    const d = await device(s);
+    const host = {
+      ...d.host,
+      adapter: {
+        ...d.adapter,
+        getFullPath: () => root,
+        exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false),
+        stat: async (p: string) => {
+          try {
+            const st = await fs.lstat(join(root, p));
+            if (st.isSymbolicLink()) return null;
+            return { type: st.isDirectory() ? "folder" : "file", size: st.size };
+          } catch (error) {
+            if ((error as { code?: string }).code === "ENOENT") return null;
+            throw error;
+          }
+        },
+      },
+    };
+    const vault = new SimMacVault(host as unknown as Vault, fs, "darwin");
+    const run = async (approve = false, seenApprovals?: Approval[]) => {
+      let outcome!: Outcome;
+      await new Manual(d.app, s.http).run(vault, "fake", "MacBook", r => { outcome = r; }, async (_repo, changes) => {
+        seenApprovals?.push(...changes);
+        return approve;
+      });
+      return outcome;
+    };
+
+    expect(vault.durableWrites).toBe(true);
+    expect(vault.canMacReplace("README.md")).toBe(true);
+    expect(vault.canMacReplace("Dir/Sub/bin.dat")).toBe(true);
+    expect(vault.manualPull({ kind: "replace", path: "a.md", expected: bytes("old"), bytes: bytes("new"), after: [] })).toBe(false);
+    expect(vault.manualPull({ kind: "replace", path: "Dir/a.md", expected: bytes("old"), bytes: null, after: [] })).toBe(false);
+    expect(() => vault.preflight([
+      { kind: "replace", path: "a.md", expected: bin1, bytes: bin2, after: [] },
+      { kind: "replace", path: "Dir/old.md", expected: bytes("x"), bytes: null, after: [] },
+    ])).not.toThrow();
+
+    // 1. Initial pull.
+    expect((await run()).status).toBe("synced");
+    expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(bin1);
+
+    // 2. Updates (text, binary, BOM, zero-byte), 3-way merge, conflict copy, deletions, empty folder removal.
+    await s.put("README.md", "remote updated");
+    await putBytes(s, "Dir/Sub/bin.dat", bin2);
+    await putBytes(s, "bom.md", bom2);
+    await putBytes(s, "empty.md", new Uint8Array(0));
+    await fs.writeFile(join(root, "merge.md"), "local one\ntwo\nthree\n");
+    await s.put("merge.md", "one\ntwo\nremote three\n");
+    await fs.writeFile(join(root, "conflict.md"), "local conflict\n");
+    await s.put("conflict.md", "remote conflict\n");
+    await putBytes(s, "Nested/Sub/old.md", null);
+    await putBytes(s, "Nested", bytes("file replacing nested empty dirs"));
+    await putBytes(s, "old-root.md", null);
+
+    const bulkApprovals: Approval[] = [];
+    expect((await run(true, bulkApprovals)).status).toBe("synced");
+    expect(bulkApprovals.every(a => a.direction !== "rollback")).toBe(true);
+    expect(await fs.readFile(join(root, "README.md"), "utf8")).toBe("remote updated");
+    expect(new Uint8Array(await fs.readFile(join(root, "Dir", "Sub", "bin.dat")))).toEqual(bin2);
+    expect(new Uint8Array(await fs.readFile(join(root, "bom.md")))).toEqual(bom2);
+    expect((await fs.stat(join(root, "empty.md"))).size).toBe(0);
+    expect(await fs.readFile(join(root, "merge.md"), "utf8")).toBe("local one\ntwo\nremote three\n");
+    expect(await fs.readFile(join(root, "conflict.md"), "utf8")).toBe("remote conflict\n");
+    expect(await fs.readFile(join(root, "Nested"), "utf8")).toBe("file replacing nested empty dirs");
+    await expect(fs.lstat(join(root, "old-root.md"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // No unnecessary rollback prompts after clean durableWrites syncs.
+    const savedBefore = await new Journal(connection(d.app)!).load();
+    expect(savedBefore.effects ?? []).toEqual([]);
+
+    // 3. In-process precheck catches stale/missing files before invoking macReplacer.
+    const beforePrecheck = replacerCalls;
+    await fs.writeFile(join(root, "README.md"), "changed locally");
+    expect(await vault.replace("README.md", bytes("remote updated"), bytes("next"), "private")).toBe(false);
+    expect(await vault.replace("README.md", bytes("remote updated"), null, "private")).toBe(false);
+    expect(replacerCalls).toBe(beforePrecheck);
+    await fs.writeFile(join(root, "README.md"), "remote updated");
+
+    // 4. Pre-swap edit quarantine rescue on BOTH update and deletion with save-before-release ordering.
+    const origSave = Journal.prototype.save;
+    const updRescued = bytes("rescued update edit");
+    const delRescued = bytes("rescued delete edit");
+    const updSha = await blobSha(updRescued);
+    const delSha = await blobSha(delRescued);
+    const saveSpy = vi.spyOn(Journal.prototype, "save").mockImplementation(async function (this: Journal, state: State) {
+      if (state.retained?.some(r => r.sha === updSha) && !events.includes("save:upd")) events.push("save:upd");
+      if (state.retained?.some(r => r.sha === delSha) && !events.includes("save:del")) events.push("save:del");
+      return origSave.call(this, state);
+    });
+    try {
+      await s.put("rescue-upd.md", "upd v2");
+      await s.put("rescue-del.md", null);
+      late.set("rescue-upd.md", updRescued).set("rescue-del.md", delRescued);
+      const rescuedRun = await run(false);
+      expect(rescuedRun.status).toBe("synced");
+      expect(rescuedRun.approvals).toEqual([]);
+      expect(events.indexOf("save:upd")).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf("save:upd")).toBeLessThan(events.indexOf("release:rescue-upd.md"));
+      expect(events.indexOf("save:del")).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf("save:del")).toBeLessThan(events.indexOf("release:rescue-del.md"));
+      for (const qPath of qFiles) expect((await fs.stat(qPath)).size).toBe(0);
+      expect(await fs.readFile(join(root, "rescue-upd.md"), "utf8")).toBe("upd v2");
+      await expect(fs.lstat(join(root, "rescue-del.md"))).rejects.toMatchObject({ code: "ENOENT" });
+      const entries = await fs.readdir(root);
+      const updConflict = entries.find(n => n.startsWith("rescue-upd (conflict "))!;
+      const delConflict = entries.find(n => n.startsWith("rescue-del (conflict "))!;
+      expect(updConflict).toBeDefined();
+      expect(delConflict).toBeDefined();
+      expect(await fs.readFile(join(root, updConflict), "utf8")).toBe("rescued update edit");
+      expect(await fs.readFile(join(root, delConflict), "utf8")).toBe("rescued delete edit");
+      expect(s.read(updConflict)).toBe("rescued update edit");
+      expect(s.read(delConflict)).toBe("rescued delete edit");
+      const finalState = await new Journal(connection(d.app)!).load();
+      expect(finalState.backups).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path: "rescue-upd.md", sha: updSha, source: "Pre-swap edit" }),
+        expect.objectContaining({ path: "rescue-del.md", sha: delSha, source: "Pre-swap edit" }),
+      ]));
+      expect(finalState.retained ?? []).toEqual([]);
+      expect(finalState.effects ?? []).toEqual([]);
+    } finally { saveSpy.mockRestore(); }
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});

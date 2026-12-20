@@ -34,7 +34,7 @@ export class Manual {
           saveKey();
           return;
         }
-        if (state.pending || state.retained?.length || state.reports?.length)
+        if (state.pending || state.retained?.length || state.reports?.length || state.losses?.length)
           throw new SyncError("Finish the interrupted sync before switching repositories.");
       } catch (error) {
         if (!(error instanceof MissingJournal) || resetMissing !== previous.generation) throw error;
@@ -59,6 +59,7 @@ export class Manual {
     while (true) {
       const result = await reconcile({ git, vault, store }, { device, date, approvals, visibleOnly: true,
         onConflict: conflict => report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] }),
+        onLoss: path => report({ status: "retry", conflicts: [], losses: [path], skipped: [], approvals: [] }),
       });
       report(result);
       if (result.status === "synced" && library && library.selection.mode !== "none") {

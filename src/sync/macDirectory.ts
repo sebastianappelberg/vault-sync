@@ -26,8 +26,10 @@ function run(args) {
 }
 `;
 
-export async function makeMacDirectory() {
-  const name = "/private/tmp/forge-sync-" + crypto.randomUUID();
+export const macDirectory = /^\/private\/tmp\/forge-sync-[0-9a-f-]{36}$/;
+export const macDirectoryName = () => "/private/tmp/forge-sync-" + crypto.randomUUID();
+
+export async function makeMacDirectory(name: string) {
   await new Promise<void>((resolve, reject) => {
     require("child_process").execFile("/usr/bin/osascript", ["-l", "JavaScript", "-e", create, name],
       { env: {}, timeout: 30000 }, error => error ? reject(error) : resolve());

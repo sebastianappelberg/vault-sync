@@ -4,7 +4,7 @@ An Obsidian plugin for manually syncing notes and optional library files through
 
 **Testing only.** Use **Sync now** with [disposable vaults and a dedicated repository](docs/manual-sync.md). **Run diagnostics** has its own [device checklist](docs/device-test-checklist.md).
 
-Desktop uploads edits automatically during **Sync now**. New notes at empty names can be placed automatically on local Windows NTFS (including subfolders) and on supported macOS and Linux volumes (root only). See [requirements and device checks](docs/manual-sync.md#desktop-compatibility). Nested Mac pulls and desktop replacements still need review and manual placement.
+Desktop uploads edits automatically during **Sync now**. New notes at empty names can be placed automatically on local Windows NTFS and supported macOS volumes (including subfolders) and on supported Linux volumes (root only). Windows and macOS also update and delete existing notes. See [requirements and device checks](docs/manual-sync.md#desktop-compatibility). Other desktop pulls need review and manual placement.
 
 **0.3.6 Mac test** — Use [a disposable vault](docs/manual-sync.md#mac-036-disposable-vault-check) to receive new root notes and selected PDF/EPUB files with **Sync now**. Protected temporary copies can remain in `/private/tmp`.
 

@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import childProcess, { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { sendVerified } from "../src/sync/publication";
 import { runInNewContext } from "node:vm";
 import { createHash } from "node:crypto";
@@ -6,7 +7,14 @@ import { expect, test, vi } from "vitest";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import * as macDirectory from "../src/sync/macDirectory";
-import { macProducerScript, MacOccupiedError, publishMac, validMacPath } from "../src/sync/mac";
+import {
+  createStderrPhaseTracker,
+  macProducerScript,
+  MacOccupiedError,
+  produce,
+  publishMac,
+  validMacPath,
+} from "../src/sync/mac";
 import { disposableMacVault, runMacTrial, syntheticTransfer, trialBooks, trialSize } from "../src/sync/macTrial";
 import { digest } from "../src/library/assets";
 
@@ -21,6 +29,14 @@ function encodeCString(buf: Buffer, value: string) {
   const encoded = Buffer.from(value, "utf8");
   if (encoded.length >= buf.length) return -1;
   encoded.copy(buf, 0);
+  return 0;
+}
+
+// One regular file with a single link, as ATTR_CMN_OBJTYPE reports it.
+function regular(result: Buffer) {
+  result.writeUInt32LE(12, 0);
+  result.writeUInt32LE(1, 4);
+  result.writeUInt32LE(1, 8);
   return 0;
 }
 
@@ -64,6 +80,7 @@ test.each(["ok", "zero-byte", "move", "move then interrupt", "directory ACL", "f
       },
       __error: () => errno, access: () => fault === "vault" ? -1 : 0, fchdir: (fd: number) => fd === 3 || fd === 4 ? 0 : -1,
       fgetattrlist(fd: number, attrs: Buffer, result: Buffer) {
+        if (fd === 6 && attrs.readUInt32LE(4) === 8) return regular(result);
         if (fd !== 5 || attrs.readUInt32LE(4) !== 0x60000 || attrs.readUInt32LE(16) !== 1) return -1;
         result.writeUInt32LE(16);
         result.writeUInt32LE(flags, 8);
@@ -94,7 +111,7 @@ test.each(["ok", "zero-byte", "move", "move then interrupt", "directory ACL", "f
         if ((openFlags & 0x20000000) !== 0 && (openFlags & 0x100) !== 0) { errno[0] = 22; return -1; }
         if (openFlags === 0xb0a && name === stage) { files.set(name, source); return 5; }
         if (name === stage && fault !== "acl") { errno[0] = 13; return -1; }
-        if (openFlags === 0x20000002) return 6;
+        if (openFlags === 0x20000006) return 6;
         return -1;
       },
       close: () => 0, fsync: () => 0,
@@ -241,7 +258,8 @@ test.each([
     filesec_set_property: (_: unknown, key: number, value: string[]) => { if (key === 5) fileACL = value[0]!; return 0; },
     filesec_get_property: (_: unknown, _key: number, buf: Buffer) => { buf.writeUInt16LE(384); return 0; },
     calloc: (n: number) => Buffer.alloc(n),
-    fgetattrlist(_fd: number, _attrs: Buffer, result: Buffer) {
+    fgetattrlist(_fd: number, attrs: Buffer, result: Buffer) {
+      if (attrs.readUInt32LE(4) === 8) return regular(result);
       result.writeUInt32LE(16);
       result.writeUInt32LE(flags, 8);
       result.writeUInt32LE(1, 12);
@@ -280,7 +298,7 @@ test.each([
     openx_np(name: string, openFlags: number) {
       if ((openFlags & 0x20000000) !== 0 && (openFlags & 0x100) !== 0) { errno[0] = 22; return -1; }
       if (openFlags === 0xb0a && name === stage) { tempFiles.set(name, source); return 5; }
-      if (openFlags === 0x20000002) {
+      if (openFlags === 0x20000006) {
         if (cwdFd === 4 && name === stage + ".pub") { pubOpened = true; return 7; }
         if (cwdFd !== 3 && cwdFd !== 4) { publishedOpened = true; return 8; }
         return 6;
@@ -563,3 +581,61 @@ test.each(trialBooks)("stream %s through the shared publication gate", async (_,
   await sendVerified(child, trialSize, expected, syntheticTransfer(seed), async () => { prepared = true; });
   expect(prepared).toBe(true);
 }, 15000);
+
+test("F5 createStderrPhaseTracker buffers markers split across chunks and at EOF", () => {
+  const seen: string[] = [];
+  const tracker = createStderrPhaseTracker(phase => seen.push(phase));
+  tracker.push(Buffer.from("for"));
+  tracker.push(Buffer.from("ge-bind"));
+  tracker.push(Buffer.from("ings\nforge-occ"));
+  tracker.push(Buffer.from("upied"));
+  expect(seen).toEqual(["bindings"]);
+  tracker.flush();
+  expect(seen).toEqual(["bindings", "occupied"]);
+
+  // Multi-byte UTF-8 boundary noise plus trailing marker without newline.
+  const utf8 = Buffer.from("noise € forge-done");
+  const seen2: string[] = [];
+  const tracker2 = createStderrPhaseTracker(phase => seen2.push(phase));
+  tracker2.push(utf8.subarray(0, 7));
+  tracker2.push(utf8.subarray(7, 14));
+  tracker2.push(utf8.subarray(14));
+  tracker2.flush();
+  expect(seen2).toEqual(["done"]);
+});
+
+test("F5 produce() recognizes forge-occupied split across stderr data events", async () => {
+  const origPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const emitter = new EventEmitter();
+  const stdout = new EventEmitter();
+  const stderr = new EventEmitter();
+  let writeCount = 0;
+  const stdin = Object.assign(new EventEmitter(), {
+    write: (_data: Uint8Array, cb?: (err?: Error | null) => void) => {
+      writeCount++;
+      cb?.(null);
+      if (writeCount === 1) queueMicrotask(() => stdout.emit("data", Buffer.of(1)));
+      if (writeCount === 2) queueMicrotask(() => stdout.emit("data", Buffer.of(2)));
+    },
+    end: () => {
+      stderr.emit("data", Buffer.from("forge-occ"));
+      stderr.emit("data", Buffer.from("upied"));
+      queueMicrotask(() => emitter.emit("close", 1));
+    },
+  });
+  const fakeChild = Object.assign(emitter, { stdout, stderr, stdin });
+  const spawnSpy = vi.spyOn(childProcess, "spawn").mockReturnValue(fakeChild as unknown as ReturnType<typeof childProcess.spawn>);
+  try {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    const fakeDir = { fd: 3, close: async () => {} } as unknown as Parameters<typeof produce>[0];
+    const fakeTemp = { fd: 4, close: async () => {} } as unknown as Parameters<typeof produce>[1];
+    await expect(
+      produce(fakeDir, fakeTemp, async () => {}, "Note.md", 4, digest(Buffer.from("test")),
+        async append => append(Buffer.from("test").buffer), async () => {}, vaultPhys, tempPhys),
+    ).rejects.toBeInstanceOf(MacOccupiedError);
+    expect(spawnSpy).toHaveBeenCalledOnce();
+  } finally {
+    Object.defineProperty(process, "platform", origPlatform);
+    spawnSpy.mockRestore();
+  }
+});

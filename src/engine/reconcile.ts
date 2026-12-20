@@ -1,7 +1,11 @@
 import { blobSha, same } from "./content";
 import { note, parents, Slots, type PathRules } from "./paths";
 import { plan } from "./plan";
-import type { Approval, Backup, Conflict, Git, LocalAction, LocalEntry, Options, Outcome, Ports, Publication, SHA, State, Tracked, Tree } from "./types";
+import type { Approval, Backup, Conflict, Git, LocalAction, LocalEntry, Options, Outcome, Ports, Publication, ReplaceOutcome, Rescue, SHA, State, Tracked, Tree } from "./types";
+
+function didLand(outcome: ReplaceOutcome): boolean {
+  return typeof outcome === "boolean" ? outcome : outcome.landed;
+}
 
 function update(state: State, delta: Tracked[]): State {
   const next = new Map(state.tracked.map(t => [t.path, t]));
@@ -20,13 +24,19 @@ function enqueue(state: State, conflict: Conflict): State {
 }
 
 async function deliver(ports: Ports, options: Options, outcome: Outcome, state: State): Promise<State> {
-  if (!state.reports?.length) return state;
-  for (const conflict of state.reports) {
+  if (!state.reports?.length && !state.losses?.length) return state;
+  for (const conflict of state.reports ?? []) {
     if (!outcome.conflicts.includes(conflict)) outcome.conflicts.push(conflict);
     await options.onConflict?.(conflict);
   }
-  if (!options.onConflict) return state;
-  const { reports, ...rest } = state;
+  for (const path of state.losses ?? []) {
+    if (!outcome.losses?.includes(path)) outcome.losses = [...(outcome.losses ?? []), path];
+    await options.onLoss?.(path);
+  }
+  const rest = { ...state };
+  if (options.onConflict) delete rest.reports;
+  if (options.onLoss) delete rest.losses;
+  if (!options.onConflict && !options.onLoss) return state;
   await ports.store.save(rest);
   return rest;
 }
@@ -136,34 +146,50 @@ function protect(ports: Ports, state: State, action: LocalAction, sha: SHA | nul
   return { ...state, retained: [...(state.retained ?? []), { path, copy, bytes: expected, sha }] };
 }
 
+// Keep an edit displaced by the write itself. Once this is saved the original
+// can go: restore names, writes and reports the conflict copy.
+async function retain(state: State, path: string, bytes: Uint8Array): Promise<State> {
+  const sha = await blobSha(bytes);
+  const next = archive(state, path, sha, bytes, "Pre-swap edit");
+  return { ...next, retained: [...(next.retained ?? []), { path, copy: "", bytes, sha, unreported: true }] };
+}
+
+// Failing to reclaim a saved edit only leaves a private copy behind.
+async function release(rescue: Partial<Rescue> | null) {
+  try { await rescue?.releaseQuarantine?.(); } catch { /* already durable */ }
+}
+
 async function restore(ports: Ports, rules: Options & PathRules, state: State, local: LocalEntry[],
   remote: Tree, outcome: Outcome): Promise<State> {
   if (!state.retained?.length) return state;
   const slots = new Slots(p => ports.vault.pathKey(p), [...local, ...remote.entries]);
-  const retained = [];
-  for (const item of state.retained) {
-    if (remote.entries.some(e => e.kind === "file" && e.path === item.copy && e.sha === item.sha)) {
-      // Only release the full bytes. The independent effect record
-      // still guards a missing copy even after successful publication.
-      continue;
+  const retained = [...state.retained];
+  const published = new Set<number>();
+  for (let i = 0; i < retained.length; i++) {
+    let item = retained[i]!;
+    // Only release the full bytes. The independent effect record
+    // still guards a missing copy even after successful publication.
+    if (remote.entries.some(e => e.kind === "file" && e.path === item.copy && e.sha === item.sha)) published.add(i);
+    else if (!holds(local, item.copy, item.bytes)) {
+      const copy = slots.conflict(item.path, rules);
+      const action: LocalAction = { kind: "replace", path: copy, expected: null, bytes: item.bytes, after: [] };
+      ports.vault.preflight?.([action]);
+      // Owe the report before the copy can exist. A crash may repeat it.
+      item = retained[i] = { ...item, copy, unreported: true };
+      state = archive(update(state, [{ path: copy }]), copy, item.sha, item.bytes, "Intended write");
+      state = { ...remember(ports, state, copy, item.sha), retained: [...retained] };
+      await ports.store.save(state);
+      if (!didLand(await ports.vault.replace(copy, null, item.bytes))) throw new Error("Conflict rescue obstructed");
+      if (ports.vault.durableWrites) state = forget(state, copy);
+      local.push({ kind: "file", path: copy, bytes: item.bytes });
     }
-    if (holds(local, item.copy, item.bytes)) {
-      retained.push(item);
-      continue;
+    if (item.unreported) {
+      const { unreported, ...reported } = item;
+      retained[i] = reported;
+      state = { ...enqueue(state, { path: item.path, copy: item.copy }), retained: [...retained] };
     }
-    const copy = slots.conflict(item.path, rules);
-    const action: LocalAction = { kind: "replace", path: copy, expected: null, bytes: item.bytes, after: [] };
-    ports.vault.preflight?.([action]);
-    state = archive(update(state, [{ path: copy }]), copy, item.sha, item.bytes, "Intended write");
-    state = remember(ports, state, copy, item.sha);
-    await ports.store.save(state);
-    if (!await ports.vault.replace(copy, null, item.bytes)) throw new Error("Conflict rescue obstructed");
-    if (ports.vault.durableWrites) state = forget(state, copy);
-    retained.push({ ...item, copy });
-    local.push({ kind: "file", path: copy, bytes: item.bytes });
-    state = enqueue(state, { path: item.path, copy });
   }
-  state = { ...state, retained };
+  state = { ...state, retained: retained.filter((_, i) => !published.has(i)) };
   await ports.store.save(state);
   return deliver(ports, rules, outcome, state);
 }
@@ -174,6 +200,7 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
   if (!pending) return state;
   const tree = await git.tree();
   let next: State = settled;
+  let displaced: Partial<Rescue> | null = null;
   if (pending.kind === "push") {
     // The branch may have advanced or reverted our commit since the lost reply.
     let landed = await git.contains(tree.head, pending.commit);
@@ -200,6 +227,7 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
     if (landed) next = confirmed(settled, pending, rules);
   } else if (pending.action.kind === "replace") {
     const { path, copy, expected, after } = pending.action;
+    if (pending.quarantine) displaced = await vault.rescue?.(pending.quarantine, pending.action) ?? null;
     const base = settled.tracked.find(t => t.path === path)?.base;
     // A crash before a first exclusive create leaves no displaced bytes.
     // Retry only the original verified upstream version, with the original
@@ -236,25 +264,43 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
         next = protect(ports, next, pending.action, pending.beforeHash);
         next = enqueue(next, { path, copy });
       } else if (!holds(local, path, expected)) {
+        // The first copy was never reported. It may hold a later edit now.
+        const changed = local.some(e => e.path === copy && e.kind === "file");
+        if (changed) next = enqueue(next, { path, copy });
         const slots = new Slots(path => vault.pathKey(path), [...local, ...tree.entries]);
         const rescue = slots.conflict(path, rules);
         // Keep the original intent and bytes until the rescue has landed.
         vault.preflight?.([{ kind: "replace", path: rescue, expected: null, bytes: expected, after: [] }]);
-        let saved = update(settled, [{ path: rescue }]);
+        let saved = update(changed ? enqueue(settled, { path, copy }) : settled, [{ path: rescue }]);
         if (vault.buffered) {
           saved = remember(ports, saved, rescue, pending.beforeHash);
           saved = archive(saved, rescue, pending.beforeHash, expected, "Intended write");
         }
-        await store.save({ ...saved, pending });
-        if (!await vault.replace(rescue, null, expected)) throw new Error("Conflict rescue obstructed");
+        // Name the rescue in the intent too, so a restart recognises it.
+        await store.save({ ...saved, pending: { ...pending, action: { ...pending.action, copy: rescue } } });
+        if (!didLand(await vault.replace(rescue, null, expected))) throw new Error("Conflict rescue obstructed");
         next = update(next, [{ path: rescue, localSha: pending.beforeHash }]);
         next = protect(ports, next, { ...pending.action, copy: rescue }, pending.beforeHash);
         if (vault.buffered) next = archive(next, rescue, pending.beforeHash, expected, "Intended write");
         next = enqueue(remember(ports, next, rescue, pending.beforeHash), { path, copy: rescue });
       }
     }
+    if (displaced?.rescued) next = await retain(next, path, displaced.rescued);
+    // Nothing is held, though the place or its files may have been cleared. An
+    // empty place means no move, unless the note shows the write did happen.
+    // Without the place, only the unchanged note proves nothing was lost.
+    if (pending.quarantine && !displaced?.rescued && !displaced?.releaseQuarantine) {
+      const local = await vault.scan(state.tracked, state.notePlacements);
+      const landed = bytes ? holds(local, path, bytes) : !local.some(e => e.path === path);
+      if (displaced ? landed : !(expected && holds(local, path, expected))) {
+        next = archive(next, path, pending.beforeHash, expected, "Before write");
+        next = archive(next, path, pending.afterHash, bytes, "Intended write");
+        next = { ...next, losses: [...(next.losses ?? []), path] };
+      }
+    }
   }
   await store.save(next);
+  await release(displaced);
   return deliver(ports, rules, outcome, next);
 }
 
@@ -399,6 +445,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
         kind: "local" as const, action,
         beforeHash: expected && await blobSha(expected),
         afterHash: bytes && await blobSha(bytes),
+        quarantine: action.kind === "replace" ? await vault.quarantine?.(action) : undefined,
       };
       if (vault.buffered) {
         state = archive(state, path, pending.beforeHash, expected, "Before write");
@@ -411,22 +458,35 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
         await store.save(state);
         continue passes;
       }
-      const landed = action.kind === "replace"
-        ? await vault.replace(path, expected, bytes)
+      const result: ReplaceOutcome = action.kind === "replace"
+        ? await vault.replace(path, expected, bytes, pending.quarantine)
         : await vault.removeEmptyFolder(path);
-      if (!landed) {
+      if (!didLand(result)) {
         await store.save(state);
         continue passes;
       }
-      if (!await covered()) {
-        state = await recover(ports, rules, { ...state, pending }, outcome);
+      // Consume the whole result in one save, even if the copy is in doubt. It
+      // settles the quarantine, so recovery must not look there again.
+      const rescue = typeof result === "object" ? result : null;
+      if (rescue?.rescued) state = await retain(state, path, rescue.rescued);
+      const complete = await covered().catch(() => false);
+      const intent = rescue ? { ...pending, quarantine: undefined } : pending;
+      if (complete) {
+        state = protect(ports, update(state, action.after), action, pending.beforeHash);
+        state = vault.durableWrites ? forget(state, path) : remember(ports, state, path, pending.afterHash);
+        if (copy) state = enqueue(state, { path, copy });
+      }
+      await store.save(complete ? state : { ...state, pending: intent });
+      await release(rescue);
+      if (!complete) {
+        state = await recover(ports, rules, { ...state, pending: intent }, outcome);
         continue passes;
       }
-      state = protect(ports, update(state, action.after), action, pending.beforeHash);
-      state = vault.durableWrites ? forget(state, path) : remember(ports, state, path, pending.afterHash);
-      if (copy) state = enqueue(state, { path, copy });
-      await store.save(state);
       state = await deliver(ports, rules, outcome, state);
+      if (rescue?.rescued) {
+        state = await restore(ports, rules, state, await scan(), remote, outcome);
+        continue passes;
+      }
     }
     if (!work.remote.length) {
       if (work.local.length || (await git.tree()).head !== remote.head ||

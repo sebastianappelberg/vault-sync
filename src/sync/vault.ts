@@ -1,9 +1,9 @@
-import { MacOccupiedError, publishMac } from "./mac";
+import { MacOccupiedError, noFollowAny, prepareMac, publishMac, replaceMac, rescueMac, validMacPath } from "./mac";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Vault as Host } from "obsidian";
-import type { LocalAction, LocalEntry, State, Tracked, Vault } from "../engine";
+import type { LocalAction, LocalEntry, ReplaceOutcome, State, Tracked, Vault } from "../engine";
 import { blobSha, same } from "../engine/content";
 import { note, parents } from "../engine/paths";
 import { deleteWindows, publishWindows, removeEmptyFolderWindows, replaceWindows, windowsPath } from "./windows";
@@ -17,11 +17,11 @@ declare function require(module: "child_process"): {
     once(event: "close", callback: (code: number | null) => void): void;
   };
 };
-declare function require(module: "fs"): { constants: { O_RDONLY: number; O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number } };
+declare function require(module: "fs"): { constants: { O_RDONLY: number; O_WRONLY: number; O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number; O_NONBLOCK?: number } };
 declare function require(module: "process"): { platform: string };
 
 type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "configDir">;
-interface Identity { dev: bigint; ino: bigint; isFile(): boolean; isSymbolicLink(): boolean; nlink: bigint }
+interface Identity { dev: bigint; ino: bigint; isFile(): boolean; isFIFO(): boolean; isSymbolicLink(): boolean; nlink: bigint }
 interface Disk {
   open(path: string, flags: string | number, mode?: number): Promise<{
     fd: number;
@@ -292,7 +292,9 @@ export class Notes implements Vault {
 
   private async withFile<T>(path: string, use: (file: Awaited<ReturnType<Disk["open"]>>) => Promise<T>) {
     if (!this.disk) throw incomplete();
-    const file = await this.disk.open(this.absolute(path), "r");
+    // Don't wait for a writer if a FIFO took the name. Windows has no such flag.
+    const { O_RDONLY, O_NONBLOCK = 0 } = require("fs").constants;
+    const file = await this.disk.open(this.absolute(path), O_RDONLY | O_NONBLOCK);
     try {
       const actual = await file.stat({ bigint: true });
       const named = await this.disk.lstat(this.absolute(path), { bigint: true });
@@ -314,6 +316,114 @@ export class Notes implements Vault {
     return !!this.disk && this.platform === "win32" && safe(path) && note(path, this) && windowsPath(this.root, path);
   }
 
+  protected get macReplacer(): typeof replaceMac | undefined {
+    return this.platform === "darwin" && require("process").platform === "darwin" ? replaceMac : undefined;
+  }
+
+  canMacReplace(path: string) {
+    return !!this.disk && this.platform === "darwin" && !!this.macReplacer &&
+      safe(path) && validMacPath(path) && note(path, this);
+  }
+
+  private canAutoReplace(path: string) {
+    return this.canWindowsReplace(path) || this.canMacReplace(path);
+  }
+
+  async quarantine({ path, expected }: LocalAction) {
+    return expected && this.canMacReplace(path) ? prepareMac() : undefined;
+  }
+
+  rescue(quarantine: string, { path, expected, bytes }: LocalAction) {
+    return rescueMac(quarantine, path, expected, bytes);
+  }
+
+  // Obsidian runs its file operations one at a time, and process is the public
+  // way to join that queue. Its callback is synchronous, so a commit inside it
+  // starts after any save already writing and finishes before the next begins.
+  // Throwing from the callback makes process skip its own write.
+  // Its read waits forever if a FIFO took the name, so watch until it returns.
+  private async exclusively(path: string, commit: () => void) {
+    const done = new Error("Committed"), refused = new Error("Refused");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let ran = false, fifo = false, over = false;
+    const stop = () => { over = true; clearTimeout(timer); };
+    const watch = new Promise<never>((_, reject) => {
+      const next = () => {
+        timer = setTimeout(() => this.releaseFifo(path, () => {
+          // The callback has begun or the call has ended. Leave the path alone.
+          if (over) return false;
+          return fifo = true;
+        }).then(() => { if (!over) next(); }, reject), 50);
+      };
+      next();
+    });
+    try {
+      await Promise.race([watch, this.host.adapter.process(path, () => {
+        stop();
+        if (fifo) throw refused;
+        ran = true;
+        commit();
+        throw done;
+      })]);
+    } catch (error) {
+      if (error === done) return true;
+      if (error === refused || !ran && (error as { code?: string })?.code === "ENOENT") return false;
+      throw error;
+    } finally { stop(); }
+    throw incomplete();
+  }
+
+  // Opening a FIFO for writing lets a waiting reader go on, and closing it
+  // unwritten ends that read empty. Without a reader yet, look again later.
+  private async releaseFifo(path: string, found: () => boolean) {
+    const disk = this.disk!, name = this.absolute(path);
+    let stat: Identity;
+    try { stat = await disk.lstat(name, { bigint: true }); }
+    catch { return; } // the pending read reports this itself
+    if (!stat.isFIFO() || !found()) return;
+    const { O_WRONLY, O_NONBLOCK = 0 } = require("fs").constants;
+    try { await (await disk.open(name, O_WRONLY | O_NONBLOCK | noFollowAny)).close(); }
+    catch (error) {
+      const code = (error as { code?: string })?.code;
+      if (code === "ENXIO" || code === "ENOENT") return;
+      throw new SyncError(`${path} is no longer a regular file, and Obsidian may still be waiting to read it. Quit Obsidian, move that item out of the vault, then reopen Obsidian and sync again.`);
+    }
+  }
+
+  private async macPrecheck(path: string, expected: Uint8Array): Promise<boolean> {
+    let dir = "";
+    for (const part of [...parents(path), path]) {
+      let items: Item[];
+      try { items = await this.list(dir); }
+      catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") return false;
+        throw error;
+      }
+      const matches = items.filter(i => this.pathKey(i.path) === this.pathKey(part));
+      if (matches.length !== 1 || matches[0]!.path !== part) return false;
+      const item = matches[0]!;
+      if (item.kind === "symlink") throw incomplete();
+      if (part === path) {
+        if (item.kind !== "file" || item.size !== expected.length) return false;
+      } else {
+        if (item.kind !== "folder") return false;
+        dir = part;
+      }
+    }
+    if (typeof this.host.adapter.stat === "function") {
+      const stat = await this.host.adapter.stat(path);
+      if (!stat || stat.type !== "file" || stat.size !== expected.length) return false;
+    }
+    try {
+      return await this.withFile(path, async file => same(new Uint8Array(await file.readFile()), expected));
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return false;
+      throw error;
+    }
+  }
+
   manualPull({ kind, path, expected, bytes }: LocalAction) {
     if (!this.disk) return false;
     if (kind === "removeEmptyFolder") {
@@ -322,7 +432,7 @@ export class Notes implements Vault {
       return !this.canRemoveEmptyFolder(path);
     }
     if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
-    if (expected && this.canWindowsReplace(path)) return false;
+    if (expected && this.canAutoReplace(path)) return false;
     return !bytes || !!expected || !this.atomicCreate(path, bytes);
   }
 
@@ -354,7 +464,7 @@ export class Notes implements Vault {
   private desktopGuard(path: string, expected: Uint8Array | null, bytes: Uint8Array) {
     // Only the open vault root is fixed.
     if (this.disk && !expected && this.atomicCreate(path, bytes)) return;
-    if (this.disk && expected && this.canWindowsReplace(path)) return;
+    if (this.disk && expected && this.canAutoReplace(path)) return;
     if (this.disk && (expected || path.includes("/")))
       throw new SyncError(`Pending desktop pull of ${path}. Save your version under a separate name, then copy the GitHub version here manually and retry. Desktop cannot safely replace files or create through subfolders.`);
     if (this.disk && this.platform !== "linux")
@@ -610,7 +720,7 @@ export class Notes implements Vault {
   preflight(actions: LocalAction[]) {
     const canRemove = (a: LocalAction) => a.kind === "removeEmptyFolder"
       ? this.canRemoveEmptyFolder(a.path)
-      : !!a.expected && this.canWindowsReplace(a.path);
+      : !!a.expected && this.canAutoReplace(a.path);
     const pendingRemovals = () => actions.filter(a => !a.bytes && !canRemove(a)).map(a => a.path);
     for (const { kind, path, expected, bytes } of actions) {
       if (kind === "removeEmptyFolder") {
@@ -622,7 +732,7 @@ export class Notes implements Vault {
       }
       if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
       if (!bytes) {
-        if (expected && this.canWindowsReplace(path)) continue;
+        if (expected && this.canAutoReplace(path)) continue;
         throw new SyncError("Pending local removal of " + pendingRemovals().join(", ") +
           ". Back up and review these paths against GitHub. Move them outside the vault manually or edit notes to keep them. Run Sync now again.");
       }
@@ -659,10 +769,19 @@ export class Notes implements Vault {
     }
   }
 
-  async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null) {
+  async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome> {
     if (!safe(path) || !note(path, this)) throw incomplete();
+    if (expected && this.canMacReplace(path)) {
+      // Only a journaled location may receive the displaced note.
+      if (!quarantine) throw incomplete();
+      if (!await this.macPrecheck(path, expected)) return false;
+      const result = await this.macReplacer!(this.root, quarantine, path, expected, next,
+        commit => this.exclusively(path, commit));
+      if (result.landed && !(next ? same(await this.read(path), next) : await this.absent(path))) throw incomplete();
+      return result.landed && result;
+    }
     if (!next) {
-      if (!expected || !this.canWindowsReplace(path)) throw incomplete();
+      if (!expected || !this.canAutoReplace(path)) throw incomplete();
       const removed = await deleteWindows(this.root, path, expected.length, bytesToHex(sha256(expected)));
       if (!removed) return false;
       if (!await this.absent(path)) throw incomplete();
