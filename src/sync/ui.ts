@@ -6,7 +6,7 @@ import { SyncError } from "./error";
 import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
 import { same } from "../engine/content";
-import type { Result } from "./scheduler";
+import { syncResult, type Result } from "./scheduler";
 import { Notes } from "./vault";
 
 function versionView(modal: Modal, urls: string[], label: string, filename: string, bytes: Uint8Array) {
@@ -178,17 +178,18 @@ export function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
 }
 
 export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, automatic?: { poll: boolean }): Promise<Result> {
-  let outcome: Result = "review";
+  let outcome: Result = "retry";
   let review: PullReview | undefined;
   const lines = new Set<string>();
-  let status = "Sync paused. No bulk approval granted.";
+  let status = "Changes not approved. Run Sync now to review again.";
   try {
     await plugin.manual.exclusive(async () => {
       const key = plugin.getSecret("syncKey") ?? "";
       if (automatic) {
-        if (!plugin.autoEnabled() || !key) return;
+        if (!plugin.autoEnabled()) return;
+        if (!key) { outcome = "key"; return; }
         if (automatic.poll && await plugin.manual.unchanged(key)) {
-          outcome = "done";
+          outcome = "unchanged";
           return;
         }
         if (!plugin.autoEnabled()) return;
@@ -200,8 +201,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
       try {
         await plugin.manual.run(vault, key, plugin.settings.deviceName || "Device", result => {
           review = result.review;
-          outcome = review || result.status === "approval" || result.skipped.length ? "review" :
-            result.status === "synced" ? "done" : "retry";
+          outcome = syncResult(result);
           for (const { path, copy } of result.conflicts) {
             const message = `Conflict at ${path} saved as ${copy}`;
             // Deliver immediately, before the journal acknowledges the report.
@@ -214,7 +214,10 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
             lines.add(message);
           }
           for (const path of result.skipped) lines.add("Skipped obstructed path " + path);
-          if (result.status === "synced") status = result.skipped.length ? "Finished with skipped paths." : "Notes synced.";
+          if (result.status === "synced") status = result.skipped.length
+            ? "Some paths were skipped. Check for conflicting names, file types or folder spelling on both sides. " +
+              "Back up before making changes, then run Sync now again."
+            : "Notes synced.";
           if (result.status === "retry") status = "Sync incomplete. Check for changes or branch protection and retry.";
         }, (repo, changes) => automatic ? Promise.resolve(false) : confirmChanges(plugin, repo, changes), automatic ? undefined : {
           selection: preferences(plugin, connection(plugin.app)?.generation).selection, vault, review: change => reviewLibraryChange(plugin, change),
@@ -230,7 +233,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
     });
   } catch (error) {
     status = failure(error);
-    outcome = error instanceof MissingJournal ? "review" : "retry";
+    outcome = error instanceof MissingJournal ? "journal" : "retry";
   }
   if (automatic) return outcome;
   if (!lines.size && status === "Notes synced.") new Notice(status);
@@ -287,7 +290,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
   if (existing) {
     if (Platform.isDesktopApp || Platform.isAndroidApp) {
       new Setting(container).setName("Automatic note sync on this device")
-        .setDesc("Starts immediately. Includes attachments and deletions. Use Sync now for reviews and library transfers.")
+        .setDesc("Starts immediately. Includes attachments and deletions. Use Sync now below to review paused changes, see skipped paths or transfer library files. Automatic sync resumes once reviews are resolved.")
         .addToggle(toggle => toggle.setValue(plugin.autoEnabled()).onChange(value => {
           plugin.setAuto(existing.generation, value);
           toggle.setValue(plugin.autoEnabled());

@@ -1,4 +1,30 @@
-export type Result = "done" | "review" | "retry";
+import type { Outcome } from "../engine";
+
+const pauses = {
+  done: "", unchanged: "", retry: "", skipped: "",
+  approval: "Review bulk changes · Sync now",
+  rollback: "Check local changes · Sync now",
+  missing: "Check missing files · Sync now",
+  placement: "Check older download · Sync now",
+  pulls: "Manual pulls · Sync now",
+  key: "Enter sync key in settings",
+  journal: "Journal missing · Sync now",
+};
+
+export type Result = keyof typeof pauses;
+
+export function syncResult(result: Outcome): Result {
+  if (result.review) return "pulls";
+  if (result.status === "approval") {
+    const changes = result.approvals;
+    if (changes.some(c => c.direction === "rollback" && c.observed === null)) return "missing";
+    if (changes.some(c => c.direction === "rollback")) return "rollback";
+    if (changes.some(c => c.direction === "placement")) return "placement";
+    return "approval";
+  }
+  if (result.status === "retry") return "retry";
+  return result.skipped.length ? "skipped" : "done";
+}
 
 export function visible(path: string) {
   return !path.split("/").some(part => part.startsWith("."));
@@ -14,7 +40,8 @@ export class Scheduler {
   private enabled = false;
   private active = false;
   private online = true;
-  private paused = false;
+  private pause = "";
+  private skipped = false;
   private generation = 0;
   private due = 0;
   private retryAt = 0;
@@ -25,7 +52,8 @@ export class Scheduler {
   enable(value: boolean) {
     this.enabled = value;
     this.generation++;
-    this.paused = false;
+    this.pause = "";
+    this.skipped = false;
     this.wake();
   }
 
@@ -62,10 +90,11 @@ export class Scheduler {
     if (this.stopped) return;
     if (!this.enabled) return this.show("");
     if (this.running || this.manualPending) return;
-    if (this.paused) return this.show("Review · Sync now");
+    if (this.pause) return this.show(this.pause);
     if (!this.online) return this.show("Offline");
     if (!this.active) return this.show("Paused");
-    this.show(this.retryAt ? "Retrying · Sync now" : this.due ? "Pending" : "Synced");
+    this.show(this.retryAt ? "Retrying · Sync now" : this.due ? "Pending" :
+      this.skipped ? "Paths skipped · Sync now for details" : "Synced");
     const at = Math.max(this.retryAt, this.due || Date.now() + 20000);
     this.timer = setTimeout(() => {
       const poll = !this.due;
@@ -97,7 +126,9 @@ export class Scheduler {
     try { result = await task(); }
     catch { result = "retry"; }
     if (this.stopped || generation !== this.generation) return;
-    this.paused = result === "review";
+    this.pause = pauses[result];
+    // A ref-only poll cannot tell whether a local obstruction cleared.
+    if (result !== "unchanged") this.skipped = result === "skipped";
     if (result === "retry") {
       this.delay = Math.min(300000, this.delay * 2 || 5000);
       this.retryAt = Date.now() + this.delay;

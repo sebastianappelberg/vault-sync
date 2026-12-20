@@ -59,7 +59,7 @@ test("changes during a run get one follow-up, manual waits and consumes pending 
   const queued = scheduler.manual(manual);
   scheduler.edit();
   expect(manual).not.toHaveBeenCalled();
-  finish("review");
+  finish("approval");
   await queued;
   expect(manual).toHaveBeenCalledOnce();
   await tick(10000);
@@ -68,15 +68,15 @@ test("changes during a run get one follow-up, manual waits and consumes pending 
 
 test("review survives edits, reconnect and cancellation until a successful manual run", async () => {
   const { scheduler, run, show } = fixture();
-  run.mockResolvedValueOnce("review");
+  run.mockResolvedValueOnce("approval");
   scheduler.enable(true);
   await tick(0);
   scheduler.edit();
   scheduler.network(true);
-  await scheduler.manual(async () => "review");
+  await scheduler.manual(async () => "approval");
   await tick(90000);
   expect(run).toHaveBeenCalledOnce();
-  expect(show).toHaveBeenLastCalledWith("Review · Sync now");
+  expect(show).toHaveBeenLastCalledWith("Review bulk changes · Sync now");
   await scheduler.manual(async () => "done");
   await tick(20000);
   expect(run.mock.calls[1]).toEqual([true]);
@@ -103,4 +103,23 @@ test("failures retry full passes with backoff, reconnect wakes up, disable and u
   scheduler.enable(true);
   await tick(60000);
   expect(run).toHaveBeenCalledTimes(4);
+});
+
+test("skips stay visible through idle checks without blocking edits or manual resumption", async () => {
+  const { scheduler, run, show } = fixture();
+  run.mockResolvedValueOnce("skipped").mockResolvedValueOnce("unchanged");
+  scheduler.enable(true);
+  await tick(20000);
+  expect(run.mock.calls).toEqual([[false], [true]]);
+  expect(show).toHaveBeenLastCalledWith("Paths skipped · Sync now for details");
+  await scheduler.manual(async () => "missing");
+  scheduler.edit();
+  await tick(30000);
+  expect(show).toHaveBeenLastCalledWith("Check missing files · Sync now");
+  expect(run).toHaveBeenCalledTimes(2);
+  await scheduler.manual(async () => "skipped");
+  scheduler.edit();
+  await tick(2000);
+  expect(run.mock.calls[2]).toEqual([false]);
+  expect(show).toHaveBeenLastCalledWith("Synced");
 });

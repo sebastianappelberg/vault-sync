@@ -14,6 +14,7 @@ import { GitHub } from "../src/github/git";
 import type { Http } from "../src/github/http";
 
 import { Manual } from "../src/sync/manual";
+import { syncResult } from "../src/sync/scheduler";
 import { activate, connection, Journal } from "../src/sync/store";
 import { linkHelpers, linkUnnamed, Notes, RMDIR_MAC_SCRIPT } from "../src/sync/vault";
 import {
@@ -2441,8 +2442,11 @@ test("F1 durableWrites is false on win32, manual and Android and retains rollbac
     await fs.unlink(join(root, "README.md"));
     const afterNoteLoss = await run();
     expect(afterNoteLoss.outcome.status).toBe("approval");
+    expect(syncResult(afterNoteLoss.outcome)).toBe("missing");
     expect(afterNoteLoss.outcome.approvals[0]).toMatchObject({ direction: "rollback", paths: ["README.md"] });
     expect(s.read("README.md")).toBe("initial");
+    await fs.writeFile(join(root, "README.md"), "initial");
+    expect(syncResult(await d.run())).toBe("done");
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
@@ -3294,4 +3298,91 @@ test("pre-automatic journals check interrupted pushes before trusting idle polls
   expect(await d.manual.unchanged("fake")).toBe(true);
   await journal.save(pending);
   expect(await d.manual.unchanged("fake")).toBe(false);
+});
+
+test("win32 local creations and later edits upload despite a blocked path and survive subsequent passes", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-upload-"));
+  try {
+    const s = await server();
+    await s.put("blocked.md", "target", "120000");
+    await fs.writeFile(join(root, "README.md"), "initial");
+    await fs.writeFile(join(root, "blocked.md"), "local");
+    const d = await desktop(s, root, "win32");
+    const path = join(root, "New.md");
+    for (const value of ["", "written"]) {
+      await fs.writeFile(path, value);
+      const result = await d.run();
+      expect(result.skipped).toEqual(["blocked.md"]);
+      expect(syncResult(result)).toBe("skipped");
+      expect(s.entries().some(e => e.path === "New.md")).toBe(true);
+      expect(s.read("New.md")).toBe(value);
+      expect(syncResult(await d.run())).toBe("skipped");
+      expect(await fs.readFile(path, "utf8")).toBe(value);
+    }
+    await s.put("blocked.md", null);
+    expect(syncResult(await d.run())).toBe("done");
+    expect(s.read("blocked.md")).toBe("local");
+    expect(await fs.readFile(path, "utf8")).toBe("written");
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test.each([1, 2])("single win32 client with %i local creations missing after upload", async count => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-missing-"));
+  try {
+    const s = await server();
+    const d = await desktop(s, root, "win32");
+    await fs.writeFile(join(root, "README.md"), "initial");
+    const names = ["A.md", "B.md", "C.md", "D.md"];
+    for (const name of names) await fs.writeFile(join(root, name), name);
+    expect(syncResult(await d.run())).toBe("done");
+    expect(s.entries()).toHaveLength(5);
+    const missing = names.slice(0, count);
+    for (const name of missing) {
+      expect(s.read(name)).toBe(name);
+      expect(await fs.readFile(join(root, name), "utf8")).toBe(name);
+      // Inject a physical disappearance after the successful upload.
+      await fs.unlink(join(root, name));
+    }
+    const result = await d.run();
+    expect(result.skipped).toEqual([]);
+    if (count === 1) {
+      expect(syncResult(result)).toBe("done");
+      expect(s.entries().map(e => e.path)).not.toContain("A.md");
+    } else {
+      expect(syncResult(result)).toBe("approval");
+      expect(result.approvals).toEqual([{ direction: "push", paths: missing, head: s.head }]);
+      for (const name of missing) {
+        expect(s.read(name)).toBe(name);
+        await fs.writeFile(join(root, name), name);
+      }
+      expect(syncResult(await d.run())).toBe("done");
+    }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("single win32 client retains rollback review after uploading an edit to a download", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-downloaded-"));
+  try {
+    const s = await server();
+    const d = await desktop(s, root, "win32");
+    // Simulate only the initial Windows placement on non-NTFS hosts.
+    d.vault.atomicCreate = path => path === "README.md";
+    d.vault.replace = async (path, expected, next) => {
+      if (expected || !next) return false;
+      await fs.writeFile(join(root, path), next, { flag: "wx" });
+      return true;
+    };
+    expect(syncResult(await d.run())).toBe("done");
+    const file = join(root, "README.md");
+    await fs.writeFile(file, "edited");
+    expect(syncResult(await d.run())).toBe("rollback");
+    expect(syncResult(await d.run(true))).toBe("done");
+    expect(s.read("README.md")).toBe("edited");
+    expect(await fs.readFile(file, "utf8")).toBe("edited");
+    await fs.unlink(file);
+    const result = await d.run();
+    expect(syncResult(result)).toBe("missing");
+    expect(result.approvals[0]).toMatchObject({ direction: "rollback", observed: null, paths: ["README.md"] });
+    expect(s.read("README.md")).toBe("edited");
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
 });

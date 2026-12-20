@@ -20,10 +20,26 @@ test("automatic sync preserves warnings, refuses approval without a dialog and n
     getSecret: () => "fake", autoEnabled: () => true, settings: { deviceName: "Tablet" },
     app: { vault: { configDir: ".obsidian", adapter: { getFullPath: () => "/storage/emulated/0/test" } } },
   } as unknown as VaultSyncPlugin;
-  expect(await runSync(plugin, false, { poll: false })).toBe("review");
+  expect(await runSync(plugin, false, { poll: false })).toBe("approval");
   expect(run.mock.calls[0]![5]).toBeUndefined();
   expect(await run.mock.calls[0]![4]("me/test", [])).toBe(false);
   expect(modal).not.toHaveBeenCalled();
   expect(notice).toHaveBeenCalledWith(expect.stringContaining("saved as copy"), 0);
   expect(notice).toHaveBeenCalledWith(expect.stringContaining("lost was interrupted"), 0);
+});
+
+test("automatic sync distinguishes missing credentials, idle polls and obstructed paths", async () => {
+  const run = vi.fn<Manual["run"]>(async (_vault, _key, _device, report) => {
+    report({ status: "synced", skipped: ["blocked.md"], approvals: [], conflicts: [] });
+  });
+  const plugin = {
+    manual: { exclusive: (task: () => Promise<void>) => task(), run, unchanged: async () => true },
+    getSecret: vi.fn().mockReturnValueOnce(null).mockReturnValue("fake"),
+    autoEnabled: () => true, settings: { deviceName: "Tablet" },
+    app: { vault: { configDir: ".obsidian", adapter: { getFullPath: () => "/storage/emulated/0/test" } } },
+  } as unknown as VaultSyncPlugin;
+  expect(await runSync(plugin, false, { poll: false })).toBe("key");
+  expect(await runSync(plugin, false, { poll: false })).toBe("skipped");
+  expect(await runSync(plugin, false, { poll: true })).toBe("unchanged");
+  expect(run).toHaveBeenCalledOnce();
 });
