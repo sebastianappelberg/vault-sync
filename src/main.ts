@@ -1,5 +1,7 @@
 import { Manual } from "./sync/manual";
-import { setup, syncNow } from "./sync/ui";
+import { Scheduler, visible } from "./sync/scheduler";
+import { connection } from "./sync/store";
+import { runSync, setup, syncNow } from "./sync/ui";
 import { apiVersion, Platform, Plugin, PluginSettingTab, requestUrl, Setting, type App } from "obsidian";
 import { httpOver, type Http } from "./github/http";
 import { DiagnosticsModal, PROTOCOL_ACTION } from "./diagnostics/modal";
@@ -21,6 +23,52 @@ function defaultDeviceName(): string {
 }
 
 export default class VaultSyncPlugin extends Plugin {
+  private status?: HTMLElement;
+  private disposed = false;
+  private readonly autoSlot = "forge-vault-sync:auto";
+  readonly scheduler = new Scheduler(poll => runSync(this, false, { poll }), text => {
+    this.status?.setText(text ? "Notes · " + text : "");
+    this.status?.toggle(text !== "");
+  });
+
+  autoEnabled() {
+    if (this.disposed || typeof this.app.loadLocalStorage !== "function") return false;
+    const generation = connection(this.app)?.generation;
+    return !!generation && this.app.loadLocalStorage(this.autoSlot) === generation;
+  }
+
+  setAuto(generation: string, value: boolean) {
+    this.app.saveLocalStorage(this.autoSlot, value ? generation : null);
+    this.refreshAuto();
+  }
+
+  refreshAuto() {
+    this.scheduler.enable(this.autoEnabled());
+  }
+
+  private startAuto() {
+    if (this.disposed || !(Platform.isDesktopApp || Platform.isAndroidApp)) return;
+    this.status = Platform.isDesktopApp ? this.addStatusBarItem() :
+      document.body.createDiv({ cls: "forge-mobile-sync" });
+    this.status.hide();
+    this.register(() => this.status?.remove());
+    const changed = (file: { path: string }, old?: string) => {
+      if (visible(file.path) || (old && visible(old))) this.scheduler.edit();
+    };
+    const vault = this.app.vault;
+    this.registerEvent(vault.on("create", changed));
+    this.registerEvent(vault.on("modify", changed));
+    this.registerEvent(vault.on("delete", changed));
+    this.registerEvent(vault.on("rename", changed));
+    const foreground = () => this.scheduler.foreground(!document.hidden);
+    this.registerDomEvent(document, "visibilitychange", foreground);
+    this.registerDomEvent(window, "online", () => this.scheduler.network(true));
+    this.registerDomEvent(window, "offline", () => this.scheduler.network(false));
+    this.scheduler.network(navigator.onLine);
+    foreground();
+    this.refreshAuto();
+  }
+
   readonly manual = new Manual(this.app, obsidianHttp);
   override settings: VaultSyncSettings = { ...DEFAULT_SETTINGS };
   diagnosticsModal: DiagnosticsModal | null = null;
@@ -32,7 +80,13 @@ export default class VaultSyncPlugin extends Plugin {
   private readonly memorySecrets = new Map<string, string>();
 
   override async onload(): Promise<void> {
+    this.register(() => {
+      this.disposed = true;
+      this.scheduler.stop();
+    });
     await this.loadSettings();
+    if (this.disposed) return;
+    this.app.workspace.onLayoutReady(() => this.startAuto());
     this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void syncNow(this) });
     if (!this.settings.deviceName) this.settings.deviceName = defaultDeviceName();
 

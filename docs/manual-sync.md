@@ -11,6 +11,19 @@
 9. On GitHub add a file named `X`. Before pulling it, create `X/n.md` on Android and sync. Check that the notice identifies the remote conflict copy and that both files appear on GitHub.
 10. Run the library test below before cleanup. Open **Run diagnostics** and check its separate setup. Revoke test keys and discard the test data after testing.
 
+## Automatic note sync
+
+Use only disposable data. Follow steps 1–3 above, then run **Sync now** on both devices with at least 15 small notes. Resolve any pending reviews. Leave automatic sync off for the manual tests.
+
+1. Enable **Automatic note sync on this device** in Forge Vault Sync settings on each device. It starts immediately. Create a root note, type several edits, then wait about two seconds after the last save. Check the commit on main. Move or delete a note and check again.
+2. Add a root note on main. Expect it on the active device after about 20 seconds plus sync time. Repeat while Obsidian is hidden and bring it back. Check the desktop status bar or Android badge. Linux still requires manual placement for nested pulls, replacements and deletions.
+3. Edit offline, then reconnect. Check that the edit arrives on main. Edit another note while a sync is running and verify it arrives too. Once settled, expect no extra commits. Library transfers still require **Sync now**.
+4. Delete more than a fifth of the notes locally. Expect **Review · Sync now** without a dialog. Run **Sync now**, cancel, verify main is unchanged, then retry and approve only intended changes. Turn the switch off and check that later edits stay local.
+
+The switch belongs to this vault on this device and resets for a new connection. Without secret storage, re-enter the key after restarting. Returning to the foreground and reconnecting trigger a fresh pass. Failures retry after five seconds, doubling up to five minutes. Run **Sync now** for error details. Reviews pause automatic runs until resolved. Conflict and recovery notices still appear immediately. Turning off automatic sync or disabling the plugin stops scheduling and lets a sync already underway finish safely.
+
+Both modes use the same journal, deletion checks, recovery versions and platform limits. Idle checks use the last reconciled main ref and its ETag when available. Pending recovery, including Android notes still held after deletion, can require full passes even when main is unchanged. Check battery use and responsiveness on the tablet.
+
 ## 0.3.8 device check
 
 Use only disposable vaults and a disposable private repository, set up as in steps 1 to 3 above. None of this has been proven on a real device yet. Start with at least 15 small notes, some in folders, and one small image, synced to the Mac and the tablet. "On GitHub" means changing `main` on the website or from a Git checkout. After each such change, choose **Sync now** on the device.
@@ -132,7 +145,7 @@ Android updates to existing files need plain UTF-8 without a BOM for atomic text
 
 ### Android note deletions
 
-A note deleted on GitHub is removed from the tablet during **Sync now**, including notes in folders, images and other small files. The prompt for removing more than a fifth of the notes stays. Empty folders are left in place. If GitHub needs an empty folder gone, its removal still waits for you.
+A note deleted on GitHub is removed from the tablet during either kind of note sync, including notes in folders, images and other small files. The prompt for removing more than a fifth of the notes stays. Empty folders are left in place. If GitHub needs an empty folder gone, its removal still waits for you.
 
 Avoid changing notes with another app on the same device while a sync runs. Changes made elsewhere and delivered through GitHub, such as by the AI workspace, are fine at any time.
 

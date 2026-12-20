@@ -1,0 +1,29 @@
+import { expect, test, vi } from "vitest";
+import type VaultSyncPlugin from "../src/main";
+import type { Manual } from "../src/sync/manual";
+import { runSync } from "../src/sync/ui";
+
+const { modal, notice } = vi.hoisted(() => ({ modal: vi.fn(), notice: vi.fn() }));
+vi.mock("obsidian", () => ({
+  Platform: { isAndroidApp: true },
+  Modal: class { constructor() { modal(); } },
+  Notice: class { constructor(text: string, duration: number) { notice(text, duration); } },
+}));
+
+test("automatic sync preserves warnings, refuses approval without a dialog and never starts the library", async () => {
+  const run = vi.fn<Manual["run"]>(async (_vault, _key, _device, report, approve) => {
+    report({ status: "approval", skipped: [], approvals: [], conflicts: [{ path: "note", copy: "copy" }], losses: ["lost"] });
+    return await approve("me/test", []).then(() => {});
+  });
+  const plugin = {
+    manual: { exclusive: (task: () => Promise<void>) => task(), run },
+    getSecret: () => "fake", autoEnabled: () => true, settings: { deviceName: "Tablet" },
+    app: { vault: { configDir: ".obsidian", adapter: { getFullPath: () => "/storage/emulated/0/test" } } },
+  } as unknown as VaultSyncPlugin;
+  expect(await runSync(plugin, false, { poll: false })).toBe("review");
+  expect(run.mock.calls[0]![5]).toBeUndefined();
+  expect(await run.mock.calls[0]![4]("me/test", [])).toBe(false);
+  expect(modal).not.toHaveBeenCalled();
+  expect(notice).toHaveBeenCalledWith(expect.stringContaining("saved as copy"), 0);
+  expect(notice).toHaveBeenCalledWith(expect.stringContaining("lost was interrupted"), 0);
+});

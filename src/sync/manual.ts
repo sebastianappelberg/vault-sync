@@ -1,13 +1,26 @@
 import { Assets } from "../library/assets";
 import { syncLibrary, type Library } from "../library/sync";
 import { reconcile, type Approval, type Outcome, type Vault } from "../engine";
-import { GitHub } from "../github/git";
+import { GitHub, type MainRef } from "../github/git";
 import type { Http } from "../github/http";
 import { SyncError } from "./error";
 import { activate, connection, Journal, MissingJournal } from "./store";
 import type { App } from "obsidian";
 
 export class Manual {
+  private checked?: { generation: string; ref: MainRef };
+
+  async unchanged(key: string) {
+    const target = connection(this.app);
+    const last = this.checked;
+    if (!target || !last || last.generation !== target.generation ||
+        await new Journal(target).needsRecovery()) return false;
+    const ref = await GitHub.poll(this.http, target.name, key, last.ref);
+    if (ref.head !== last.ref.head) return false;
+    last.ref = ref;
+    return true;
+  }
+
   private busy = false;
   constructor(private app: Pick<App, "loadLocalStorage" | "saveLocalStorage">, private http: Http) {}
 
@@ -46,6 +59,7 @@ export class Manual {
 
   async run(vault: Vault, key: string, device: string, report: (outcome: Outcome) => void,
     approve: (repository: string, changes: Approval[]) => Promise<boolean>, library?: Library) {
+    this.checked = undefined;
     const target = connection(this.app);
     if (!target || !key) throw new SyncError("Open Forge Vault Sync settings to connect a repository and enter your sync key.");
     const git = await GitHub.connect(this.http, target.name, key, target.id);
@@ -61,6 +75,7 @@ export class Manual {
         onConflict: conflict => report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] }),
         onLoss: path => report({ status: "retry", conflicts: [], losses: [path], skipped: [], approvals: [] }),
       });
+      const verified = git.main;
       report(result);
       try {
         if (result.status === "synced" && library && library.selection.mode !== "none") {
@@ -70,6 +85,9 @@ export class Manual {
       } finally {
         if (result.status !== "approval") await vault.tidy?.(() => store.load());
       }
+      // Use the ref verified by reconcile, never a later, unprocessed head.
+      if (result.status === "synced" && verified)
+        this.checked = { generation: target.generation, ref: verified };
       if (result.status !== "approval") return;
       if (!await approve(target.name, result.approvals)) return;
       approvals = [...approvals, ...result.approvals];

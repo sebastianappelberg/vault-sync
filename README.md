@@ -1,10 +1,12 @@
 # Forge Vault Sync
 
-An Obsidian plugin for manually syncing notes and optional library files through a private GitHub repository.
+An Obsidian plugin for syncing notes and optional library files through a private GitHub repository.
 
 **Testing only.** Use **Sync now** with [disposable vaults and a dedicated repository](docs/manual-sync.md). **Run diagnostics** has its own [device checklist](docs/device-test-checklist.md).
 
-Desktop uploads edits automatically during **Sync now**. New notes at empty names can be placed automatically on local Windows NTFS and supported macOS volumes (including subfolders) and on supported Linux volumes (root only). Windows and macOS also update and delete existing notes. See [requirements and device checks](docs/manual-sync.md#desktop-compatibility). Other desktop pulls need review and manual placement.
+**Automatic note sync on this device** is off by default. After connecting, turn it on to sync at startup, on return to the foreground and about two seconds after edits settle. While active, the plugin checks GitHub about every 20 seconds. Use **Sync now** for reviews and library transfers. See the [quick automatic sync check](docs/manual-sync.md#automatic-note-sync).
+
+Desktop uploads edits during either kind of sync. New notes at empty names can be placed automatically on local Windows NTFS and supported macOS volumes (including subfolders) and on supported Linux volumes (root only). Windows and macOS also update and delete existing notes. See [requirements and device checks](docs/manual-sync.md#desktop-compatibility). Other desktop pulls need review and manual placement.
 
 Android creates, updates and deletes notes automatically. A deleted note is moved into the hidden folder `.forge-vault-sync-held` in the vault and removed by the first sync after Obsidian restarts. Avoid changing notes with another app on the same device while a sync runs. Changes made elsewhere and delivered through GitHub, such as by the AI workspace, are fine at any time. See [Android note deletions](docs/manual-sync.md#android-note-deletions) for getting a note back and what is still unproven on a real device.
 
@@ -36,7 +38,7 @@ npm run dev     # rebuild on change
 - `src/github/`: the HTTP adapter over Obsidian's `requestUrl`, redaction, and the URL for the pre-filled key page.
 - `src/diagnostics/`: the on-device checks.
 - `test/`: tests against in-memory files and a fake GitHub, plus the release workflow's publish step run against stand-ins for `gh` and `curl`.
-- `src/engine/` and `src/sync/`: reconciliation, device storage, vault access and manual sync.
+- `src/engine/` and `src/sync/`: reconciliation, device storage, vault access and sync scheduling.
 
 ## Releasing
 

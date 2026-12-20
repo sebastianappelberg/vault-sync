@@ -231,6 +231,7 @@ test("Android receives deletions from GitHub, keeps a late edit and reopens clea
   const pushes = s.pushes;
   expect(await run()).toBe("synced");
   expect(host.visible()).toEqual(["Keep.md", "README.md"]);
+  expect(await a.manual.unchanged("fake")).toBe(false); // still watching the held note
   expect([host.held().length, asked, lines, s.pushes]).toEqual([1, [], [], pushes]);
   const state = await load();
   expect(state.pending).toBeUndefined();
@@ -3134,4 +3135,65 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
   } finally {
     await fs.rm(base, { recursive: true, force: true });
   }
+});
+
+test("idle main checks use the reconciled ETag, bypass unchanged main for recovery and reject stale heads", async () => {
+  const s = await server();
+  const http = s.http;
+  s.http = vi.fn(async req => {
+    if (!req.url.endsWith("/git/ref/heads/main")) return http(req);
+    const etag = '"' + s.head + '"';
+    if (req.headers?.["If-None-Match"] === etag) return respond(304);
+    return { ...await http(req), headers: { ETag: etag } };
+  });
+  const d = await device(s);
+  expect(await d.manual.unchanged("fake")).toBe(false);
+  expect((await d.run()).status).toBe("synced");
+  const journal = new Journal(connection(d.app)!);
+  const state = await journal.load();
+  vi.mocked(s.http).mockClear();
+  expect(await d.manual.unchanged("fake")).toBe(true);
+  expect(s.http).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    headers: expect.objectContaining({ "If-None-Match": '"' + s.head + '"' }),
+  }));
+  await journal.save({ ...state, losses: ["lost.md"] });
+  expect(await d.manual.unchanged("fake")).toBe(false);
+  expect(s.http).toHaveBeenCalledOnce();
+  expect((await d.run()).losses).toEqual(["lost.md"]);
+  await s.put("new.md", "incoming");
+  expect(await d.manual.unchanged("fake")).toBe(false);
+  expect(await d.manual.unchanged("fake")).toBe(false);
+  expect((await d.run()).status).toBe("synced");
+  expect(decode(d.files.get("new.md"))).toBe("incoming");
+});
+
+test("pre-automatic journals check interrupted pushes before trusting idle polls", async () => {
+  const s = await server(), d = await device(s);
+  expect((await d.run()).status).toBe("synced");
+  const target = connection(d.app)!;
+  const journal = new Journal(target);
+  const state = await journal.load();
+  const legacy = (value: State) => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open("forge-vault-sync-v1", 1);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("journal", "readwrite");
+      const records = tx.objectStore("journal");
+      records.delete([target.id, target.generation, "recovery"]);
+      records.put(value, [target.id, target.generation]);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+  const pending: State = { ...state, pending: {
+    kind: "push", parent: s.head, commit: s.hash(), paths: ["note.md"], after: [],
+  } };
+  await legacy(pending);
+  expect(await d.manual.unchanged("fake")).toBe(false);
+  expect(await journal.load()).toEqual(pending);
+  await legacy(state);
+  expect(await d.manual.unchanged("fake")).toBe(true);
+  await journal.save(pending);
+  expect(await d.manual.unchanged("fake")).toBe(false);
 });

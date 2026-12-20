@@ -1,5 +1,5 @@
 import { blobSha, type Git, type Change, type Tree, type RemoteEntry } from "../engine";
-import { API, apiHeaders, parseRepository, type Http } from "./http";
+import { API, apiHeaders, header, parseRepository, type Http } from "./http";
 import { SyncError } from "../sync/error";
 
 function check(valid: unknown): asserts valid {
@@ -14,6 +14,19 @@ function encode(bytes: Uint8Array): string {
   for (let i = 0; i < bytes.length; i += 24576)
     result += btoa(String.fromCharCode(...bytes.subarray(i, i + 24576)));
   return result;
+}
+
+export interface MainRef { head: string; etag?: string }
+
+async function readMain(http: Http, name: string, token: string, previous?: MainRef): Promise<MainRef> {
+  const headers = apiHeaders(token);
+  if (previous?.etag) headers["If-None-Match"] = previous.etag;
+  const response = await http({ url: API + "/repos/" + name + "/git/ref/heads/main", method: "GET", headers });
+  if (response.status === 304 && previous?.etag) return previous;
+  if (response.status !== 200) throw new SyncError(`GitHub HTTP ${response.status}. Check main, access and rate limits.`);
+  const ref = JSON.parse(response.text);
+  check(ref?.ref === "refs/heads/main" && ref.object?.type === "commit");
+  return { head: sha(ref.object.sha), etag: header(response, "etag") };
 }
 
 interface Listing extends Tree {
@@ -91,10 +104,17 @@ export class GitHub implements Git {
     return { head, entries, root, leaves };
   }
 
+  main?: MainRef;
+
+  static async poll(http: Http, name: string, token: string, previous: MainRef) {
+    const repo = parseRepository(name);
+    check(repo && !/^\.+$/.test(repo.repo) && name === repo.owner + "/" + repo.repo && token);
+    return readMain(http, name, token, previous);
+  }
+
   async tree() {
-    const ref = await this.request("/git/ref/heads/main");
-    check(ref.ref === "refs/heads/main" && ref.object.type === "commit");
-    const head = sha(ref.object.sha);
+    this.main = await readMain(this.http, this.name, this.token);
+    const { head } = this.main;
     if (this.snapshot?.head !== head) this.snapshot = await this.listing(head);
     return this.snapshot;
   }

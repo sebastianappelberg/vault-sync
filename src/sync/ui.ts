@@ -6,6 +6,7 @@ import { SyncError } from "./error";
 import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
 import { same } from "../engine/content";
+import type { Result } from "./scheduler";
 import { Notes } from "./vault";
 
 function versionView(modal: Modal, urls: string[], label: string, filename: string, bytes: Uint8Array) {
@@ -111,7 +112,7 @@ function confirmReset(plugin: VaultSyncPlugin, repo: string) {
   return new Promise<boolean>(resolve => {
     const modal = new Modal(plugin.app);
     modal.setTitle("Missing device journal");
-    modal.contentEl.createEl("p", { text: `Inspect and back up your vault and GitHub first. Interrupted work and previous bases cannot be recovered. Starting fresh with ${repo} may restore deletions or create conflict copies. No notes change until Sync now.` });
+    modal.contentEl.createEl("p", { text: `Inspect and back up your vault and GitHub first. Interrupted work and previous bases cannot be recovered. Starting fresh with ${repo} may restore deletions or create conflict copies. Automatic sync starts off for a fresh connection.` });
     new Setting(modal.contentEl)
       .addButton(b => b.setButtonText("Cancel").onClick(() => modal.close()))
       .addButton(b => b.setButtonText("I checked both — start fresh").setWarning().onClick(() => {
@@ -172,20 +173,35 @@ function confirmRemoval(plugin: VaultSyncPlugin, paths: string[]) {
   });
 }
 
-export async function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
+export function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
+  return plugin.scheduler.manual(() => runSync(plugin, manualPulls));
+}
+
+export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, automatic?: { poll: boolean }): Promise<Result> {
+  let outcome: Result = "review";
   let review: PullReview | undefined;
   const lines = new Set<string>();
   let status = "Sync paused. No bulk approval granted.";
   try {
     await plugin.manual.exclusive(async () => {
-      new Notice("Checking vault and GitHub…");
+      const key = plugin.getSecret("syncKey") ?? "";
+      if (automatic) {
+        if (!plugin.autoEnabled() || !key) return;
+        if (automatic.poll && await plugin.manual.unchanged(key)) {
+          outcome = "done";
+          return;
+        }
+        if (!plugin.autoEnabled()) return;
+      } else new Notice("Checking vault and GitHub…");
       if (!Platform.isDesktopApp && !Platform.isAndroidApp) throw new SyncError("Desktop and Android only.");
       const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null, manualPulls ? "manual" : undefined);
-      const { selection } = preferences(plugin, connection(plugin.app)?.generation);
+
       let notice: Notice | undefined;
       try {
-        await plugin.manual.run(vault, plugin.getSecret("syncKey") ?? "", plugin.settings.deviceName || "Device", result => {
+        await plugin.manual.run(vault, key, plugin.settings.deviceName || "Device", result => {
           review = result.review;
+          outcome = review || result.status === "approval" || result.skipped.length ? "review" :
+            result.status === "synced" ? "done" : "retry";
           for (const { path, copy } of result.conflicts) {
             const message = `Conflict at ${path} saved as ${copy}`;
             // Deliver immediately, before the journal acknowledges the report.
@@ -200,8 +216,8 @@ export async function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
           for (const path of result.skipped) lines.add("Skipped obstructed path " + path);
           if (result.status === "synced") status = result.skipped.length ? "Finished with skipped paths." : "Notes synced.";
           if (result.status === "retry") status = "Sync incomplete. Check for changes or branch protection and retry.";
-        }, (repo, changes) => confirmChanges(plugin, repo, changes), {
-          selection, vault, review: change => reviewLibraryChange(plugin, change),
+        }, (repo, changes) => automatic ? Promise.resolve(false) : confirmChanges(plugin, repo, changes), automatic ? undefined : {
+          selection: preferences(plugin, connection(plugin.app)?.generation).selection, vault, review: change => reviewLibraryChange(plugin, change),
           remove: paths => confirmRemoval(plugin, paths),
           progress: message => {
             notice ??= new Notice("Library", 0);
@@ -212,7 +228,11 @@ export async function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
         if (notice) status = lines.size ? "Review sync results and pending library files." : "Notes and library synced.";
       } finally { notice?.hide(); }
     });
-  } catch (error) { status = failure(error); }
+  } catch (error) {
+    status = failure(error);
+    outcome = error instanceof MissingJournal ? "review" : "retry";
+  }
+  if (automatic) return outcome;
   if (!lines.size && status === "Notes synced.") new Notice(status);
   else {
     const modal = new Modal(plugin.app);
@@ -222,6 +242,7 @@ export async function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
     if (review) desktopReview(modal, review);
     modal.open();
   }
+  return outcome;
 }
 
 export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
@@ -231,7 +252,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
   }
   const existing = connection(plugin.app);
   let name = existing?.name ?? "", key = "";
-  container.createEl("p", { text: existing ? "Connected to " + name : "Manual note sync is disconnected." });
+  container.createEl("p", { text: existing ? "Connected to " + name : "Note sync is disconnected." });
   new Setting(container).setName("Disposable private repository")
     .setDesc("Initialize main with a README. Sync now exchanges vault files including attachments and deletions. Dot-prefixed paths including .obsidian are excluded. Books require separate opt-in.")
     .addText(t => t.setPlaceholder("owner/repository").setValue(name).onChange(v => { name = v.trim(); }));
@@ -242,7 +263,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
       t.inputEl.type = "password";
       t.onChange(v => { key = v.trim(); });
       new Setting(container).setName("Connect this test vault")
-        .setDesc("Checks access with an empty Git blob. Changing repositories starts with no shared history. No notes move until Sync now.")
+        .setDesc("Checks access with an empty Git blob. Changing repositories starts with no shared history. New connections start with automatic sync off.")
         .addButton(b => b.setButtonText("Verify and connect").onClick(async () => {
           const token = key, repo = name;
           try {
@@ -254,15 +275,24 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
               if (!await confirmReset(plugin, repo)) return;
               await connect(error.generation);
             }
+            plugin.refreshAuto();
             key = "";
             t.setValue("");
             container.empty();
             setup(container, plugin);
-            new Notice("Connected. Run Sync now when ready.");
+            new Notice(plugin.autoEnabled() ? "Connected. Automatic sync enabled." : "Connected. Run Sync now when ready.");
           } catch (error) { new Notice(failure(error), 10000); }
         }));
     });
   if (existing) {
+    if (Platform.isDesktopApp || Platform.isAndroidApp) {
+      new Setting(container).setName("Automatic note sync on this device")
+        .setDesc("Starts immediately. Includes attachments and deletions. Use Sync now for reviews and library transfers.")
+        .addToggle(toggle => toggle.setValue(plugin.autoEnabled()).onChange(value => {
+          plugin.setAuto(existing.generation, value);
+          toggle.setValue(plugin.autoEnabled());
+        }));
+    }
     const { selection, save } = preferences(plugin, existing.generation);
     new Setting(container).setName("Library on this device")
       .setDesc("Opting in uploads existing PDFs, EPUBs and new files ≥20 MiB in scope to private GitHub releases on Sync now. Assets are retained after deletion. Android uploads books up to 20 MiB.")
