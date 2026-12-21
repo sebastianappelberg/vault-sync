@@ -2,15 +2,21 @@
 
 An Obsidian plugin for syncing notes and optional library files through a private GitHub repository.
 
-**Testing only.** Use **Sync now** with [disposable vaults and a dedicated repository](docs/manual-sync.md). **Run diagnostics** has its own [device checklist](docs/device-test-checklist.md).
+**Testing only.** Use synthetic files in disposable vaults and a dedicated private repository. The [two device trials](docs/manual-sync.md) cover everyday sync on Mac, Windows and Android, then recovery and an interrupted library transfer. Real-device behavior still needs confirmation.
 
-**Automatic note sync on this device** is off by default. After connecting, turn it on to sync at startup, on return to the foreground and about two seconds after edits settle. While active, the plugin checks GitHub about every 20 seconds. Choose **Show sync status** in settings or the command palette to inspect progress and the most recent retry without starting a sync. Use **Sync now** for reviews and library transfers. See the [quick automatic sync check](docs/manual-sync.md#automatic-note-sync).
+Note sync includes visible notes, small attachments and deletions. Hidden paths such as `.obsidian` stay out. **Automatic note sync on this device** starts off. Enable it for startup, foreground return, reconnect, settled edits and periodic checks. **Show sync status** opens a live view on demand. Use **Sync now** for reviews and library transfers.
 
-Desktop uploads edits during either kind of sync. New notes at empty names can be placed automatically on local Windows NTFS and supported macOS volumes (including subfolders) and on supported Linux volumes (root only). Windows and macOS also update and delete existing notes. See [requirements and device checks](docs/manual-sync.md#desktop-compatibility). Other desktop pulls need review and manual placement.
+Supported Macs and Windows PCs can create, update and remove notes automatically. Linux automatically creates root notes only. Android updates existing plain UTF-8 notes without a BOM and holds deleted files until a sync after restart. See [desktop requirements](docs/manual-sync.md#desktop-compatibility) and [Android recovery](docs/manual-sync.md#android-recovery).
 
-Android creates, updates and deletes notes automatically. A deleted note is moved into the hidden folder `.forge-vault-sync-held` in the vault and removed by the first sync after Obsidian restarts. Avoid changing notes with another app on the same device while a sync runs. Changes made elsewhere and delivered through GitHub, such as by the AI workspace, are fine at any time. See [Android note deletions](docs/manual-sync.md#android-note-deletions) for getting a note back and what is still unproven on a real device.
+## Connect devices
 
-**0.3.10 test build**: Follow the short [device check](docs/manual-sync.md#0310-device-check) on a Mac and an Android tablet, with disposable vaults and a disposable private repository only. It covers automatic creation, updates and deletions on the Mac, deletions on the tablet, and edits arriving through GitHub while you type. None of this has been proven on a real device yet.
+In Forge Vault Sync settings, enter the **Private repository** and choose **Create key**. On GitHub manually choose **Only select repositories** and limit the key to the test repository. Enter it under **Separate sync key** and choose **Verify and connect**. **Renew sync key** preserves history for the same repository.
+
+Each device can have its own key. To share one instead, run **Add a device** from the connected vault’s command palette and follow [the setup steps in round 1](docs/manual-sync.md#round-1--everyday-sync). Keep the encrypted link or QR and the separate code private and apart. Never include either in reports. Together they remain reusable while the key works. Revocation affects all devices using it.
+
+## Recovery
+
+Keep an independent backup before upgrading or approving removals. [Review unexpected changes](docs/manual-sync.md#upgrade-and-bulk-review) against that backup and `main`. Cancel if unsure. After a restart, open **Note conflicts → Review** in plugin settings on the device that reported the conflict. **Recovery versions → Inspect** lets you [save recorded versions offline](docs/manual-sync.md#recovering-an-uncertain-write) before restoring anything.
 
 ## Optional library sync
 
@@ -18,13 +24,17 @@ Android creates, updates and deletes notes automatically. A deleted note is move
 
 PDFs, EPUBs and new attachments of at least 20 MiB go to private releases tagged `library-0001`, `library-0002` and so on. Already tracked notes stay in Git. The Git file `.library/index.json` maps each path to `{sha256, size, asset}`, where size is in bytes and asset is `library-0001/<sha256>.pdf` or similar. Identical bytes with the same extension share an asset. Moving a file normally changes just the index. Review missing paths before approving removals. **Assets remain on GitHub**, including after index removal.
 
-Desktop and Android download in 5 MiB ranges. After an interruption or restart, **Sync now** rechecks saved ranges in device IndexedDB and fetches missing or corrupt ranges. Allow extra space for the cached bytes and staging files. Desktop uploads use whole files. Android uploads PDFs and EPUBs up to 20 MiB. Larger Android downloads and desktop downloads require manual placement after verification, except for new PDFs and EPUBs on supported Windows systems and at the Linux vault root. See [device tests and recovery limits](docs/manual-sync.md#library-test) before enabling.
+Android uploads PDFs and EPUBs up to 20 MiB. Larger Android downloads need manual placement. Supported Macs and Windows PCs can place new PDFs and EPUBs even in subfolders. Linux can place them at the vault root. See [library recovery](docs/manual-sync.md#library-recovery) for interrupted transfers and verification.
 
 ## Install with BRAT
 
 1. In Obsidian, install and enable **BRAT** from the community plugins.
 2. Run **BRAT: Add a beta plugin for testing** and enter this repository's `owner/name` as shown on GitHub.
 3. Enable **Forge Vault Sync** under Settings → Community plugins.
+
+## Optional reference
+
+[Diagnostics](docs/device-test-checklist.md) uses a separate disposable repository and key.
 
 ## Development
 
