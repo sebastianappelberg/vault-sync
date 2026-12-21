@@ -9,12 +9,12 @@ export function registerDeviceSetup(plugin: VaultSyncPlugin) {
   if (!Platform.isDesktopApp && !Platform.isAndroidApp) return;
   let active: DeviceModal | undefined;
   plugin.register(() => active?.close());
-  function open(link?: string) {
+  function open(link?: string, onConnected?: () => void) {
     try {
       if (active) return void new Notice("Close the current device setup first.");
       const target = connection(plugin.app);
       if (link && target) return void new Notice("Open the setup link in a disconnected vault.");
-      active = new DeviceModal(plugin, () => { active = undefined; });
+      active = new DeviceModal(plugin, () => { active = undefined; }, onConnected);
       active.open();
       if (target) active.share(target.name, target.id);
       else active.receive(link);
@@ -32,12 +32,13 @@ export function registerDeviceSetup(plugin: VaultSyncPlugin) {
       } catch { new Notice("Invalid or unsupported device setup link."); }
     });
   } catch { new Notice("Setup links unavailable. Paste the link in Add a device."); }
+  return (onConnected: () => void) => open(undefined, onConnected);
 }
 
 class DeviceModal extends Modal {
   private closed = false;
 
-  constructor(private plugin: VaultSyncPlugin, private release: () => void) {
+  constructor(private plugin: VaultSyncPlugin, private release: () => void, private onConnected?: () => void) {
     super(plugin.app);
     this.setTitle("Add a device");
   }
@@ -157,7 +158,9 @@ class DeviceModal extends Modal {
         new Notice("Connected. Run Sync now when ready.");
       } catch {
         if (!this.closed) new Notice("Setup failed. A repository with the same name may have a different ID. Verify the original repository and key before retrying.");
+        return;
       } finally { if (!this.closed) this.close(); }
+      this.onConnected?.();
     });
   }
 }

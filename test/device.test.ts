@@ -4,7 +4,7 @@ import { Manual } from "../src/sync/manual";
 import { connection, Journal } from "../src/sync/store";
 import { blobSha } from "../src/engine/content";
 import { respond } from "./fakeHttp";
-import type VaultSyncPlugin from "../src/main";
+import VaultSyncPlugin from "../src/main";
 import { action, createSetup, unlock } from "../src/device/link";
 import { registerDeviceSetup } from "../src/device/modal";
 
@@ -43,7 +43,36 @@ class Row {
     return row;
   }
 }
+const buttons = new Map<string, () => void>();
+const values = new Map<string, string>();
+vi.mock("../src/sync/ui", () => ({ setup: vi.fn() }));
 vi.mock("obsidian", () => ({
+  requestUrl: vi.fn(),
+  Plugin: class {},
+  PluginSettingTab: class {
+    containerEl = {
+      empty() { buttons.clear(); values.clear(); },
+      createDiv() { return {}; },
+    };
+  },
+  Setting: class {
+    name = "";
+    setName(name: string) { this.name = name; return this; }
+    setDesc() { return this; }
+    addButton(build: (button: unknown) => void) {
+      build({ setButtonText: (label: string) => ({
+        onClick: (click: () => void) => buttons.set(label, click),
+      }) });
+      return this;
+    }
+    addText(build: (text: unknown) => void) {
+      build({ setValue: (value: string) => {
+        values.set(this.name, value);
+        return { onChange() {} };
+      } });
+      return this;
+    }
+  },
   Platform: { isAndroidApp: true },
   Notice: class {},
   Modal: class {
@@ -55,7 +84,7 @@ vi.mock("obsidian", () => ({
   },
 }));
 
-function host() {
+function mockPlugin() {
   rows.clear();
   let open!: (data: { action: string; setup: string }) => void;
   let command!: () => void;
@@ -73,8 +102,13 @@ function host() {
       setup: vi.fn(async (_name: string, _key: string, save: () => void) => save()),
     },
   };
-  registerDeviceSetup(plugin as unknown as VaultSyncPlugin);
-  return { plugin, command, local, open };
+  return { plugin, local, get command() { return command; }, get open() { return open; } };
+}
+
+function host() {
+  const h = mockPlugin();
+  registerDeviceSetup(h.plugin as unknown as VaultSyncPlugin);
+  return h;
 }
 
 const click = (label: string) => rows.get(label)!.onclick!();
@@ -91,6 +125,43 @@ async function review(input = credentials()) {
   rows.get("Device name for commits and conflict copies")!.value = "Tablet";
   return { ...h, input };
 }
+
+test("the settings button shares the command guard and refreshes after import", async () => {
+  const h = mockPlugin();
+  let tab!: { display(): void };
+  const plugin = {
+    ...h.plugin,
+    app: { ...h.plugin.app, workspace: { onLayoutReady: vi.fn() } },
+    loadSettings: vi.fn(),
+    addSettingTab(value: typeof tab) { tab = value; },
+  };
+  plugin.manual.setup.mockImplementation(async (_name, _key, save) => {
+    save();
+    h.local.mockReturnValue(connected);
+  });
+  await VaultSyncPlugin.prototype.onload.call(plugin as unknown as VaultSyncPlugin);
+  tab.display();
+  expect(values.get("Device name")).toBe("Android phone");
+  buttons.get("Add a device")!();
+  const field = rows.get("Encrypted setup link")!;
+  expect(field.value).toBe("");
+  h.command();
+  expect(rows.get("Encrypted setup link")).toBe(field);
+
+  const { link, code } = await createSetup(credentials());
+  field.value = link;
+  rows.get("Setup code")!.value = code;
+  await click("Review setup");
+  rows.get("Device name for commits and conflict copies")!.value = "Tablet";
+  await click("Verify and connect");
+
+  expect(plugin.manual.setup).toHaveBeenCalledOnce();
+  expect(values.get("Device name")).toBe("Tablet");
+  plugin.getSecret.mockClear();
+  buttons.get("Add a device")!();
+  expect(rows.has("Create setup link")).toBe(true);
+  expect(plugin.getSecret).not.toHaveBeenCalled();
+});
 
 test("connected command generates a local QR and reveals the code separately", async () => {
   const { plugin, local, command } = host();

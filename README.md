@@ -12,7 +12,7 @@ Supported Macs and Windows PCs can create, update and remove notes automatically
 
 In Forge Vault Sync settings, enter the **Private repository** and choose **Create key**. On GitHub manually choose **Only select repositories** and limit the key to the test repository. Enter it under **Separate sync key** and choose **Verify and connect**. **Renew sync key** preserves history for the same repository.
 
-Each device can have its own key. To share one instead, run **Add a device** from the connected vault’s command palette and follow [the setup steps in round 1](docs/manual-sync.md#round-1--everyday-sync). Keep the encrypted link or QR and the separate code private and apart. Never include either in reports. Together they remain reusable while the key works. Revocation affects all devices using it.
+Each device can have its own key. To share one instead, choose **Settings → Forge Vault Sync → Add a device** in the connected vault (also available from the command palette) and follow [the setup steps in round 1](docs/manual-sync.md#round-1--everyday-sync). Keep the encrypted link or QR and the separate code private and apart. Never include either in reports. Together they remain reusable while the key works. Revocation affects all devices using it.
 
 ## Recovery
 

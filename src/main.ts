@@ -100,8 +100,7 @@ export default class VaultSyncPlugin extends Plugin {
       console.error("Forge Vault Sync: couldn't register the obsidian:// handler", error);
     }
 
-    registerDeviceSetup(this);
-    this.addSettingTab(new VaultSyncSettingTab(this.app, this));
+    this.addSettingTab(new VaultSyncSettingTab(this.app, this, registerDeviceSetup(this)));
   }
 
   openDiagnostics(): void {
@@ -184,6 +183,7 @@ class VaultSyncSettingTab extends PluginSettingTab {
   constructor(
     app: App,
     private readonly plugin: VaultSyncPlugin,
+    private readonly openDeviceSetup: ReturnType<typeof registerDeviceSetup>,
   ) {
     super(app, plugin);
   }
@@ -191,6 +191,13 @@ class VaultSyncSettingTab extends PluginSettingTab {
   override display(): void {
     const { containerEl } = this;
     containerEl.empty();
+    const open = this.openDeviceSetup;
+    if (open) {
+      new Setting(containerEl)
+        .setName("Add a device")
+        .setDesc("In the connected vault, create a QR code or encrypted link. If your tablet can’t scan the QR code, paste the link here on the tablet. Share the setup code separately.")
+        .addButton(b => b.setButtonText("Add a device").onClick(() => open(() => this.display())));
+    }
     setup(containerEl.createDiv(), this.plugin);
     new Setting(containerEl)
       .setName("Device name")
