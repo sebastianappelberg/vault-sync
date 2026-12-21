@@ -72,7 +72,12 @@ export class Manual {
     let approvals: Approval[] = [];
     while (true) {
       const result = await reconcile({ git, vault, store }, { device, date, approvals, visibleOnly: true,
-        onConflict: conflict => report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] }),
+        onConflict: async conflict => {
+          // Deliver the notice even if storage fails. Reconcile awaits both
+          // before acknowledging, and can replay after either interruption.
+          await report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] });
+          await store.recordConflict(conflict);
+        },
         onLoss: path => report({ status: "retry", conflicts: [], losses: [path], skipped: [], approvals: [] }),
       });
       const verified = git.main;

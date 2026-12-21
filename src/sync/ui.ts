@@ -7,6 +7,7 @@ import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
 import { same } from "../engine/content";
 import { syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
+import { conflictSetting } from "./conflicts";
 import { Notes } from "./vault";
 
 function versionView(modal: Modal, urls: string[], label: string, filename: string, bytes: Uint8Array) {
@@ -205,8 +206,10 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
           outcome = syncResult(result);
           if (!automatic && (outcome === "done" || outcome === "skipped"))
             notes = { result: outcome, at: Date.now() };
-          for (const { path, copy } of result.conflicts) {
-            const message = `Conflict at ${path} saved as ${copy}`;
+          for (const { path, copy, publishedFirst } of result.conflicts) {
+            const message = publishedFirst
+              ? `Conflict at ${path} saved on GitHub as ${copy}. Local placement may still be pending.`
+              : `Conflict at ${path} saved as ${copy}`;
             // Deliver immediately, before the journal acknowledges the report.
             if (!lines.has(message)) new Notice(message, 0);
             lines.add(message);
@@ -311,6 +314,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
         save();
       }));
   }
+  if (existing) conflictSetting(container, plugin.app, existing, path => recovery(plugin, path));
   new Setting(container).setName("Recovery versions")
     .setDesc("View saved file contents offline. Save needed copies before changing repositories or clearing device storage.")
     .addButton(b => b.setButtonText("Inspect").onClick(() => recovery(plugin)));

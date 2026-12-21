@@ -1,6 +1,8 @@
 import type { App } from "obsidian";
-import type { State, Store } from "../engine";
+import type { Conflict, State, Store } from "../engine";
 import { SyncError } from "./error";
+
+export interface ConflictReport extends Conflict { id: string }
 
 export class MissingJournal extends SyncError {
   constructor(readonly generation: string) {
@@ -49,6 +51,41 @@ export class Journal implements Store {
       open.onsuccess = () => resolve(open.result);
     });
   }
+
+  // Separate keys keep review actions independent of in-flight sync snapshots.
+  // One outstanding report per exact pair. Refresh its id on delivery so a
+  // stale dialog cannot dismiss a later conflict at the same paths.
+  private async conflicts(change?: Conflict, reviewedId?: string): Promise<ConflictReport[]> {
+    const db = await this.open();
+    try {
+      return await new Promise<ConflictReport[]>((resolve, reject) => {
+        const prefix = [this.target.id, this.target.generation, "conflict"];
+        const tx = db.transaction("journal", change ? "readwrite" : "readonly", { durability: "strict" });
+        if (change && tx.durability !== "strict") throw new SyncError("Strict IndexedDB durability required.");
+        const records = tx.objectStore("journal");
+        let result: ConflictReport[] = [];
+        if (!change) {
+          // Array keys sort after every string path.
+          const request = records.getAll(IDBKeyRange.bound(prefix, [...prefix, []]));
+          request.onsuccess = () => { result = request.result; };
+        } else {
+          const key = [...prefix, change.path, change.copy];
+          if (reviewedId !== undefined) {
+            const request = records.get(key);
+            request.onsuccess = () => {
+              if (request.result?.id === reviewedId) records.delete(key);
+            };
+          } else records.put({ ...change, id: crypto.randomUUID() }, key);
+        }
+        tx.onabort = () => reject(tx.error);
+        tx.oncomplete = () => resolve(result);
+      });
+    } finally { db.close(); }
+  }
+
+  listConflicts() { return this.conflicts(); }
+  async recordConflict(conflict: Conflict) { await this.conflicts(conflict); }
+  async markReviewed(report: ConflictReport) { await this.conflicts(report, report.id); }
 
   // Older journals lack the flag. Derive it once, atomically, so subsequent
   // polls need only the flag and key, even with a large backup history.

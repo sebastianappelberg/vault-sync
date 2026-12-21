@@ -137,7 +137,12 @@ export interface Snapshot extends Options {
   remote: Tree;
   blobs: ReadonlyMap<SHA, Uint8Array>; // verified remote and merge-base bytes
 }
-export interface Conflict { path: string; copy: string }
+export interface Conflict {
+  path: string;
+  copy: string;
+  /** Published on main before local placement. Does not imply current availability. */
+  publishedFirst?: true;
+}
 export interface Plan {
   local: LocalAction[];
   remote: Change[];

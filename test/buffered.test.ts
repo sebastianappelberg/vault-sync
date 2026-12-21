@@ -103,7 +103,7 @@ test("F8 uncertain push superseded without landing never shows its relocation", 
 test("F8 confirmed relocation is durable until the UI accepts the report", async () => {
   const f = await relocation();
   await expect(f.run({ onConflict: () => { throw new Error("UI stopped"); } })).rejects.toThrow("UI stopped");
-  const expected = [{ path: "X", copy: "X (conflict 2026-01-02 remote)" }];
+  const expected = [{ path: "X", copy: "X (conflict 2026-01-02 remote)", publishedFirst: true }];
   expect(f.state?.reports).toEqual(expected);
   expect(f.state?.pending).toBeUndefined();
   expect((await f.run({ onConflict: () => {} })).conflicts).toEqual(expected);

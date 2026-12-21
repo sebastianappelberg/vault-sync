@@ -83,7 +83,7 @@ function confirmed(state: State, publication: Publication, rules: PathRules): St
     if (effect.missingOnly && current !== undefined && current !== effect.current) return [];
     return current === undefined ? effect : { ...effect, current };
   });
-  for (const conflict of publication.reports ?? []) next = enqueue(next, conflict);
+  for (const conflict of publication.reports ?? []) next = enqueue(next, { ...conflict, publishedFirst: true });
   return next;
 }
 

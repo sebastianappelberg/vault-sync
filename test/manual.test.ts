@@ -581,6 +581,34 @@ test("a parent link substituted after listing cannot redirect desktop reads", as
   } finally { await fs.rm(base, { recursive: true, force: true }); }
 });
 
+test("conflict review survives interruption on either side of recording before acknowledgement", async () => {
+  const s = await server(), a = await device(s);
+  a.files.set("README.md", bytes("mine"));
+  const journal = new Journal(connection(a.app)!);
+  const notices: string[] = [];
+  const restart = () => new Manual(a.app, s.http).run(a.vault, "fake", "Tablet",
+    o => { notices.push(...o.conflicts.map(c => c.copy)); }, async () => false);
+  const record = Journal.prototype.recordConflict;
+  const spy = vi.spyOn(Journal.prototype, "recordConflict")
+    .mockRejectedValueOnce(new Error("storage full"))
+    .mockImplementationOnce(async function(this: Journal, conflict) {
+      await record.call(this, conflict);
+      throw new Error("interrupted");
+    });
+  try {
+    await expect(restart()).rejects.toThrow("storage full");
+    expect(notices).toHaveLength(1);
+    expect((await journal.load()).reports).toHaveLength(1);
+    expect(await journal.listConflicts()).toEqual([]);
+    await expect(restart()).rejects.toThrow("interrupted");
+    expect((await journal.load()).reports).toHaveLength(1);
+    expect(await journal.listConflicts()).toHaveLength(1);
+  } finally { spy.mockRestore(); }
+  await restart();
+  expect((await journal.load()).reports).toBeUndefined();
+  expect(await journal.listConflicts()).toMatchObject([{ path: "README.md", copy: notices[0] }]);
+});
+
 test("F4 restart after replacement commit replays the intact conflict until UI delivery", async () => {
   const s = await server(), a = await device(s);
   a.files.set("README.md", bytes("mine"));
