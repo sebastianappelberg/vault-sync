@@ -38,12 +38,14 @@ export class Manual {
   }
 
   async setup(name: string, key: string, saveKey: () => void, resetMissing?: string,
-    confirmReplacement?: () => Promise<void>) {
+    confirmReplacement?: () => Promise<void>, expectedId?: number) {
     const candidate = new KeyExpiry();
-    const git = await GitHub.connect(candidate.observe(this.http), name, key);
+    const git = await GitHub.connect(candidate.observe(this.http), name, key, expectedId);
     const previous = connection(this.app);
     if (resetMissing !== undefined && resetMissing !== previous?.generation)
       throw new SyncError("Device journal missing or connection changed. Review the current connection again.");
+    if (expectedId !== undefined && previous)
+      throw new SyncError("Open the setup link in a disconnected vault.");
     if (previous) {
       const sameName = previous.name.toLowerCase() === git.name.toLowerCase();
       try {
@@ -60,7 +62,7 @@ export class Manual {
       }
       if (sameName && previous.id !== git.repositoryId) await confirmReplacement?.();
     }
-    await activate(this.app, git.name, git.repositoryId, saveKey);
+    await activate(this.app, git.name, git.repositoryId, saveKey, expectedId !== undefined);
     this.expiry = candidate;
   }
 

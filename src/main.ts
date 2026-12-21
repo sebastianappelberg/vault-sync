@@ -1,3 +1,4 @@
+import { registerDeviceSetup } from "./device/modal";
 import { Manual } from "./sync/manual";
 import { Scheduler, visible } from "./sync/scheduler";
 import { connection } from "./sync/store";
@@ -99,6 +100,7 @@ export default class VaultSyncPlugin extends Plugin {
       console.error("Forge Vault Sync: couldn't register the obsidian:// handler", error);
     }
 
+    registerDeviceSetup(this);
     this.addSettingTab(new VaultSyncSettingTab(this.app, this));
   }
 

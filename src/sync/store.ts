@@ -26,11 +26,12 @@ export function connection(app: Local): Connection | null {
   return value;
 }
 
-export async function activate(app: Local, name: string, id: number, saveKey?: () => void) {
+export async function activate(app: Local, name: string, id: number, saveKey?: () => void, requireDisconnected = false) {
   // A new connection always starts unbased, even for A → B → A.
   const next = { name, id, generation: crypto.randomUUID() };
   await new Journal(next).save({ tracked: [] });
   const previous = connection(app);
+  if (requireDisconnected && previous) throw new SyncError("Open the setup link in a disconnected vault.");
   try {
     app.saveLocalStorage(slot, next);
     if (connection(app)?.generation !== next.generation) throw new SyncError("Could not save this connection.");
