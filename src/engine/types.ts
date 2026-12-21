@@ -86,8 +86,6 @@ export type Pending =
 export interface State {
   /** Main must still contain the commit behind our note observations. */
   noteHead?: SHA;
-  /** Paths whose pre-upgrade bases still lack a known commit. */
-  legacyBases?: string[];
   /** Multiple verified versions can await manual placement at one path. */
   notePlacements?: [string, SHA | null, SHA | null][]; // path, offered bytes, upstream blob
   libraryPlacements?: [string, string][];

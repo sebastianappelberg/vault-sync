@@ -1,5 +1,7 @@
 import type { Git, SHA } from "./types";
 
+// A stale ref can look exactly like a remote deletion or revert, even on
+// repeated reads. Only compare journaled bases against their own history.
 // A successful ref update can precede visibility on the read path. Retry
 // only reads, never substitute a cached tree or relax the ancestry check.
 export async function verifiedTree(git: Git, previous?: SHA) {

@@ -110,6 +110,18 @@ describe("native test execution verifier", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")("requires current Mac recovery tests by their collected titles", () => {
+    const file = "test/macChange.test.ts";
+    // Collect without running the native helpers. Static parsing misses parameterized titles.
+    const raw = execFileSync(process.execPath, [
+      join(repoRoot, "node_modules/vitest/vitest.mjs"), "list", file, "--no-staticParse", "--json",
+    ], { cwd: repoRoot, encoding: "utf8" });
+    const collected = (JSON.parse(raw) as { name: string }[]).map(t => t.name.split(" > ").at(-1));
+    const titles = required.darwin.filter(t => t.file === file).map(t => t.title);
+    expect(titles).toContain("native Mac recovery opens only folders directly in the base");
+    expect(titles.filter(title => !collected.includes(title))).toEqual([]);
+  }, 30000);
+
   it.each(["linux", "darwin", "win32"] as const)("passes on %s when every required native test passed", platform => {
     const entries = required[platform];
     const run = runVerifier([`--platform=${platform}`], makeReport(platform, entries));

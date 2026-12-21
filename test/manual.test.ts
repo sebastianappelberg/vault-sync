@@ -366,7 +366,7 @@ test("strict structured journal, failed intent and isolated reconnect", async ()
   try { await expect(a.run()).rejects.toThrow("quota"); } finally { spy.mockRestore(); }
   expect(a.files.size).toBe(0);
   const journal = new Journal(old);
-  const state: State = { tracked: [], pending: { kind: "local", beforeHash: null, afterHash: null,
+  const state: State = { tracked: [], noteHead: s.head, pending: { kind: "local", beforeHash: null, afterHash: null,
     action: { path: "x", kind: "replace", expected: null, bytes: Uint8Array.of(0,255), after: [] } } };
   await journal.save(state);
   expect(await journal.load()).toStrictEqual(state);
@@ -501,6 +501,13 @@ test("unsafe device labels cannot strand tracking, including after a preflight f
   await a.manual.run(a.vault, "fake", "Bad\uFFFD", () => {}, async () => false);
   expect([...a.files.keys()].some(path => path.includes("Bad_"))).toBe(true);
   expect((await a.run()).status).toBe("synced");
+});
+
+test("an unsafe tracking reservation stops the scan without probing that name", async () => {
+  const d = await device(await server());
+  const exists = vi.spyOn(d.adapter, "exists");
+  await expect(d.vault.scan([{ path: "CON.md" }])).rejects.toThrow("unsafe path");
+  expect(exists).not.toHaveBeenCalledWith("CON.md", true);
 });
 
 test("missing journal requires explicit reset of the verified generation", async () => {
@@ -3297,13 +3304,12 @@ test("idle main checks use the reconciled ETag, bypass unchanged main for recove
   expect(decode(d.files.get("new.md"))).toBe("incoming");
 });
 
-test("pre-automatic journals check interrupted pushes before trusting idle polls", async () => {
+test("missing recovery flag prevents idle skips and stops sync without backfill", async () => {
   const s = await server(), d = await device(s);
   expect((await d.run()).status).toBe("synced");
   const target = connection(d.app)!;
   const journal = new Journal(target);
-  const state = await journal.load();
-  const legacy = (value: State) => new Promise<void>((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     const open = indexedDB.open("forge-vault-sync-v1", 1);
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
@@ -3311,21 +3317,27 @@ test("pre-automatic journals check interrupted pushes before trusting idle polls
       const tx = db.transaction("journal", "readwrite");
       const records = tx.objectStore("journal");
       records.delete([target.id, target.generation, "recovery"]);
-      records.put(value, [target.id, target.generation]);
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onabort = () => { db.close(); reject(tx.error); };
     };
   });
-  const pending: State = { ...state, pending: {
-    kind: "push", parent: s.head, commit: s.hash(), paths: ["note.md"], after: [],
-  } };
-  await legacy(pending);
   expect(await d.manual.unchanged("fake")).toBe(false);
-  expect(await journal.load()).toEqual(pending);
-  await legacy(state);
-  expect(await d.manual.unchanged("fake")).toBe(true);
-  await journal.save(pending);
-  expect(await d.manual.unchanged("fake")).toBe(false);
+  await expect(d.run()).rejects.toThrow("Unsupported journal");
+  await expect(journal.load()).rejects.toThrow("Unsupported journal");
+});
+
+test.each([false, true])("refuses unanchored note bases without changing the vault (head=%s)", async head => {
+  const s = await server(), d = await device(s);
+  const journal = new Journal(connection(d.app)!);
+  const path = "README.md", original = bytes("initial");
+  const state = { tracked: [{ path, base: await blobSha(original) }],
+    ...(head ? { noteHead: s.head, legacyBases: [path] } : {}) };
+  await journal.save(state);
+  d.files.set(path, original);
+  await s.put(path, null);
+  await expect(d.run()).rejects.toThrow("Unsupported journal");
+  expect(d.files.get(path)).toEqual(original);
+  expect(s.pushes).toBe(0);
 });
 
 test("win32 local creations and later edits upload despite a blocked path and survive subsequent passes", async () => {

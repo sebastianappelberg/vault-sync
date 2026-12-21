@@ -96,34 +96,18 @@ export class Journal implements Store {
   async recordConflict(conflict: Conflict) { await this.conflicts(conflict); }
   async markReviewed(report: ConflictReport) { await this.conflicts(report, report.id); }
 
-  // Older journals lack the flag. Derive it once, atomically, so subsequent
-  // polls need only the flag and key, even with a large backup history.
+  // Idle polling may skip a full load only with an explicit clean flag.
   async needsRecovery() {
     const db = await this.open();
     try {
       return await new Promise<boolean>((resolve, reject) => {
-        const tx = db.transaction("journal", "readwrite", { durability: "strict" });
+        const tx = db.transaction("journal", "readonly");
         const records = tx.objectStore("journal");
         const key = [this.target.id, this.target.generation];
         const exists = records.getKey(key);
-        const flagKey = [...key, "recovery"];
-        const flag = records.get(flagKey);
-        let needed = true;
-        flag.onsuccess = () => {
-          if (!exists.result) return;
-          if (flag.result !== undefined) {
-            needed = flag.result !== false;
-            return;
-          }
-          const legacy = records.get(key);
-          legacy.onsuccess = () => {
-            if (!Array.isArray(legacy.result?.tracked)) return;
-            needed = needsRecovery(legacy.result);
-            records.put(needed, flagKey);
-          };
-        };
+        const flag = records.get([...key, "recovery"]);
         tx.onabort = () => reject(tx.error);
-        tx.oncomplete = () => resolve(needed);
+        tx.oncomplete = () => resolve(!exists.result || flag.result !== false);
       });
     } finally { db.close(); }
   }
@@ -137,12 +121,17 @@ export class Journal implements Store {
         if (state && tx.durability !== "strict") throw new SyncError("Strict IndexedDB durability required.");
         const records = tx.objectStore("journal");
         const request = state ? records.put(state, key) : records.get(key);
-        if (state) records.put(needsRecovery(state), [...key, "recovery"]);
+        const flagKey = [...key, "recovery"];
+        const flag = state ? undefined : records.get(flagKey);
+        if (state) records.put(needsRecovery(state), flagKey);
         tx.onabort = () => reject(tx.error);
         tx.oncomplete = () => {
           const result = state ?? request.result;
           if (result === undefined) reject(new MissingJournal(this.target.generation));
           else if (!Array.isArray(result?.tracked)) reject(new SyncError("Invalid journal. Preserve device storage for recovery."));
+          else if (flag && (typeof flag.result !== "boolean" || "legacyBases" in result ||
+              !result.noteHead && (result.tracked.length || result.library?.length || result.pending || result.watch)))
+            reject(new SyncError("Unsupported journal. Preserve device storage and back up the vault before recovery."));
           else resolve(result);
         };
       });

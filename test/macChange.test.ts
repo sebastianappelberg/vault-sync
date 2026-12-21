@@ -8,7 +8,6 @@ import { createServer } from "node:net";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { reconcile, type Approval, type State } from "../src/engine";
 import { prepareMac, publishMac, replaceMac, rescueMac, tidyMac } from "../src/sync/mac";
-import { makeMacDirectory } from "../src/sync/macDirectory";
 import { digest } from "../src/library/assets";
 import { bytes, copy, Fixture, options } from "./engineFixture";
 import { crash, macHost } from "./macHost";
@@ -42,7 +41,7 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
     if (result.landed) await result.releaseQuarantine!();
     expect(await mac.held()).toEqual({});
   };
-  const slots = async (folder: string) => (await fs.readdir(mac.real(folder))).filter(name => name.endsWith(".held"));
+  const slots = async (folder: string) => (await fs.readdir(folder)).filter(name => name.endsWith(".held"));
 
   test.each(["Root.md", "Dir/Sub/Nested.md", "Dossier/café.md"])("native Mac update and deletion of %s", async path => {
     await put(path, v1);
@@ -183,7 +182,7 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
     expect(await text("Note.md")).toBe("new note");
     for (let i = 0; i < 2; i++)
       await expect(rescueMac(quarantine, "Note.md", v1, null)).rejects.toThrow(quarantine);
-    const folder = mac.real(quarantine);
+    const folder = quarantine;
     const name = (await fs.readdir(folder)).find(n => n.endsWith(".held"))!;
     await fs.rename(folder + "/" + name, at("Restored"));
     expect(await text("Restored/Inner.md")).toBe("inner");
@@ -213,14 +212,14 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
     });
     await expect(change("Note.md", v1, null, quarantine)).rejects.toThrow("stopped during rollback");
     expect(await slots(quarantine)).toHaveLength(1);
-    const fifo = mac.real(quarantine) + "/" + (await slots(quarantine))[0];
+    const fifo = quarantine + "/" + (await slots(quarantine))[0];
     expect(await promptly(rescueMac(quarantine, "Note.md", v1, null), fifo))
       .toMatchObject({ message: expect.stringContaining(`Note.md may be held in ${quarantine}`) });
     expect(await slots(quarantine)).toHaveLength(1);
   }, 30000);
 
   test.each(["symlink", "socket", "folder", "hard link"])("native Mac recovery refuses a held %s", async kind => {
-    const held = mac.real(quarantine) + "/.forge-1.part.held";
+    const held = quarantine + "/.forge-1.part.held";
     const server = createServer();
     await fs.writeFile(mac.outside + "/other", "other");
     if (kind === "symlink") await fs.symlink(mac.outside + "/other", held);
@@ -511,21 +510,19 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
     expect(mac.folders.length).toBe(made);
   }, 30000);
 
-  test("native Mac recovery opens only old folders and folders directly in the base", async () => {
+  test("native Mac recovery opens only folders directly in the base", async () => {
     const id = crypto.randomUUID(), hash = "0".repeat(16);
     const open = vi.spyOn(disk, "open").mockClear();
     for (const path of [baseOf(), baseOf() + "/", baseOf() + "/notes", `${baseOf()}/forge-sync-${id}`, `${quarantine}/..`, quarantine + "/",
       `${quarantine}/forge-sync-${hash}-${id}`, `${mac.library}/forge-sync-${hash}-${id}`, `${mac.outside}/forge-vault-sync/forge-sync-${hash}-${id}`,
-      `/private/tmp/forge-sync-${hash}-${id}`, `/private/tmp/forge-sync-${id}/x`, `/private/tmp/x/../forge-sync-${id}`, "/private/tmp/forge-trial-x", at("Folder"), ""]) {
+      `/private/tmp/forge-sync-${id}`, `/private/tmp/forge-sync-${hash}-${id}`, `/private/tmp/forge-sync-${id}/x`, `/private/tmp/x/../forge-sync-${id}`, "/private/tmp/forge-trial-x", at("Folder"), ""]) {
       await expect(rescueMac(path, "Note.md", v1, v2), path).rejects.toThrow("Invalid private Mac folder");
       expect(open).not.toHaveBeenCalled();
     }
-    // A change itself never uses an old folder again.
     await put("Note.md", v1);
     await expect(change("Note.md", v1, v2, `/private/tmp/forge-sync-${id}`)).rejects.toThrow("Unsupported Mac path");
     expect(open).not.toHaveBeenCalled();
     expect(await rescueMac(`${baseOf()}/forge-sync-${hash}-${id}`, "Note.md", v1, v2)).toBeNull();
-    expect(await rescueMac(`/private/tmp/forge-sync-${id}`, "Note.md", v1, v2)).toBeNull();
   }, 30000);
 
   const looser = [["too open", "only you can open"], ["a link", "is a link or not a folder"]] as const;
@@ -574,18 +571,6 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
     expect(await mac.held()).toEqual({});
   }, 30000);
 
-  test("native Mac recovery of an old folder never needs the new location", async () => {
-    const old = await makeMacDirectory("/private/tmp/forge-sync-" + crypto.randomUUID());
-    await fs.writeFile(`${mac.real(old)}/.forge-${crypto.randomUUID()}.part.held`, "late edit");
-    await mac.clear(mac.library);
-    const found = await rescueMac(old, "Note.md", v1, v2);
-    expect(found).toEqual({ rescued: bytes("late edit"), releaseQuarantine: expect.any(Function) });
-    await found!.releaseQuarantine!();
-    expect(await mac.held()).toEqual({});
-    await mac.clear(old);
-    expect(await rescueMac(old, "Note.md", v1, v2)).toBeNull();
-  }, 30000);
-
   test("native Mac change is unconfirmed when its base opens up during it", async () => {
     await put("Note.md", v1);
     mac.race({ move: `/bin/chmod 755 '${baseOf()}'` });
@@ -613,12 +598,10 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
       expect((await fs.readdir(created!)).map(name => name.replace(/.*part/, "")).sort()).toEqual(["", ".control"]);
       expect((await fs.readdir(updated!)).map(name => name.replace(/.*part/, "")).sort()).toEqual(["", ".control", ".held"]);
       expect(await left()).toEqual([unused!, created!, updated!, stopped!].sort());
-      const old = await makeMacDirectory("/private/tmp/forge-sync-" + crypto.randomUUID());
       const other = await prepareMac(mac.outside);
       await fs.writeFile(baseOf() + "/note", "");
       await tidy();
       expect(await left()).toEqual([other, baseOf() + "/note"].sort());
-      expect(await fs.readdir(mac.real(old))).toEqual([]);
       expect(await text("Note.md")).toBe("version 2");
       expect(await text("Dir/Created.md")).toBe("version 1");
       // With nothing left to do it starts no helper.
@@ -968,29 +951,6 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
         expect(await mac.held()).toEqual({});
       }, 120000);
 
-    // Folders journaled before they moved out of /private/tmp.
-    test.each([["update", "remote"], ["deletion", null]] as const)(
-      "native Mac interrupted %s recovers from an old folder in /private/tmp", async (_, remote) => {
-        const f = await start();
-        await f.setRemote("n.md", remote);
-        mac.race({ move: `printf 'late edit' > '${at("n.md")}'`, directory: crash });
-        await expect(run(f)).rejects.toThrow("stopped during directory");
-        const pending = f.state?.pending;
-        if (pending?.kind !== "local") throw Error("no intent");
-        const old = await makeMacDirectory("/private/tmp/forge-sync-" + crypto.randomUUID());
-        for (const name of await slots(pending.quarantine!))
-          await fs.rename(pending.quarantine + "/" + name, mac.real(old) + "/" + name);
-        f.state = { ...f.state!, pending: { ...pending, quarantine: old } };
-        expect(await run(f)).toMatchObject({ conflicts: [{ path: "n.md", copy }] });
-        expect(f.state?.pending).toBeUndefined();
-        expect(await text(copy)).toBe("late edit");
-        expect(f.get(copy)).toBe("late edit");
-        if (remote) expect(await text("n.md")).toBe(remote);
-        else expect(await gone("n.md")).toBe(true);
-        const [held] = await slots(old);
-        expect((await fs.stat(mac.real(old) + "/" + held)).size).toBe(0);
-      }, 120000);
-
     test("an edit displaced as the note reappears is recovered", async () => {
       const f = await start();
       await f.setRemote("n.md", null);
@@ -1027,7 +987,7 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
         expect(f.state?.pending).toMatchObject({ quarantine: mac.folders.at(-1) });
         expect(f.get("Folder/Inner.md")).toBe("inner");
       }
-      const folder = mac.real(mac.folders.at(-1)!);
+      const folder = mac.folders.at(-1)!;
       const name = (await fs.readdir(folder)).find(n => n.endsWith(".held"))!;
       await fs.rename(folder + "/" + name, at("Folder"));
       await run(f);

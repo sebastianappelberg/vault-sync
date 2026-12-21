@@ -72,7 +72,6 @@ function written(ports: Ports, state: State, path: string, current: SHA | null, 
 function confirmed(state: State, publication: Publication, rules: PathRules): State {
   const after = publication.after.filter(t => note(t.path, rules));
   let next = update(state, after);
-  delete next.legacyBases;
   const landed = new Map(after.map(t => [t.path, t.base]));
   // A generated copy starts without an upstream blob. Once published,
   // another placement after deletion is a stale download, not a new copy.
@@ -231,8 +230,6 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
   return deliver(ports, rules, outcome, state);
 }
 
-// A stale ref can look exactly like a remote deletion or revert, even on
-// repeated reads. Only compare journaled bases against their own history.
 async function recover(ports: Ports, rules: Options & PathRules, state: State, outcome: Outcome): Promise<State> {
   const { vault, git, store } = ports;
   const { pending, ...settled } = state;
@@ -431,14 +428,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     const local = await scan();
     const remote = await verifiedTree(git, state.noteHead ?? state.watch?.parent);
     if (!remote) return { ...outcome, retryReason: "history" };
-    if (remote.head !== state.noteHead) {
-      // Persist alongside the observations or intent, never ahead of verification.
-      if (!state.noteHead && !state.watch) {
-        const legacyBases = state.tracked.filter(t => t.base).map(t => t.path);
-        if (legacyBases.length) state = { ...state, legacyBases };
-      }
-      state = { ...state, noteHead: remote.head };
-    }
+    if (remote.head !== state.noteHead) state = { ...state, noteHead: remote.head };
     state = await restore(ports, rules, state, local, remote, outcome);
     const review = await reviewEffects(ports, state, local, remote, rules);
     state = review.state;
@@ -452,18 +442,6 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     const blobs = await verified(git, remote, local, state, rules);
     const work = await plan({ ...rules, local, remote, blobs, tracked: state.tracked });
     outcome.skipped = work.skipped;
-    if (state.legacyBases) {
-      // A matching head may itself predate the last sync. Only a confirmed
-      // publication anchors all paths. A pull grant covers its own paths.
-      const legacy = new Set(state.legacyBases);
-      const paths = work.local.filter(a => a.expected && !a.copy && legacy.has(a.path)).map(a => a.path);
-      if (paths.length && !options.approvals?.some(a => a.direction === "pull" &&
-        a.head === remote.head && paths.every(p => a.paths.includes(p)))) {
-        const pull = work.approvals.find(a => a.direction === "pull");
-        if (pull) pull.paths = [...new Set([...pull.paths, ...paths])].sort();
-        else work.approvals.push({ direction: "pull", head: remote.head, paths: paths.sort() });
-      }
-    }
     const manual = !work.approvals.length && vault.manualPull
       ? work.local.filter(action => vault.manualPull!(action)) : [];
     const copies = new Set(work.conflicts.map(c => c.copy));
@@ -559,11 +537,6 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       const intent = rescue ? { ...pending, quarantine: undefined } : pending;
       if (complete) {
         state = protect(ports, update(state, action.after), action, pending.beforeHash);
-        // A changed head or failed CAS must not consume the legacy grant.
-        if (expected && !copy && state.legacyBases) {
-          state.legacyBases = state.legacyBases.filter(p => p !== path);
-          if (!state.legacyBases.length) delete state.legacyBases;
-        }
         state = written(ports, state, path, pending.afterHash, work.conflicts.some(c => c.copy === path));
         if (copy) state = enqueue(state, { path, copy });
       }

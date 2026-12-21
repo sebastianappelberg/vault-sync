@@ -16,7 +16,7 @@ Use current Obsidian with default vault settings on a Mac (local APFS on the hom
 
 ## Round 2 — Recovery and library
 
-1. **Back up and review.** Keep automatic sync off. Copy the settled vault files outside all vaults and verify that the notes open. If you already have a separate disposable vault with an older journal, you can also run the [optional legacy journal check](#upgrade-and-bulk-review).
+1. **Back up and review.** Keep automatic sync off. Copy the settled vault files outside all vaults and verify that the notes open.
 2. **Cancel a bulk removal.** On `main`, delete five of the original 15 notes together. On Android choose **Sync now** and cancel the removal review. All five should still be local. Retry, check the exact paths and approve. Only those five should disappear.
 3. **Restore two notes.** Offline on Android, open **Recovery versions → Inspect** in plugin settings. Save one deleted note outside the vault. Take a different deleted note from the independent backup. Compare both against the originals, then put them in the vault under fresh names. Reconnect, sync Android and both desktops, and check both restored texts on all three and GitHub.
 4. **Interrupt a download.** On Windows put a synthetic PDF around 65 MiB in `Books` and record its size and SHA-256. Select **Chosen folders** under **Library on this device** on Windows and Android, entering `Books` on its own line. Sync Windows and compare `.library/index.json` with the source. Sync Android, go offline after several 5 MiB ranges, close Obsidian, reopen online and retry **Sync now**. Look for **Reusing verified bytes**.
@@ -36,13 +36,9 @@ Automatic note sync starts off for new connections. Enabling it starts a run. St
 
 Reviews and manual pulls pause automatic runs. **Paths skipped** allows other notes to continue. Use **Sync now** for details, approvals and library transfers. Conflict and recovery notices can still appear. Turning off scheduling lets the current run finish.
 
-### Upgrade and bulk review
+### Bulk review and history
 
-**Optional legacy journal check.** Only this check needs a journal from before commit tracking. Version 0.3.9 was the last such build. Version 0.3.10 already tracks commits. Use an existing disposable vault with synthetic notes last synced on 0.3.9 or earlier and its own private test repository. If unavailable, record this check as untested. Never downgrade or use real data.
-
-Back up that vault and keep automatic sync off. Change one tracked note on its GitHub `main`, upgrade in place to 0.3.11 and run **Sync now** with the same connection and journal. If prompted, cancel first, verify the local file stayed intact, then retry and approve only the expected change.
-
-An older journal can have synced contents without a known commit. **Replace or remove on this device** can then cover even one tracked file. Compare the proposed paths with the backup and current `main`. Approval covers the reviewed paths at that commit. Other paths may need review later. A history warning means the plugin could not verify that `main` includes the recorded commit. Check the branch history before retrying. Keep the journal intact.
+A history warning means the plugin could not verify that `main` includes the recorded commit. Check the branch history before retrying. Keep the journal intact.
 
 With at least five files on the affected side, changes to more than a fifth trigger review for incoming replacements and removals or outgoing deletions. Matching additions can offset deletions for moves. Renames sync as removal plus addition. An edit beats a deletion, so a remote edit can restore the old name.
 
@@ -52,7 +48,7 @@ Cancel an unexpected review. Save device and GitHub copies separately. In **Sett
 
 Android and Windows can ask about edits or missing files after a sync write. Flushed Mac and Linux writes generally skip routine first-edit confirmation. Interrupted writes, missing conflict copies and older downloads can still need review. **Note conflicts → Review** lists reports for this device and connection. **Open** shows the current file. If absent, check recovery versions and GitHub for a copy awaiting placement.
 
-Recovery versions and pending work live in device IndexedDB. They can include deleted text and consume space. Keep independent backups. A failed journal save stops sync. If the journal is missing, preserve both sides before considering a fresh start through **Verify and connect**. Starting fresh loses deletion history and can restore removed files or produce extra copies. Avoid clearing storage or changing repositories during recovery.
+Recovery versions and pending work live in device IndexedDB. They can include deleted text and consume space. Keep independent backups. A failed journal save stops sync. If the journal is unsupported, keep device storage intact and back up the vault and GitHub separately. If the journal is missing, preserve both sides before considering a fresh start through **Verify and connect**. Starting fresh loses deletion history and can restore removed files or produce extra copies. Avoid clearing storage or changing repositories during recovery.
 
 ### Desktop compatibility
 
@@ -91,7 +87,7 @@ Each attempt uses a new private folder, described next. A stopped attempt can le
 
 ### macOS private folder
 
-Note creation, updates, deletions and book downloads work in `~/Library/Application Support/forge-vault-sync`. The plugin creates it on first use with mode `0700`, plus one fresh `forge-sync-*` folder inside it per change. It refuses to sync automatically, before touching a note, if that folder is a link, belongs to someone else, is open to other users, is inside the vault or is on a different volume than the vault. The error says which. It checks the folder's owner, mode and type again before each update or deletion uses its folder, and before recovery reads or empties anything held there. Before 2026-12-20 these folders were in `/private/tmp`, which macOS can clear at any restart. Recovery of a change interrupted before the upgrade still looks there.
+Note creation, updates, deletions and book downloads work in `~/Library/Application Support/forge-vault-sync`. The plugin creates it on first use with mode `0700`, plus one fresh `forge-sync-*` folder inside it per change. It refuses to sync automatically, before touching a note, if that folder is a link, belongs to someone else, is open to other users, is inside the vault or is on a different volume than the vault. The error says which. It checks the folder's owner, mode and type again before each update or deletion uses its folder, and before recovery reads or empties anything held there.
 
 **What can remain.** After each sync the plugin removes this vault's finished folders that hold nothing but its own empty files. It keeps a folder that an interrupted change still needs, that a running helper still uses, that belongs to someone else, or that is no longer private. It also keeps a folder that holds any bytes, an unexpected name, someone else's file, a file with a second link or anything but regular files. So after a crash the previous or incoming text of a note, or a partial download, can stay there for good. Other apps running as you can read it, and Time Machine may include it in backups. If you move or delete a vault, its last folders stay too. After about two seconds cleanup looks at no further folder, starts no further batch and leaves the rest for the next sync. A batch that hangs is stopped after five seconds.
 
@@ -114,13 +110,13 @@ Obsidian opens the note itself just before each change, and the plugin can't con
 
 If a sync stops with that error or never finishes, copy any unsaved text out of Obsidian, then quit it, using Force Quit if needed. Move the pipe or symlink out of the vault, reopen Obsidian and sync again.
 
-If a sync reports that an item may be held in a private folder, choose **Go → Go to Folder** in Finder and paste the folder's path from the message, because Finder hides the Library folder. Press **Command-Shift-Period** to show hidden files, then move the item ending in `.held` back into the vault under its own name. Syncing stays stopped until then. If the path starts with `/private/tmp`, do this before restarting, because macOS can clear that folder.
+If a sync reports that an item may be held in a private folder, choose **Go → Go to Folder** in Finder and paste the folder's path from the message, because Finder hides the Library folder. Press **Command-Shift-Period** to show hidden files, then move the item ending in `.held` back into the vault under its own name. Syncing stays stopped until then.
 
 If Obsidian stops during a change, the Mac helper can finish that change on its own. It holds a lock on the private folder until it exits, and recovery changes nothing while that lock is held. The sync then says that the change is still running. Wait a moment and sync again. If it continues, preserve the files and investigate the running helper before retrying.
 
 If a sync was interrupted and that folder, or only the files in it, has since been cleared, the next sync checks the note. If it is unchanged, nothing was lost. If the folder is gone and the note differs, or nothing is held but the update or deletion did happen, the plugin reports that any edit made at that moment could not be recovered, keeps the previous and incoming versions in its journal and continues. No conflict copy exists in that case.
 
-Known limit: such an edit is really lost only if another app changed the note in the instant before it moved, the sync was then interrupted, and someone or something deleted the private folder before the next sync. That takes more than one fault at once, which is outside the current failure model. macOS does not clear this location by itself. A change interrupted before the upgrade is still in `/private/tmp`, so for that one a restart or periodic cleanup has the same effect. Sync once after upgrading, before restarting.
+Known limit: such an edit is really lost only if another app changed the note in the instant before it moved, the sync was then interrupted, and someone or something deleted the private folder before the next sync. That takes more than one fault at once, which is outside the current failure model. macOS does not clear this location by itself.
 
 ### Android recovery
 
@@ -162,6 +158,6 @@ Android can create new downloads up to 20 MiB in memory. Larger downloads use a 
 
 Remote replacements and removals require local review. Back up the current file outside the vault before moving it aside. For conflicting books, check both index entries and assets first. Approving removal drops an index entry and retains the release asset.
 
-Android keeps the protected SHA-256 even after successful readback because a power cut can leave damaged or missing bytes. Review compares the protected version, last sync, local and GitHub hashes and the main commit. Approve only changes you recognize. If uncertain, cancel and save local bytes separately. To recover a missing file, restore the verified copy from GitHub before retrying. Intentional deletion also requires the usual index removal review. Earlier Android journals may prompt for previously synchronized files because they did not distinguish completed downloads from local additions.
+Android keeps the protected SHA-256 even after successful readback because a power cut can leave damaged or missing bytes. Review compares the protected version, last sync, local and GitHub hashes and the main commit. Approve only changes you recognize. If uncertain, cancel and save local bytes separately. To recover a missing file, restore the verified copy from GitHub before retrying. Intentional deletion also requires the usual index removal review.
 
 Unconfirmed uploads are checked against the release listing and SHA-256 digest. A starter asset left by a failed upload can trigger a retry under a new release tag. Missing digests, blocked releases or invalid indexes can stop the pass. Inspect GitHub before retrying.

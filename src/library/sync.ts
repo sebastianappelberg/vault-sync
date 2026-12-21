@@ -39,9 +39,7 @@ export async function syncLibrary(git: Git, assets: Assets, state: State, save: 
   const placements = [...(state.libraryPlacements ?? [])];
   const stagedCopy = (path: string, hash: string) =>
     placements.some(([p, h]) => p === path && h === hash);
-  // Older Android journals did not distinguish completed automatic writes
-  // from local additions. Protect their existing bases on the first upgrade.
-  const protectedWrites = new Map(state.libraryProtected ?? (vault.mobile ? state.library : []));
+  const protectedWrites = new Map(state.libraryProtected);
   for (const [path, hash] of state.libraryWrites ?? []) protectedWrites.set(path, hash);
   const stages = new Map(state.stages);
   const tracked = new Set(state.tracked.map(t => key(t.path)));

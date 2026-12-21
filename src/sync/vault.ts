@@ -754,10 +754,7 @@ export class Notes implements Vault {
     // If a listing silently omitted a tracked file, never infer a deletion.
     // Avoid probing through obstructions or a missing ancestor.
     const folders = new Set(entries.filter(e => e.kind === "folder").map(e => e.path));
-    for (const { path, base, localSha, uncertain } of tracked) {
-      // An old, never-created reservation has no content or deletion to
-      // check. Let the planner discard it without probing an invalid path.
-      if (!safe(path) && base === undefined && localSha == null && !uncertain) continue;
+    for (const { path } of tracked) {
       if (!safe(path) || !note(path, this)) throw incomplete();
       for (const part of [...parents(path), path]) {
         if (!seen.has(part)) {

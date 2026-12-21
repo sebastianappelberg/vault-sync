@@ -26,30 +26,28 @@ export async function macHost() {
   const home = base + "/home", library = home + "/Library/Application Support";
   await disk.mkdir(library, { recursive: true });
   vi.spyOn(os, "userInfo").mockImplementation((() => ({ homedir: home })) as never);
-  const real = (path: string) => !native && /^\/private(\/|$)/.test(path) ? base + path : path;
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   const folders: string[] = [];
   const make = macDirectory.makeMacDirectory;
   vi.spyOn(macDirectory, "makeMacDirectory").mockImplementation(async name => {
     folders.push(name);
     if (native) return make(name);
-    await disk.mkdir(real(name), { mode: 0o700 });
-    protect(base, real(name));
+    await disk.mkdir(name, { mode: 0o700 });
+    protect(base, name);
     return name;
   });
   const spawnSync = childProcess.spawnSync;
   if (!native) {
-    await disk.mkdir(base + "/private/tmp", { recursive: true });
     Object.defineProperty(process, "platform", { value: "darwin" });
     const open = disk.open;
     vi.spyOn(disk, "open").mockImplementation((async (path: string, flags: string | number, mode?: number) => {
-      if (typeof flags === "string") return open(real(path), flags, mode);
+      if (typeof flags === "string") return open(path, flags, mode);
       // O_NOFOLLOW_ANY, which Linux ignores. XNU refuses it with O_NOFOLLOW.
       if (flags & 0x20000000) {
         if (flags & c.O_NOFOLLOW) throw Object.assign(Error("EINVAL"), { code: "EINVAL" });
-        if (nodeFs.lstatSync(real(path)).isSymbolicLink()) throw Object.assign(Error("ELOOP"), { code: "ELOOP" });
+        if (nodeFs.lstatSync(path).isSymbolicLink()) throw Object.assign(Error("ELOOP"), { code: "ELOOP" });
       }
-      const file = await open(real(path), flags & ~0x20000020, mode);
+      const file = await open(path, flags & ~0x20000020, mode);
       // O_EXLOCK is flock on the new open file, shared by whoever inherits it.
       if (flags & 0x20 && spawnSync("flock", ["-n", "-x", "3"], { stdio: ["ignore", "ignore", "ignore", file.fd] }).status !== 0) {
         await file.close();
@@ -57,13 +55,6 @@ export async function macHost() {
       }
       return file;
     }) as never);
-    for (const name of ["readdir", "lstat"] as const) {
-      const call = disk[name] as (path: string, ...args: unknown[]) => unknown;
-      vi.spyOn(disk, name).mockImplementation(((path: string, ...args: unknown[]) => call(real(path), ...args)) as never);
-    }
-    const realpath = disk.realpath;
-    vi.spyOn(disk, "realpath").mockImplementation((async (path: string) =>
-      real(path) === path ? realpath(path) : path) as never);
   }
   // Shell commands to run inside the helper as it announces a phase.
   // Use crash to kill the helper there, before any of its cleanup.
@@ -145,14 +136,14 @@ export async function macHost() {
   };
   const host = { configDir: ".obsidian", getAllLoadedFiles: (): { path: string }[] => [], adapter };
   return {
-    /** As the owner may do, or macOS to an old /private/tmp folder. Native protections deny deletion. */
+    /** Simulate the owner clearing a folder. Native protections deny deletion. */
     async clear(folder: string) {
       if (native) execFileSync("/bin/chmod", ["-R", "-N", folder]);
-      await disk.rm(real(folder), { recursive: true });
+      await disk.rm(folder, { recursive: true });
     },
-    /** Periodic cleanup deletes old files first and leaves their folder. */
+    /** Simulate clearing only the contents of a folder. */
     async clearFiles(folder: string) {
-      const files = (await disk.readdir(folder)).map(name => real(folder) + "/" + name);
+      const files = (await disk.readdir(folder)).map(name => folder + "/" + name);
       if (native && files.length) execFileSync("/bin/chmod", ["-N", ...files]);
       for (const file of files) await disk.rm(file);
     },
@@ -175,34 +166,33 @@ export async function macHost() {
     /** Whether this private item still denies its own deletion. */
     guarded: (path: string) => native
       ? execFileSync("/bin/ls", ["-lde", path], { encoding: "utf8" }).includes("deny delete")
-      : isProtected(base, real(path)),
+      : isProtected(base, path),
     /** Deny an item's deletion, as a helper does for its stage. */
     guard(path: string) {
       if (native) execFileSync("/bin/chmod", ["+a", "everyone deny delete", path]);
-      else protect(base, real(path));
+      else protect(base, path);
     },
     /** Make an item look like another user's. Linux only. */
-    disown: (path: string) => disown(base, real(path)),
+    disown: (path: string) => disown(base, path),
     /** Every private file that still has bytes. */
     async held() {
       const files: Record<string, string> = {};
       for (const folder of folders) for (const name of await disk.readdir(folder).catch(() => [])) {
-        const path = real(folder + "/" + name);
+        const path = folder + "/" + name;
         const stat = nodeFs.lstatSync(path);
         if (!stat.isFile()) files[name.replace(/.*\.part/, "")] = "folder";
         else if (stat.size) files[name.replace(/.*\.part/, "")] = nodeFs.readFileSync(path, "utf8");
       }
       return files;
     },
-    real,
     async close() {
       nodeFs.writeFileSync(resumed, "");
       survivor?.kill("SIGKILL");
       vi.restoreAllMocks();
       Object.defineProperty(process, "platform", platform);
-      for (const path of [base, ...folders.filter(name => name.startsWith("/private/tmp/")).map(real)]) try {
-        if (native) execFileSync("/bin/chmod", ["-R", "-N", path], { stdio: "ignore" });
-        await disk.rm(path, { recursive: true, force: true });
+      try {
+        if (native) execFileSync("/bin/chmod", ["-R", "-N", base], { stdio: "ignore" });
+        await disk.rm(base, { recursive: true, force: true });
       } catch (error) { if (!native) throw error; /* else leave it in /private/tmp */ }
     },
   };

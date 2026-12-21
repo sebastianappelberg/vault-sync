@@ -47,8 +47,6 @@ function run(args) {
 }
 `;
 
-// macOS may clear /private/tmp, which held these folders before 2026-12-20.
-const legacy = /^\/private\/tmp\/forge-sync-[0-9a-f-]{36}$/;
 // Exactly what crypto.randomUUID makes. Cleanup takes these names for its own.
 export const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 const folder = RegExp(`^forge-sync-[0-9a-f]{16}-${uuid}$`);
@@ -75,9 +73,8 @@ export const macFolderPrefix = (root: string) =>
   "forge-sync-" + bytesToHex(sha256(utf8ToBytes(root.replace(/\/+$/, "")))).slice(0, 16) + "-";
 export const isMacFolder = (base: string, path: string) =>
   path.startsWith(base + "/") && folder.test(path.slice(base.length + 1));
-export const isLegacyMacFolder = (path: string) => legacy.test(path);
-/** Every place a journal may name. Nothing else there may be opened. */
-export const isJournaledMacFolder = async (path: string) => isLegacyMacFolder(path) ||
+
+export const isJournaledMacFolder = async (path: string) =>
   folder.test(path.slice(path.lastIndexOf("/") + 1)) && isMacFolder(await macBase(), path);
 
 export async function makeMacDirectory(name: string) {

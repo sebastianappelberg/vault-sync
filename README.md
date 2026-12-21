@@ -16,7 +16,7 @@ Each device can have its own key. To share one instead, choose **Settings → Fo
 
 ## Recovery
 
-Keep an independent backup before upgrading or approving removals. [Review unexpected changes](docs/manual-sync.md#upgrade-and-bulk-review) against that backup and `main`. Cancel if unsure. After a restart, open **Note conflicts → Review** in plugin settings on the device that reported the conflict. **Recovery versions → Inspect** lets you [save recorded versions offline](docs/manual-sync.md#recovering-an-uncertain-write) before restoring anything.
+Keep an independent backup before upgrading or approving removals. [Review unexpected changes](docs/manual-sync.md#bulk-review-and-history) against that backup and `main`. Cancel if unsure. After a restart, open **Note conflicts → Review** in plugin settings on the device that reported the conflict. **Recovery versions → Inspect** lets you [save recorded versions offline](docs/manual-sync.md#recovering-an-uncertain-write) before restoring anything.
 
 ## Optional library sync
 

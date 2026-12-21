@@ -1,4 +1,4 @@
-import { checkDirectory, isJournaledMacFolder, isLegacyMacFolder, isMacFolder, macBase, macFolderPrefix, macPlace, macStorageError, makeMacDirectory, uuid } from "./macDirectory";
+import { checkDirectory, isJournaledMacFolder, isMacFolder, macBase, macFolderPrefix, macPlace, macStorageError, makeMacDirectory, uuid } from "./macDirectory";
 import { sendVerified, type Child, type Transfer } from "./publication";
 import { SyncError } from "./error";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -700,10 +700,7 @@ async function openMacBase(base: string): Promise<Directory | null> {
 }
 
 // Check the base again just before using a folder that was made in it earlier.
-// False means the base is gone. Old folders in /private/tmp never had one, so
-// their recovery must not depend on the new location at all.
-async function confirmMacBase(folder: string) {
-  if (isLegacyMacFolder(folder)) return true;
+async function confirmMacBase() {
   const dir = await openMacBase(await macBase());
   await dir?.close();
   return !!dir;
@@ -879,7 +876,7 @@ async function readHeld(quarantine: string, dir: Directory): Promise<Partial<Mac
   try { rescued = Uint8Array.from(await file.readFile()); }
   finally { await file.close(); }
   return { rescued, releaseQuarantine: async () => {
-    if (!await confirmMacBase(quarantine)) throw Error();
+    if (!await confirmMacBase()) throw Error();
     const held = await open(constants.O_RDWR, ino);
     try {
       await held.file.truncate(0);
@@ -909,7 +906,7 @@ export async function rescueMac(quarantine: string, path: string, expected: Uint
   next: Uint8Array | null): Promise<Partial<MacRescue> | null> {
   if (!await isJournaledMacFolder(quarantine)) throw new SyncError("Invalid private Mac folder in the journal. Preserve device storage for recovery.");
   const { promises: disk, constants } = require("fs");
-  try { if (!await confirmMacBase(quarantine)) return null; }
+  try { if (!await confirmMacBase()) return null; }
   catch (error) {
     throw error instanceof SyncError
       ? new SyncError(`${error.message} Keep that folder: an item that was at ${path} may be held in ${quarantine}.`) : error;
