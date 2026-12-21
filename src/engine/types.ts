@@ -152,6 +152,7 @@ export interface PullReview {
   actions: (LocalAction & { incoming?: Uint8Array })[];
 }
 export interface Outcome {
+  retryReason?: "history";
   review?: PullReview;
   status: "synced" | "approval" | "retry";
   conflicts: Conflict[];

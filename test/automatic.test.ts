@@ -43,3 +43,11 @@ test("automatic sync distinguishes missing credentials, idle polls and obstructe
   expect(await runSync(plugin, false, { poll: true })).toBe("unchanged");
   expect(run).toHaveBeenCalledOnce();
 });
+
+test("turning off automatic sync during a poll cancels the full pass without reporting a failure", async () => {
+  const plugin = {
+    manual: { exclusive: (task: () => Promise<void>) => task(), unchanged: async () => false },
+    getSecret: () => "fake", autoEnabled: vi.fn().mockReturnValueOnce(true).mockReturnValue(false),
+  } as unknown as VaultSyncPlugin;
+  expect(await runSync(plugin, false, { poll: true })).toBe("cancelled");
+});

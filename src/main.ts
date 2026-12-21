@@ -1,7 +1,7 @@
 import { Manual } from "./sync/manual";
 import { Scheduler, visible } from "./sync/scheduler";
 import { connection } from "./sync/store";
-import { runSync, setup, syncNow } from "./sync/ui";
+import { runSync, setup, showSyncStatus, syncNow } from "./sync/ui";
 import { apiVersion, Platform, Plugin, PluginSettingTab, requestUrl, Setting, type App } from "obsidian";
 import { httpOver, type Http } from "./github/http";
 import { DiagnosticsModal, PROTOCOL_ACTION } from "./diagnostics/modal";
@@ -21,13 +21,9 @@ function defaultDeviceName(): string {
 }
 
 export default class VaultSyncPlugin extends Plugin {
-  private status?: HTMLElement;
   private disposed = false;
   private readonly autoSlot = "forge-vault-sync:auto";
-  readonly scheduler = new Scheduler(poll => runSync(this, false, { poll }), text => {
-    this.status?.setText(text ? "Notes · " + text : "");
-    this.status?.toggle(text !== "");
-  });
+  readonly scheduler = new Scheduler(poll => runSync(this, false, { poll }));
 
   autoEnabled() {
     if (this.disposed || typeof this.app.loadLocalStorage !== "function") return false;
@@ -41,15 +37,12 @@ export default class VaultSyncPlugin extends Plugin {
   }
 
   refreshAuto() {
-    this.scheduler.enable(this.autoEnabled());
+    this.scheduler.enable(this.autoEnabled(), typeof this.app.loadLocalStorage === "function"
+      ? connection(this.app)?.generation : undefined);
   }
 
   private startAuto() {
     if (this.disposed || !(Platform.isDesktopApp || Platform.isAndroidApp)) return;
-    this.status = Platform.isDesktopApp ? this.addStatusBarItem() :
-      document.body.createDiv({ cls: "forge-mobile-sync" });
-    this.status.hide();
-    this.register(() => this.status?.remove());
     const changed = (file: { path: string }, old?: string) => {
       if (visible(file.path) || (old && visible(old))) this.scheduler.edit();
     };
@@ -85,6 +78,7 @@ export default class VaultSyncPlugin extends Plugin {
     await this.loadSettings();
     if (this.disposed) return;
     this.app.workspace.onLayoutReady(() => this.startAuto());
+    this.addCommand({ id: "sync-status", name: "Show sync status", callback: () => showSyncStatus(this) });
     this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void syncNow(this) });
     if (!this.settings.deviceName) this.settings.deviceName = defaultDeviceName();
 

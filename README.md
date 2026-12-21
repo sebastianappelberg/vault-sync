@@ -4,7 +4,7 @@ An Obsidian plugin for syncing notes and optional library files through a privat
 
 **Testing only.** Use **Sync now** with [disposable vaults and a dedicated repository](docs/manual-sync.md). **Run diagnostics** has its own [device checklist](docs/device-test-checklist.md).
 
-**Automatic note sync on this device** is off by default. After connecting, turn it on to sync at startup, on return to the foreground and about two seconds after edits settle. While active, the plugin checks GitHub about every 20 seconds. Use **Sync now** for reviews and library transfers. See the [quick automatic sync check](docs/manual-sync.md#automatic-note-sync).
+**Automatic note sync on this device** is off by default. After connecting, turn it on to sync at startup, on return to the foreground and about two seconds after edits settle. While active, the plugin checks GitHub about every 20 seconds. Choose **Show sync status** in settings or the command palette to inspect progress and the most recent retry without starting a sync. Use **Sync now** for reviews and library transfers. See the [quick automatic sync check](docs/manual-sync.md#automatic-note-sync).
 
 Desktop uploads edits during either kind of sync. New notes at empty names can be placed automatically on local Windows NTFS and supported macOS volumes (including subfolders) and on supported Linux volumes (root only). Windows and macOS also update and delete existing notes. See [requirements and device checks](docs/manual-sync.md#desktop-compatibility). Other desktop pulls need review and manual placement.
 

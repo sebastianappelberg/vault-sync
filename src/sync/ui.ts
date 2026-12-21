@@ -6,7 +6,7 @@ import { SyncError } from "./error";
 import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
 import { same } from "../engine/content";
-import { syncResult, type Result } from "./scheduler";
+import { syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
 import { Notes } from "./vault";
 
 function versionView(modal: Modal, urls: string[], label: string, filename: string, bytes: Uint8Array) {
@@ -177,7 +177,8 @@ export function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
   return plugin.scheduler.manual(() => runSync(plugin, manualPulls));
 }
 
-export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, automatic?: { poll: boolean }): Promise<Result> {
+export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, automatic?: { poll: boolean }): Promise<RunResult> {
+  let notes: NoteReport | undefined;
   let outcome: Result = "retry";
   let review: PullReview | undefined;
   const lines = new Set<string>();
@@ -186,13 +187,13 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
     await plugin.manual.exclusive(async () => {
       const key = plugin.getSecret("syncKey") ?? "";
       if (automatic) {
-        if (!plugin.autoEnabled()) return;
+        if (!plugin.autoEnabled()) { outcome = "cancelled"; return; }
         if (!key) { outcome = "key"; return; }
         if (automatic.poll && await plugin.manual.unchanged(key)) {
           outcome = "unchanged";
           return;
         }
-        if (!plugin.autoEnabled()) return;
+        if (!plugin.autoEnabled()) { outcome = "cancelled"; return; }
       } else new Notice("Checking vault and GitHub…");
       if (!Platform.isDesktopApp && !Platform.isAndroidApp) throw new SyncError("Desktop and Android only.");
       const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null, manualPulls ? "manual" : undefined);
@@ -202,6 +203,8 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
         await plugin.manual.run(vault, key, plugin.settings.deviceName || "Device", result => {
           review = result.review;
           outcome = syncResult(result);
+          if (!automatic && (outcome === "done" || outcome === "skipped"))
+            notes = { result: outcome, at: Date.now() };
           for (const { path, copy } of result.conflicts) {
             const message = `Conflict at ${path} saved as ${copy}`;
             // Deliver immediately, before the journal acknowledges the report.
@@ -245,7 +248,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
     if (review) desktopReview(modal, review);
     modal.open();
   }
-  return outcome;
+  return notes ? { notes, schedule: outcome } : outcome;
 }
 
 export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
@@ -314,5 +317,50 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
   if (Platform.isDesktopApp) new Setting(container).setName("Desktop compatibility")
     .setDesc("Sync and upload as usual. Review all note pulls and stage library downloads for manual placement.")
     .addButton(b => b.setButtonText("Sync with manual pulls").onClick(() => syncNow(plugin, true)));
-  new Setting(container).setName("Manual sync").addButton(b => b.setButtonText("Sync now").onClick(() => syncNow(plugin)));
+  new Setting(container).setName("Manual sync")
+    .addButton(b => b.setButtonText("Show sync status").onClick(() => showSyncStatus(plugin)))
+    .addButton(b => b.setButtonText("Sync now").onClick(() => syncNow(plugin)));
+}
+
+export function showSyncStatus(plugin: VaultSyncPlugin) {
+  const modal = new Modal(plugin.app);
+  modal.setTitle("Note sync status");
+  const content = modal.contentEl;
+  const summary = content.createDiv({ attr: { "aria-live": "polite" } });
+  const state = summary.createEl("strong");
+  const detail = summary.createEl("p");
+  const attention = summary.createEl("p");
+  const retry = content.createEl("p");
+  const lastRetry = content.createEl("p");
+  const success = content.createEl("p");
+  const button = content.createEl("button", { text: "Sync now", cls: "mod-cta" });
+  button.onclick = () => {
+    modal.close();
+    void syncNow(plugin);
+  };
+
+  function update(el: HTMLElement, text: string) {
+    if (el.textContent === text) return;
+    el.setText(text);
+    el.toggle(!!text);
+  }
+  function refresh() {
+    const status = plugin.scheduler.snapshot();
+    if (status.stopped) return modal.close();
+    update(state, status.state);
+    update(detail, status.detail);
+    update(attention, status.attention);
+    update(retry, status.nextRetry === undefined ? "" :
+      "Next retry · " + new Date(status.nextRetry).toLocaleString());
+    update(lastRetry, status.lastRetry
+      ? "Last retry reason this session · " + new Date(status.lastRetry.at).toLocaleString() + " · " + status.lastRetry.reason
+      : "");
+    update(success, "Last successful full note sync this session · " +
+      (status.lastSuccess === undefined ? "None yet" : new Date(status.lastSuccess).toLocaleString()));
+    button.disabled = status.manualPending;
+  }
+  const timer = window.setInterval(refresh, 500);
+  modal.onClose = () => window.clearInterval(timer);
+  modal.open();
+  refresh();
 }

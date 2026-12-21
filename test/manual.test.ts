@@ -170,7 +170,7 @@ async function staleAfterUpload(s: Server, root: string, run: () => Promise<Outc
   s.staleHead = s.head;
   const first = await run();
   expect(s.read(path)).toBe("draft");
-  expect(first.status).toBe("retry");
+  expect(first).toMatchObject({ status: "retry", retryReason: "history" });
   expect(await fs.readFile(join(root, path), "utf8")).toBe("draft");
   expect((await run()).status).toBe("retry");
   expect(await fs.readFile(join(root, path), "utf8")).toBe("draft");

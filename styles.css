@@ -13,16 +13,3 @@
 .forge-vault-sync-diagnostics .setting-item-description {
   white-space: pre-line;
 }
-
-.forge-mobile-sync {
-  position: fixed;
-  right: 8px;
-  bottom: calc(56px + env(safe-area-inset-bottom));
-  z-index: var(--layer-status-bar);
-  pointer-events: none;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: var(--background-secondary);
-  color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
-}

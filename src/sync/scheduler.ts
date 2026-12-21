@@ -1,7 +1,8 @@
 import type { Outcome } from "../engine";
 
+const skippedMessage = "Paths skipped · Sync now for details";
 const pauses = {
-  done: "", unchanged: "", retry: "", skipped: "",
+  done: "", cancelled: "", unchanged: "", retry: "", history: "", skipped: "",
   approval: "Review bulk changes · Sync now",
   rollback: "Check local changes · Sync now",
   missing: "Check missing files · Sync now",
@@ -12,6 +13,9 @@ const pauses = {
 };
 
 export type Result = keyof typeof pauses;
+// Manual library work can finish or fail long after notes have reconciled.
+export type NoteReport = { result: "done" | "skipped"; at: number };
+export type RunResult = Result | { notes: NoteReport; schedule: Result };
 
 export function syncResult(result: Outcome): Result {
   if (result.review) return "pulls";
@@ -22,7 +26,7 @@ export function syncResult(result: Outcome): Result {
     if (changes.some(c => c.direction === "placement")) return "placement";
     return "approval";
   }
-  if (result.status === "retry") return "retry";
+  if (result.status === "retry") return result.retryReason ?? "retry";
   return result.skipped.length ? "skipped" : "done";
 }
 
@@ -40,20 +44,48 @@ export class Scheduler {
   private enabled = false;
   private active = false;
   private online = true;
-  private pause = "";
-  private skipped = false;
+  private paused = false;
   private generation = 0;
   private due = 0;
   private retryAt = 0;
   private delay = 0;
 
-  constructor(private run: (poll: boolean) => Promise<Result>, private show: (text: string) => void) {}
+  private connectionId?: string;
+  private attention = "";
+  private activity = "";
+  private lastSuccess?: number;
+  private detail = "";
+  private lastRetry?: { at: number; reason: string };
 
-  enable(value: boolean) {
+  private nextRetry?: number;
+
+  constructor(private run: (poll: boolean) => Promise<RunResult>) {}
+
+  snapshot() {
+    const state = this.stopped ? "Stopped" : this.activity || (this.manualPending ? "Manual sync queued" :
+      !this.enabled ? "Automatic sync off" : this.paused ? "Needs attention" :
+      !this.online ? "Device reports offline" : !this.active ? "Paused in background" :
+      this.retryAt ? "Waiting to retry" : this.due ? "Changes pending" : "Idle");
+    return {
+      state, lastSuccess: this.lastSuccess, manualPending: this.manualPending,
+      nextRetry: this.nextRetry, stopped: this.stopped,
+      attention: this.attention,
+      lastRetry: this.lastRetry,
+      detail: this.detail,
+    };
+  }
+
+  enable(value: boolean, connectionId?: string) {
+    if (this.connectionId !== connectionId) {
+      this.connectionId = connectionId;
+      this.lastSuccess = undefined;
+      this.lastRetry = undefined;
+      this.attention = "";
+      this.detail = "";
+    }
     this.enabled = value;
     this.generation++;
-    this.pause = "";
-    this.skipped = false;
+    this.paused = false;
     this.wake();
   }
 
@@ -82,21 +114,22 @@ export class Scheduler {
 
   stop() {
     this.stopped = true;
+    this.cancelTimer();
+  }
+
+  private cancelTimer() {
     clearTimeout(this.timer);
+    this.nextRetry = undefined;
   }
 
   private schedule() {
-    clearTimeout(this.timer);
-    if (this.stopped) return;
-    if (!this.enabled) return this.show("");
-    if (this.running || this.manualPending) return;
-    if (this.pause) return this.show(this.pause);
-    if (!this.online) return this.show("Offline");
-    if (!this.active) return this.show("Paused");
-    this.show(this.retryAt ? "Retrying · Sync now" : this.due ? "Pending" :
-      this.skipped ? "Paths skipped · Sync now for details" : "Synced");
+    this.cancelTimer();
+    if (this.stopped || !this.enabled || this.running || this.manualPending ||
+        this.paused || !this.online || !this.active) return;
     const at = Math.max(this.retryAt, this.due || Date.now() + 20000);
+    if (this.retryAt) this.nextRetry = at;
     this.timer = setTimeout(() => {
+      this.nextRetry = undefined;
       const poll = !this.due;
       this.running = this.execute(() => this.run(poll), poll).finally(() => {
         this.running = undefined;
@@ -105,10 +138,10 @@ export class Scheduler {
     }, Math.max(0, at - Date.now()));
   }
 
-  async manual(task: () => Promise<Result>) {
+  async manual(task: () => Promise<RunResult>) {
     if (this.manualPending || this.stopped) return;
     this.manualPending = true;
-    clearTimeout(this.timer);
+    this.cancelTimer();
     try {
       await this.running;
       if (!this.stopped) await this.execute(task, false);
@@ -118,20 +151,42 @@ export class Scheduler {
     }
   }
 
-  private async execute(task: () => Promise<Result>, poll: boolean) {
+  private async execute(task: () => Promise<RunResult>, poll: boolean) {
     const generation = this.generation;
+    const connectionId = this.connectionId;
     this.due = 0;
-    if (this.enabled) this.show(poll ? "Checking" : "Syncing");
-    let result: Result;
-    try { result = await task(); }
-    catch { result = "retry"; }
-    if (this.stopped || generation !== this.generation) return;
-    this.pause = pauses[result];
+    this.activity = poll ? "Checking GitHub" : "Syncing";
+    let run: RunResult;
+    try { run = await task(); }
+    catch { run = "retry"; }
+    const schedule = typeof run === "string" ? run : run.schedule;
+    const result = typeof run === "string" ? run : run.notes.result;
+    this.activity = "";
+    if (this.stopped || connectionId !== this.connectionId || result === "cancelled") return;
+
+    // A scheduling change can cancel future work while this pass finishes.
+    const finished = Date.now();
+    this.detail = result === "unchanged" ? "Last check found no change on main. No full sync ran."
+      : schedule === "retry" && typeof run !== "string" ? "Manual sync stopped after checking notes. Automatic retries exclude library transfers."
+      : "";
+    if (result === "done") this.lastSuccess = typeof run === "string" ? finished : run.notes.at;
     // A ref-only poll cannot tell whether a local obstruction cleared.
-    if (result !== "unchanged") this.skipped = result === "skipped";
-    if (result === "retry") {
+    if (result !== "unchanged") this.attention = [pauses[schedule], result === "skipped" ? skippedMessage : ""]
+      .filter(Boolean).join(" · ");
+    if (result === "retry" || result === "history") {
+      this.lastRetry = {
+        at: finished,
+        reason: result === "history"
+          ? "Could not verify that main includes the last recorded commit. GitHub may have returned an older or divergent history."
+          : "Sync did not finish. The cause is unknown.",
+      };
+    }
+
+    if (generation !== this.generation) return;
+    this.paused = !!pauses[schedule];
+    if (schedule === "retry" || schedule === "history") {
       this.delay = Math.min(300000, this.delay * 2 || 5000);
-      this.retryAt = Date.now() + this.delay;
+      this.retryAt = finished + this.delay;
       this.due ||= this.retryAt;
     } else this.retryAt = this.delay = 0;
   }
