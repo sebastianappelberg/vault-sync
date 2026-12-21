@@ -32,9 +32,10 @@ export function device(input: Snapshot, clock = new Schedule(), shared?: Git) {
   const history: Files = new Map();
   for (const [p, b] of input.bases) if (b) history.set(p, b);
   const git = shared ?? new Git(clock, history);
+  const noteHead = history.size ? git.inspect().head : undefined;
   if (!shared) git.advance(input.remote, input.special);
   const vault = new Vault(clock, input.ignoresCase, input.local, input.folders);
-  const store = new Store<State>(clock, initial(input));
+  const store = new Store<State>(clock, { ...initial(input), noteHead });
   const options = { device: input.device, date: input.date, syncConfig: input.config };
   const pathKey = (p: string) => vaultKey(p, vault.ignoresCase);
   const ports: Ports = {

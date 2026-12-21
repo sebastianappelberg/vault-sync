@@ -64,7 +64,7 @@ it("restarts at every durable boundary and Git request in a conflict, folder pul
   expect(new Set(hits.filter(h => h.fault === "stop").map(h => h.point.operation))).toEqual(
     new Set(["save", "replace", "removeEmptyFolder", "createBlob", "createTree", "createCommit", "publish"]));
   // Includes stops immediately before and after acknowledging the conflict notice.
-  expect(counts(hits)).toEqual([42, 27, 27, 0]);
+  expect(counts(hits)).toEqual([42, 28, 28, 0]);
 }, 15000);
 
 it("uses ancestry when a publication is interrupted and main subsequently reverts", async () => {
@@ -155,7 +155,7 @@ it.each(["edit", "move", "delete"])("injects one owner %s at each boundary of a 
     } else settled(d, incoming);
     await quiet(d);
   }, h => h.fault === "owner");
-  expect(counts(hits)).toEqual([0, 0, 0, 32]);
+  expect(counts(hits)).toEqual([0, 0, 0, 34]);
 });
 
 it("rescues endangered bytes when the owner edits a conflict copy during CAS", async () => {
@@ -238,5 +238,5 @@ it("preserves both edits across a clean merge, a local deletion and interrupted 
     expect(result, JSON.stringify(hit)).toEqual(want);
     await quiet(d);
   });
-  expect(counts(hits)).toEqual([28, 21, 21, 0]);
+  expect(counts(hits)).toEqual([28, 22, 22, 0]);
 });

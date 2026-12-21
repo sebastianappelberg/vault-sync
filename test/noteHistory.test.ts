@@ -1,0 +1,174 @@
+import { expect, it } from "vitest";
+import { Fixture, file } from "./engineFixture";
+
+it("remembers a restoration despite an unrelated skipped path", async () => {
+  const f = new Fixture();
+  f.remote.entries.push({ kind: "symlink", path: "blocked.md" });
+  f.local.push(file("blocked.md", "keep"));
+  await f.seed();
+  await f.setRemote("n.md", null);
+  const deleted = structuredClone(f.remote);
+  await f.setRemote("n.md", "base");
+  const restored = f.remote.head;
+  const read = f.ports.git.tree;
+  expect((await f.run()).skipped).toContain("blocked.md");
+  // setRemote appends "r" per commit, so each ancestor is a prefix.
+  f.ports.git.contains = async (head, ancestor) => head.startsWith(ancestor);
+  f.ports.git.tree = async () => deleted;
+  expect((await f.run()).status).toBe("retry");
+  expect(f.local).toContainEqual(file("n.md", "base"));
+  expect(f.state?.noteHead).toBe(restored);
+  f.ports.git.tree = read;
+  await f.setRemote("n.md", null);
+  expect((await f.run()).status).toBe("synced");
+  expect(f.local).toEqual([file("blocked.md", "keep")]);
+  expect(f.commits.size).toBe(0);
+});
+
+it.each([null, "old"])("reviews a first legacy observation of %s before displacing local bytes", async old => {
+  const f = new Fixture();
+  await f.setRemote("n.md", old);
+  const stale = structuredClone(f.remote);
+  await f.seed();
+  delete f.state!.noteHead;
+  const read = f.ports.git.tree;
+  f.ports.git.tree = async () => stale;
+  for (let i = 0; i < 2; i++) {
+    expect(await f.run()).toMatchObject({ status: "approval", approvals: [
+      { direction: "pull", paths: ["n.md"], head: stale.head },
+    ] });
+    expect(f.local).toEqual([file("n.md", "base")]);
+    expect(f.state?.noteHead).toBe(stale.head);
+  }
+  f.ports.git.tree = read;
+  expect((await f.run()).status).toBe("synced");
+  expect(f.state?.noteHead).toBe(f.remote.head);
+  await f.setRemote("n.md", null);
+  const deletion = await f.run();
+  expect(deletion.status).toBe("approval");
+  expect((await f.run({ approvals: deletion.approvals })).status).toBe("synced");
+  expect(f.local).toEqual([]);
+});
+
+it("allows a genuine legacy deletion only with a grant for this head", async () => {
+  const f = new Fixture();
+  await f.seed();
+  delete f.state!.noteHead;
+  await f.setRemote("n.md", null);
+  await f.setRemote("new.md", "new");
+  const first = await f.run();
+  expect(first.status).toBe("approval");
+  expect((await f.run({ approvals: [
+    { direction: "pull", head: f.remote.head, paths: ["other.md"] },
+  ] })).status).toBe("approval");
+  await f.setRemote("new.md", "updated");
+  const second = await f.run({ approvals: first.approvals });
+  expect(second.status).toBe("approval");
+  expect(f.local).toEqual([file("n.md", "base")]);
+  expect((await f.run({ approvals: second.approvals })).status).toBe("synced");
+  expect(f.local).toEqual([file("new.md", "updated")]);
+  expect(f.commits.size).toBe(0);
+});
+
+it("still publishes an edit over a deletion on the first legacy sync", async () => {
+  const f = new Fixture();
+  await f.seed();
+  delete f.state!.noteHead;
+  f.local = [file("n.md", "edit")];
+  await f.setRemote("n.md", null);
+  expect((await f.run()).status).toBe("synced");
+  expect(f.get("n.md")).toBe("edit");
+  expect(f.state?.noteHead).toBe(f.remote.head);
+});
+
+it.each([true, false])("a matching historical read cannot authorize a legacy deletion (prior request %s)", async prior => {
+  const f = new Fixture();
+  await f.setRemote("n.md", "base");
+  const matching = structuredClone(f.remote);
+  await f.setRemote("n.md", null);
+  const deleted = structuredClone(f.remote);
+  await f.seed();
+  delete f.state!.noteHead;
+  f.ports.git.contains = async (head, ancestor) => head.startsWith(ancestor);
+  f.ports.git.tree = async () => deleted;
+  if (prior) expect((await f.run()).status).toBe("approval");
+  f.ports.git.tree = async () => matching;
+  expect((await f.run()).status).toBe(prior ? "retry" : "synced");
+  f.ports.git.tree = async () => deleted;
+  expect((await f.run()).status).toBe("approval");
+  expect(f.local).toEqual([file("n.md", "base")]);
+});
+
+it("remembers a matching change while another legacy pull waits for approval", async () => {
+  const f = new Fixture();
+  f.local.push(file("other.md", "before"));
+  await f.setRemote("other.md", "before");
+  await f.seed();
+  delete f.state!.noteHead;
+  await f.setRemote("n.md", null);
+  await f.setRemote("other.md", "same edit");
+  f.local = [file("n.md", "base"), file("other.md", "same edit")];
+  const pending = await f.run();
+  expect(pending.status).toBe("approval");
+  f.local = [file("n.md", "base")];
+  expect((await f.run({ approvals: pending.approvals })).status).toBe("synced");
+  expect(f.local).toEqual([]);
+  expect(f.get("other.md")).toBeUndefined();
+});
+
+it("keeps the legacy safeguard if main advances before the approved write", async () => {
+  const f = new Fixture();
+  await f.seed();
+  delete f.state!.noteHead;
+  await f.setRemote("n.md", null);
+  const pending = await f.run();
+  const read = f.ports.git.tree;
+  let reads = 0;
+  f.ports.git.tree = async () => {
+    if (++reads === 2) await f.setRemote("n.md", "replacement");
+    return read();
+  };
+  const changed = await f.run({ approvals: pending.approvals });
+  expect(changed.status).toBe("approval");
+  expect(f.local).toEqual([file("n.md", "base")]);
+  expect((await f.run({ approvals: changed.approvals })).status).toBe("synced");
+  await f.setRemote("n.md", null);
+  expect((await f.run()).status).toBe("synced");
+  expect(f.local).toEqual([]);
+});
+
+it("approving one historical deletion leaves other legacy notes protected", async () => {
+  const f = new Fixture();
+  // Both deletions stay below or at the 20% threshold.
+  for (const name of "abcdef") {
+    f.local.push(file(name + ".md", name));
+    await f.setRemote(name + ".md", name);
+  }
+  await f.setRemote("a.md", null);
+  const first = structuredClone(f.remote);
+  await f.setRemote("b.md", null);
+  const second = structuredClone(f.remote);
+  await f.setRemote("a.md", "a");
+  await f.setRemote("b.md", "b");
+  await f.run();
+  delete f.state!.noteHead;
+
+  const read = f.ports.git.tree;
+  f.ports.git.contains = async (head, ancestor) => head.startsWith(ancestor);
+  f.ports.git.tree = async () => first;
+  const grant = await f.run();
+  expect(grant.approvals).toEqual([{ direction: "pull", head: first.head, paths: ["a.md"] }]);
+  expect((await f.run({ approvals: grant.approvals })).status).toBe("synced");
+  expect(f.local).not.toContainEqual(file("a.md", "a"));
+
+  f.ports.git.tree = async () => second;
+  expect(await f.run()).toMatchObject({ status: "approval", approvals: [
+    { direction: "pull", head: second.head, paths: ["b.md"] },
+  ] });
+  expect(f.local).toContainEqual(file("b.md", "b"));
+  f.ports.git.tree = read;
+  expect((await f.run()).status).toBe("synced");
+  expect(f.local).toContainEqual(file("a.md", "a"));
+  expect(f.local).toContainEqual(file("b.md", "b"));
+  expect(f.commits.size).toBe(0);
+});
