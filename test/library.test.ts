@@ -5,8 +5,8 @@ import { createHash } from "node:crypto";
 import type { Vault } from "obsidian";
 import { Assets, CHUNK, digest } from "../src/library/assets";
 import { filename, INDEX, readIndex, validate } from "../src/library/index";
-import { selected } from "../src/library/sync";
-import { blobSha, type Git } from "../src/engine";
+import { selected, syncLibrary } from "../src/library/sync";
+import { blobSha, type Git, type State } from "../src/engine";
 import { Notes } from "../src/sync/vault";
 import { respond } from "./fakeHttp";
 
@@ -69,7 +69,9 @@ test("ignored, misaligned, short and corrupt ranges cannot publish", async () =>
       respond(status, Uint8Array.from(data), { "Content-Range": range }) :
       respond(200, req.url.includes("/assets") ? [metadata] : [release]), "me/test", "", async () => {}, () => {});
     const append = vi.fn(async () => {});
-    await expect(assets.download(record, true, append)).rejects.toThrow();
+    const cache = new Chunks({ id: 9, generation: "tablet", name: "me/test" }, "/vault", "bad.pdf", record, 2);
+    await expect(assets.download(record, true, append, cache)).rejects.toThrow();
+    expect(await cache.read(0, 2)).toBeUndefined();
     if (status !== 206 || range !== "bytes 0-1/2" || data.length !== 2) expect(append).not.toHaveBeenCalled();
   }
 });
@@ -89,7 +91,8 @@ test("65 MiB plus tail, crash after append, resume with fresh objects, bounded l
     const start = Number(req.headers.Range.slice(6).split("-")[0]);
     starts.push(start);
     const data = chunks(start / CHUNK);
-    peak = Math.max(peak, data.length);
+    // Each previous range must reach the stage before requesting another.
+    expect([...sizes.values()].at(-1)).toBe(start);
     return { status: 206, headers: { "content-range": "bytes " + start + "-" + (start + data.length - 1) + "/" + size },
       arrayBuffer: data.buffer, text: "" };
   }, "me/test", "", async () => {}, () => {});
@@ -100,6 +103,7 @@ test("65 MiB plus tail, crash after append, resume with fresh objects, bounded l
     exists: async (p: string) => sizes.has(p), stat: async (p: string) => ({ size: sizes.get(p) }),
     writeBinary: async (p: string) => sizes.set(p, 0),
     appendBinary: async (p: string, data: ArrayBuffer) => {
+      peak = Math.max(peak, data.byteLength);
       sizes.set(p, sizes.get(p)! + data.byteLength);
       if (stop && sizes.get(p)! > CHUNK) { stop = false; throw new Error("crash"); }
     },
@@ -248,3 +252,104 @@ test.each([201, 422])("reports a pending upload when the final release is listed
   await expect(ensure()).resolves.toEqual(record);
   expect(posts.slice(6)).toEqual(["upload"]);
 });
+
+test("selected EPUB resumes a saved final range and waits for verified manual placement", async () => {
+  const path = "Books/Work/atlas.epub", sibling = "Bookshelf/atlas.epub";
+  const size = 4 * CHUNK + 37;
+  const block = (start: number) => new Uint8Array(Math.min(CHUNK, size - start)).fill(start / CHUNK + 1);
+  const hash = createHash("sha256");
+  for (let start = 0; start < size; start += CHUNK) hash.update(block(start));
+  const sha256 = hash.digest("hex"), name = sha256 + ".epub";
+  const entry = { size, sha256, asset: "library-0001/" + name };
+  const index = new TextEncoder().encode(JSON.stringify({ [path]: entry, [sibling]: entry }));
+  const sha = await blobSha(index);
+  const git = {
+    tree: async () => ({ head: "main", entries: [{ path: INDEX, kind: "file", sha }] }),
+    blob: async () => index,
+  } as unknown as Git;
+  const target = { id: 17, generation: "tablet", name: "me/test" };
+  const ranges: string[] = [], pending: string[] = [];
+  let state: State = { tracked: [] };
+  // Keep the actual appends as separate buffers so readback detects wrong order or bytes.
+  const files = new Map<string, ArrayBuffer[]>();
+  let interrupt = true;
+  const adapter = {
+    getFullPath: () => "/storage/emulated/0/tablet", getResourcePath: (p: string) => "https://localhost/" + p,
+    exists: async (p: string) => files.has(p),
+    stat: async (p: string) => ({ size: files.get(p)?.reduce((n, b) => n + b.byteLength, 0) }),
+    writeBinary: async (p: string, data: ArrayBuffer) => {
+      expect(data.byteLength).toBe(0);
+      files.set(p, []);
+    },
+    appendBinary: async (p: string, data: ArrayBuffer) => {
+      expect(data.byteLength).toBeLessThanOrEqual(CHUNK);
+      if (interrupt && data.byteLength === 37) throw new Error("interrupted before tail append");
+      files.get(p)!.push(data);
+    },
+  };
+  const run = (folder = "Books") => {
+    pending.length = 0;
+    const vault = new Notes({ adapter, configDir: ".obsidian" } as unknown as Vault, null);
+    vault.inventory = async () => files.has(path) ? [{ path, kind: "file", size }] : [];
+    vault.absent = async p => !files.has(p);
+    const assets = new Assets(async req => {
+      const range = req.headers?.Range;
+      if (!range) return respond(200, req.url.includes("/assets") ?
+        [{ ...metadata, name, size, digest: "sha256:" + sha256 }] : [release]);
+      ranges.push(range);
+      const start = Number(range.slice(6).split("-")[0]);
+      const data = block(start);
+      return { status: 206, text: "", arrayBuffer: data.buffer,
+        headers: { "content-range": `bytes ${start}-${start + data.length - 1}/${size}` } };
+    }, target.name, "", async () => {}, () => {});
+    return syncLibrary(git, assets, structuredClone(state), async next => { state = structuredClone(next); },
+      "tablet", { vault, selection: { mode: "chosen", folders: [folder] }, progress() {},
+        pending: message => pending.push(message), remove: async () => { throw new Error("unexpected removal"); } }, target);
+  };
+  let readable = false;
+  vi.stubGlobal("fetch", async (url: URL) => {
+    if (!readable) return new Response(null, { status: 404 });
+    const chunks = files.get(url.pathname.slice(1))!;
+    let i = 0;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (i === chunks.length) controller.close();
+        else controller.enqueue(new Uint8Array(chunks[i++]!));
+      },
+    }));
+  });
+  try {
+    await expect(run()).rejects.toThrow("interrupted before tail append");
+    interrupt = false;
+    expect(state.stages).toBeUndefined();
+    const [partial] = files.values();
+    await run("Other");
+    expect(files.size).toBe(1);
+    expect(pending).toContain("Outside library selection: " + path);
+    await run();
+    expect(pending.join()).toContain("Cannot verify");
+    expect(state.libraryPlacements).toBeUndefined();
+    const stage = state.stages![0]![1];
+    expect(files.get(stage)?.map(b => b.byteLength)).toEqual([CHUNK, CHUNK, CHUNK, CHUNK, 37]);
+    expect(partial).toHaveLength(4);
+    const cache = new Chunks(target, "/storage/emulated/0/tablet", path, entry, 2);
+    expect(await cache.read(4 * CHUNK, 37)).toEqual(block(4 * CHUNK).buffer);
+
+    readable = true;
+    await run();
+    expect(pending.join()).toContain("Verified " + stage);
+    expect(pending.join()).toContain("empty destination only: " + path);
+    expect(state.libraryPlacements).toEqual([[path, sha256]]);
+    expect(state.library).toEqual([]);
+    expect(await cache.read(4 * CHUNK, 37)).toBeUndefined();
+    expect(files.has(path)).toBe(false);
+    files.set(path, files.get(stage)!);
+    files.delete(stage);
+    await run();
+    expect(state.library).toEqual([[path, sha256]]);
+    expect(state.stages).toEqual([]);
+    expect(pending).toEqual(["Outside library selection: " + sibling]);
+    expect(ranges).toEqual([0, 1, 2, 3, 4].map(i =>
+      `bytes=${i * CHUNK}-${Math.min(size, (i + 1) * CHUNK) - 1}`));
+  } finally { vi.unstubAllGlobals(); }
+}, 15000);
