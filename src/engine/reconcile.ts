@@ -1,3 +1,4 @@
+import { verifiedTree } from "./history";
 import { blobSha, same } from "./content";
 import { note, parents, Slots, type PathRules } from "./paths";
 import { plan } from "./plan";
@@ -232,21 +233,15 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
 
 // A stale ref can look exactly like a remote deletion or revert, even on
 // repeated reads. Only compare journaled bases against their own history.
-async function follows(outcome: Outcome, git: Git, head: SHA, previous?: SHA) {
-  if (!previous || head === previous || await git.contains(head, previous)) return true;
-  outcome.retryReason = "history";
-  return false;
-}
-
 async function recover(ports: Ports, rules: Options & PathRules, state: State, outcome: Outcome): Promise<State> {
   const { vault, git, store } = ports;
   const { pending, ...settled } = state;
   if (!pending) return state;
-  const tree = await git.tree();
+  const tree = await verifiedTree(git, pending.kind === "push" ? pending.parent : undefined);
+  if (!tree) { outcome.retryReason = "history"; return state; }
   let next: State = settled;
   let displaced: Partial<Rescue> | null = null;
   if (pending.kind === "push") {
-    if (!await follows(outcome, git, tree.head, pending.parent)) return state;
     // The branch may have advanced or reverted our commit since the lost reply.
     let landed = await git.contains(tree.head, pending.commit);
     if (!landed && tree.head === pending.parent) {
@@ -264,8 +259,9 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
       // candidate is impossible unless the candidate is already in history.
       landed = await git.publish(pending.commit);
       if (!landed) {
-        const latest = await git.tree();
-        if (latest.head === pending.parent || !await follows(outcome, git, latest.head, pending.parent)) return state;
+        const latest = await verifiedTree(git, pending.parent);
+        if (!latest) { outcome.retryReason = "history"; return state; }
+        if (latest.head === pending.parent) return state;
         landed = await git.contains(latest.head, pending.commit);
       }
     }
@@ -433,9 +429,9 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
   passes: for (let pass = 0; pass < 16; pass++) {
     state = await reclaim(ports, state);
     const local = await scan();
-    const remote = await git.tree();
+    const remote = await verifiedTree(git, state.noteHead ?? state.watch?.parent);
+    if (!remote) return { ...outcome, retryReason: "history" };
     if (remote.head !== state.noteHead) {
-      if (!await follows(outcome, git, remote.head, state.noteHead ?? state.watch?.parent)) return outcome;
       // Persist alongside the observations or intent, never ahead of verification.
       if (!state.noteHead && !state.watch) {
         const legacyBases = state.tracked.filter(t => t.base).map(t => t.path);

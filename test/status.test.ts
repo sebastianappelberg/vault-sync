@@ -110,3 +110,35 @@ test.each([
     else expect(automatic).not.toHaveBeenCalled();
   } finally { vi.useRealTimers(); }
 });
+
+test("manual history retry queued behind automatic sync explains the same failure", async () => {
+  vi.useFakeTimers();
+  try {
+    let finish!: (result: "history") => void;
+    const scheduler = new Scheduler(() => new Promise<"history">(resolve => { finish = resolve; }));
+    scheduler.foreground(true);
+    scheduler.enable(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const run = vi.fn<Manual["run"]>(async (_vault, _key, _device, report) => {
+      report({ status: "retry", retryReason: "history", approvals: [], conflicts: [], skipped: [] });
+    });
+    const plugin = {
+      scheduler, manual: { exclusive: (task: () => Promise<void>) => task(), run },
+      getSecret: () => "fake", settings: {},
+      app: { loadLocalStorage: () => undefined,
+        vault: { configDir: ".obsidian", adapter: { getFullPath: () => "/storage/emulated/0/test" } } },
+    } as unknown as VaultSyncPlugin;
+    const before = elements.length;
+    const queued = syncNow(plugin);
+    expect(run).not.toHaveBeenCalled();
+    finish("history");
+    await queued;
+    expect(run).toHaveBeenCalledOnce();
+    const text = elements.slice(before).map(el => el.textContent).join(" ");
+    expect(text).toContain("last recorded commit");
+    expect(text).toContain(scheduler.snapshot().lastRetry!.reason);
+    expect(text).not.toContain("branch protection");
+    expect(scheduler.snapshot().lastSuccess).toBeUndefined();
+    scheduler.stop();
+  } finally { vi.useRealTimers(); }
+});

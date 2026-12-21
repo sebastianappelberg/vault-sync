@@ -1,3 +1,4 @@
+import { verifiedTree } from "../engine/history";
 import { Chunks } from "./chunks";
 import type { Connection } from "../sync/store";
 import type { Git, State } from "../engine";
@@ -30,7 +31,7 @@ export interface Library {
 }
 
 export async function syncLibrary(git: Git, assets: Assets, state: State, save: (state: State) => Promise<void>,
-  device: string, ui: Library, target: Connection) {
+  device: string, ui: Library, target: Connection, previous = state.noteHead) {
   const { selection, vault, pending, progress } = ui;
   if (selection.mode === "none") return;
   // Keep the existing tuple format, including repeated paths. A staged
@@ -46,7 +47,12 @@ export async function syncLibrary(git: Git, assets: Assets, state: State, save: 
   const tracked = new Set(state.tracked.map(t => key(t.path)));
   retry: for (let attempt = 0; attempt < 5; attempt++) {
     if (attempt) assets.refresh();
-    const tree = await git.tree();
+    const tree = await verifiedTree(git, previous);
+    if (!tree) throw new SyncError("Library sync stopped. Could not verify that main includes the previously checked commit. Retry Sync now.");
+    // Carry the verified history forward with any saved library bases.
+    // The idle poll still uses the last head actually processed for notes.
+    previous = tree.head;
+    state = { ...state, noteHead: tree.head };
     // A lost response can precede a late fast-forward. While main still
     // names the parent, keep watching without replaying stale approvals.
     // Once main moves, only a commit in its history can have landed.
@@ -336,7 +342,7 @@ export async function syncLibrary(git: Git, assets: Assets, state: State, save: 
         await save(state);
         continue;
       }
-      state = { ...state, libraryPushes: undefined };
+      state = { ...state, noteHead: commit, libraryPushes: undefined };
     }
     await save({ ...state, library: [...bases], libraryWrites: [...writes], libraryProtected: [...protectedWrites] });
     return;

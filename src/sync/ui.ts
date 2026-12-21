@@ -9,7 +9,7 @@ import { SyncError } from "./error";
 import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
 import { same } from "../engine/content";
-import { syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
+import { historyMessage, syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
 import { conflictSetting } from "./conflicts";
 import { Notes } from "./vault";
 
@@ -229,7 +229,9 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
             ? "Some paths were skipped. Check for conflicting names, file types or folder spelling on both sides. " +
               "Back up before making changes, then run Sync now again."
             : "Notes synced.";
-          if (result.status === "retry") status = "Sync incomplete. Check for changes or branch protection and retry.";
+          if (result.status === "retry") status = result.retryReason === "history"
+            ? historyMessage + " Retry Sync now shortly. If this continues, check the history of main."
+            : "Sync incomplete. Check for changes or branch protection and retry.";
         }, (repo, changes) => automatic ? Promise.resolve(false) : confirmChanges(plugin, repo, changes), automatic ? undefined : {
           selection: preferences(plugin, connection(plugin.app)?.generation).selection, vault, review: change => reviewLibraryChange(plugin, change),
           remove: paths => confirmRemoval(plugin, paths),

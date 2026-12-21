@@ -1,5 +1,6 @@
 import type { Outcome } from "../engine";
 
+export const historyMessage = "Could not verify that main includes the last recorded commit. GitHub may have returned an older or divergent history.";
 const skippedMessage = "Paths skipped · Sync now for details";
 const pauses = {
   done: "", cancelled: "", unchanged: "", retry: "", history: "", skipped: "",
@@ -177,7 +178,7 @@ export class Scheduler {
       this.lastRetry = {
         at: finished,
         reason: result === "history"
-          ? "Could not verify that main includes the last recorded commit. GitHub may have returned an older or divergent history."
+          ? historyMessage
           : "Sync did not finish. The cause is unknown.",
       };
     }

@@ -94,7 +94,7 @@ export class Manual {
       try {
         if (result.status === "synced" && library && library.selection.mode !== "none") {
           const assets = new Assets(this.http, git.name, key, () => git.identity(), library.progress);
-          await syncLibrary(git, assets, await store.load(), next => store.save(next), device, library, target);
+          await syncLibrary(git, assets, await store.load(), next => store.save(next), device, library, target, verified?.head);
         }
       } finally {
         if (result.status !== "approval") await vault.tidy?.(() => store.load());

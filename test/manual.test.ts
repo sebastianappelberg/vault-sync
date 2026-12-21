@@ -3414,3 +3414,67 @@ test("single win32 client retains rollback review after uploading an edit to a d
     expect(s.read("README.md")).toBe("edited");
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
+
+test("win32 verifies a delayed main after upload and again before library work", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-lag-"));
+  try {
+    const s = await server(), d = await desktop(s, root, "win32");
+    const parent = s.head;
+    d.vault.atomicCreate = path => path === "README.md";
+    d.vault.replace = async (path, expected, next) => {
+      if (expected || !next) return false;
+      await fs.writeFile(join(root, path), next, { flag: "wx" });
+      return true;
+    };
+    for (const name of ["A.md", "B.md"]) await fs.writeFile(join(root, name), name);
+    const http = s.http;
+    let lag = 2;
+    s.http = async req => {
+      if (s.pushes && req.url.endsWith("/git/ref/heads/main"))
+        s.staleHead = lag-- > 0 ? parent : undefined;
+      return http(req);
+    };
+    expect(syncResult(await d.run())).toBe("done");
+    expect(await fs.readFile(join(root, "README.md"), "utf8")).toBe("initial");
+    for (const name of ["A.md", "B.md"]) expect(s.read(name)).toBe(name);
+    const journal = new Journal(connection(d.app)!);
+    expect((await journal.load()).noteHead).toBe(s.head);
+
+    // main can also regress between successful notes and the library scan.
+    const inventory = vi.spyOn(d.vault, "inventory");
+    const run = (reads: number) => new Manual(d.app, s.http).run(d.vault, "fake", "PC", result => {
+      expect(result.status).toBe("synced");
+      lag = reads;
+      inventory.mockClear();
+    }, async () => false, {
+      vault: d.vault, selection: { mode: "all", folders: [] },
+      progress() {}, pending() {}, remove: async () => false,
+    });
+    await run(1);
+    expect(inventory).toHaveBeenCalled();
+    expect(s.staleHead).toBeUndefined();
+    await expect(run(Infinity)).rejects.toThrow(/library.*main/i);
+    expect(inventory).not.toHaveBeenCalled();
+    expect((await journal.load()).noteHead).toBe(s.head);
+    expect(s.pushes).toBe(1);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("a confirmed library push protects the next run from its stale parent without skipping note checks", async () => {
+  const { s, count } = await libraryServer();
+  const d = await libraryDevice(s);
+  const parent = s.head;
+  d.files.set("Book.pdf", bytes("book"));
+  await d.sync();
+  expect(await d.manual.unchanged("fake")).toBe(false);
+  const journal = new Journal(connection(d.app)!);
+  const published = await journal.load();
+  expect(published.noteHead).toBe(s.head);
+  s.staleHead = parent;
+  expect(syncResult(await d.run())).toBe("history");
+  expect(await journal.load()).toEqual(published);
+  s.staleHead = undefined;
+  await d.sync();
+  expect(count()).toBe(1);
+  expect(s.pushes).toBe(1);
+});
