@@ -1,3 +1,4 @@
+import { KeyExpiry } from "../github/keyExpiry";
 import { Assets } from "../library/assets";
 import { syncLibrary, type Library } from "../library/sync";
 import { reconcile, type Approval, type Outcome, type Vault } from "../engine";
@@ -8,6 +9,7 @@ import { activate, connection, Journal, MissingJournal } from "./store";
 import type { App } from "obsidian";
 
 export class Manual {
+  expiry = new KeyExpiry();
   private checked?: { generation: string; ref: MainRef };
 
   async unchanged(key: string) {
@@ -15,7 +17,7 @@ export class Manual {
     const last = this.checked;
     if (!target || !last || last.generation !== target.generation ||
         await new Journal(target).needsRecovery()) return false;
-    const ref = await GitHub.poll(this.http, target.name, key, last.ref);
+    const ref = await GitHub.poll(this.expiry.observe(this.http), target.name, key, last.ref);
     if (ref.head !== last.ref.head) return false;
     last.ref = ref;
     return true;
@@ -35,16 +37,20 @@ export class Manual {
     } finally { this.busy = false; }
   }
 
-  async setup(name: string, key: string, saveKey: () => void, resetMissing?: string) {
-    const git = await GitHub.connect(this.http, name, key);
+  async setup(name: string, key: string, saveKey: () => void, resetMissing?: string,
+    confirmReplacement?: () => Promise<void>) {
+    const candidate = new KeyExpiry();
+    const git = await GitHub.connect(candidate.observe(this.http), name, key);
     const previous = connection(this.app);
     if (resetMissing !== undefined && resetMissing !== previous?.generation)
       throw new SyncError("Device journal missing or connection changed. Review the current connection again.");
     if (previous) {
+      const sameName = previous.name.toLowerCase() === git.name.toLowerCase();
       try {
         const state = await new Journal(previous).load();
-        if (previous.id === git.repositoryId && previous.name.toLowerCase() === git.name.toLowerCase()) {
+        if (sameName && previous.id === git.repositoryId) {
           saveKey();
+          this.expiry = candidate;
           return;
         }
         if (state.pending || state.retained?.length || state.reports?.length || state.losses?.length)
@@ -52,9 +58,10 @@ export class Manual {
       } catch (error) {
         if (!(error instanceof MissingJournal) || resetMissing !== previous.generation) throw error;
       }
+      if (sameName && previous.id !== git.repositoryId) await confirmReplacement?.();
     }
-    saveKey();
-    await activate(this.app, git.name, git.repositoryId);
+    await activate(this.app, git.name, git.repositoryId, saveKey);
+    this.expiry = candidate;
   }
 
   async run(vault: Vault, key: string, device: string, report: (outcome: Outcome) => void,
@@ -62,7 +69,7 @@ export class Manual {
     this.checked = undefined;
     const target = connection(this.app);
     if (!target || !key) throw new SyncError("Open Forge Vault Sync settings to connect a repository and enter your sync key.");
-    const git = await GitHub.connect(this.http, target.name, key, target.id);
+    const git = await GitHub.connect(this.expiry.observe(this.http), target.name, key, target.id);
     const store = new Journal(target);
     if ("libraryPaths" in vault) {
       const { library = [], libraryWrites = [] } = await store.load();

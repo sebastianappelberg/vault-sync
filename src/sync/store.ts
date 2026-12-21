@@ -26,12 +26,20 @@ export function connection(app: Local): Connection | null {
   return value;
 }
 
-export async function activate(app: Local, name: string, id: number) {
+export async function activate(app: Local, name: string, id: number, saveKey?: () => void) {
   // A new connection always starts unbased, even for A → B → A.
   const next = { name, id, generation: crypto.randomUUID() };
   await new Journal(next).save({ tracked: [] });
-  app.saveLocalStorage(slot, next);
-  if (connection(app)?.generation !== next.generation) throw new SyncError("Could not save this connection.");
+  const previous = connection(app);
+  try {
+    app.saveLocalStorage(slot, next);
+    if (connection(app)?.generation !== next.generation) throw new SyncError("Could not save this connection.");
+    // Last synchronous step under the manual lock. No key change if activation failed.
+    saveKey?.();
+  } catch (error) {
+    if (connection(app)?.generation === next.generation) app.saveLocalStorage(slot, previous);
+    throw error;
+  }
 }
 
 function needsRecovery(state: State) {

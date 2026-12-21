@@ -1,5 +1,8 @@
 declare function require(module: "fs"): { promises: NonNullable<ConstructorParameters<typeof Notes>[1]> };
 import { Modal, Notice, Platform, Setting } from "obsidian";
+import { parseRepository } from "../github/http";
+import { syncKeyUrl } from "../github/keyTemplate";
+import { replaceSyncKey } from "./connectionKey";
 import type VaultSyncPlugin from "../main";
 import type { Approval, PullReview } from "../engine";
 import { SyncError } from "./error";
@@ -109,11 +112,13 @@ function confirmChanges(plugin: VaultSyncPlugin, repo: string, changes: Approval
   });
 }
 
-function confirmReset(plugin: VaultSyncPlugin, repo: string) {
+function confirmReset(plugin: VaultSyncPlugin, repo: string, replaced = false) {
   return new Promise<boolean>(resolve => {
     const modal = new Modal(plugin.app);
-    modal.setTitle("Missing device journal");
-    modal.contentEl.createEl("p", { text: `Inspect and back up your vault and GitHub first. Interrupted work and previous bases cannot be recovered. Starting fresh with ${repo} may restore deletions or create conflict copies. Automatic sync starts off for a fresh connection.` });
+    modal.setTitle(replaced ? "Repository replaced" : "Missing device journal");
+    modal.contentEl.createEl("p", { text: replaced
+      ? `GitHub reports a different repository at ${repo}. This starts a new connection without shared history, with automatic sync off. Inspect and back up both sides before continuing.`
+      : `Inspect and back up your vault and GitHub first. Interrupted work and previous bases cannot be recovered. Starting fresh with ${repo} may restore deletions or create conflict copies. Automatic sync starts off for a fresh connection.` });
     new Setting(modal.contentEl)
       .addButton(b => b.setButtonText("Cancel").onClick(() => modal.close()))
       .addButton(b => b.setButtonText("I checked both — start fresh").setWarning().onClick(() => {
@@ -241,6 +246,8 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
     status = failure(error);
     outcome = error instanceof MissingJournal ? "journal" : "retry";
   }
+  const warning = plugin.manual.expiry?.warning(true);
+  if (warning) new Notice(warning, 10000);
   if (automatic) return outcome;
   if (!lines.size && status === "Notes synced.") new Notice(status);
   else {
@@ -261,23 +268,47 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
   }
   const existing = connection(plugin.app);
   let name = existing?.name ?? "", key = "";
-  container.createEl("p", { text: existing ? "Connected to " + name : "Note sync is disconnected." });
-  new Setting(container).setName("Disposable private repository")
-    .setDesc("Initialize main with a README. Sync now exchanges vault files including attachments and deletions. Dot-prefixed paths including .obsidian are excluded. Books require separate opt-in.")
+  if (existing) {
+    container.createEl("p", { text: "Connected to " + name });
+    const warning = plugin.manual.expiry.warning();
+    if (warning) container.createEl("p", { text: warning });
+    container.createEl("p", { text: "To renew, leave the repository unchanged. Create a new key and use Verify and connect before revoking the old one. Recovery and automatic sync settings stay in place." });
+  } else {
+    container.createEl("p", { text: "For your first vault, back up your files. Create a disposable private GitHub repository with only a README on main. A repository without a commit won’t work." });
+    container.createEl("p", { text: "To join, use the existing private repository, ideally with an empty local vault. Back up existing files first. Sync now uploads local-only files and keeps different local versions as conflict copies." });
+  }
+  new Setting(container).setName("Private repository")
+    .setDesc("Sync now exchanges files including attachments and deletions. Dot-prefixed paths including .obsidian are excluded. Books require separate opt-in.")
     .addText(t => t.setPlaceholder("owner/repository").setValue(name).onChange(v => { name = v.trim(); }));
-  new Setting(container).setName("Separate sync key")
-    .setDesc("Fine-grained GitHub key for this repository only, with Contents read and write. " +
-      (plugin.hasSecretStorage() ? "Saved in Obsidian secret storage." : "Re-enter after restarting. Held in memory only."))
+  new Setting(container).setName("Fine-grained GitHub key")
+    .setDesc("The template requests Contents read and write for 366 days. Under Repository access, manually choose Only select repositories and pick just this vault repository. When GitHub reports expiry, Sync warns within 14 days.")
+    .addButton(b => b.setButtonText("Create key").onClick(() => {
+      const repo = parseRepository(name);
+      if (!repo || /^\.+$/.test(repo.repo)) {
+        new Notice("Enter owner/repository first.");
+        return;
+      }
+      window.open(syncKeyUrl(repo.owner, repo.repo, plugin.settings.deviceName || "Device"), "_blank", "noopener,noreferrer");
+    }));
+  new Setting(container).setName(existing ? "Renew sync key" : "Separate sync key")
+    .setDesc(plugin.hasSecretStorage() ? "Paste the key here. Saved in Obsidian secret storage after verification." : "Held in memory only. Re-enter after restarting.")
     .addText(t => {
       t.inputEl.type = "password";
+      t.inputEl.autocomplete = "off";
       t.onChange(v => { key = v.trim(); });
-      new Setting(container).setName("Connect this test vault")
-        .setDesc("Checks access with an empty Git blob. Changing repositories starts with no shared history. New connections start with automatic sync off.")
+      new Setting(container).setName("Verify access")
+        .setDesc("Checks access with an empty Git blob without uploading vault files. New connections start with automatic sync off. Changing repositories starts with no shared history.")
         .addButton(b => b.setButtonText("Verify and connect").onClick(async () => {
           const token = key, repo = name;
+          const cancelled = new Error("Cancelled");
           try {
-            const connect = (generation?: string) => plugin.manual.exclusive(() =>
-              plugin.manual.setup(repo, token, () => plugin.setSecret("syncKey", token), generation));
+            const connect = (generation?: string) => plugin.manual.exclusive(async () => {
+              if (connection(plugin.app)?.generation !== existing?.generation)
+                throw new SyncError("Connection changed. Reopen settings before continuing.");
+              await plugin.manual.setup(repo, token, () => replaceSyncKey(plugin, token), generation, async () => {
+                if (!await confirmReset(plugin, repo, true)) throw cancelled;
+              });
+            });
             try { await connect(); }
             catch (error) {
               if (!(error instanceof MissingJournal)) throw error;
@@ -290,7 +321,11 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
             container.empty();
             setup(container, plugin);
             new Notice(plugin.autoEnabled() ? "Connected. Automatic sync enabled." : "Connected. Run Sync now when ready.");
-          } catch (error) { new Notice(failure(error), 10000); }
+          } catch (error) {
+            if (error === cancelled) return;
+            new Notice(error instanceof SyncError ? error.message :
+              "Could not finish connecting. Check network and storage, then reopen settings to verify the connection.", 10000);
+          }
         }));
     });
   if (existing) {
