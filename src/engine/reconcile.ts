@@ -395,13 +395,31 @@ function current(before: LocalEntry[], actions: LocalAction[], actual: LocalEntr
 }
 
 /** One caller at a time per store. Errors propagate with any unsettled intent still durable. */
-export async function reconcile(ports: Ports, options: Options): Promise<Outcome> {
-  const { vault, git, store } = ports;
+export async function reconcile(input: Ports, options: Options): Promise<Outcome> {
+  const { vault, git } = input;
   const outcome: Outcome = { status: "retry", conflicts: [], skipped: [], approvals: [] };
   const rules = { ...options, pathKey: (path: string) => vault.pathKey(path) };
   // A change of scope invalidates bases even when recovery or the first
   // request fails. Save it before any I/O beyond loading the device state.
-  let state = await store.load() ?? { tracked: [] };
+  let state = await input.store.load() ?? { tracked: [] };
+  // A pass can restart without saving. Count only completed saves, including
+  // those made by recovery and review helpers, across the entire reconcile.
+  let durableHead = state.noteHead;
+  const store = {
+    load: () => input.store.load(),
+    async save(snapshot: State) {
+      await input.store.save(snapshot);
+      durableHead = snapshot.noteHead;
+    },
+  };
+  const ports = { vault, git, store };
+  const finish = async (approvals: Approval[] = []): Promise<Outcome> => {
+    if (state.noteHead !== durableHead) {
+      const skipped = new Set(outcome.skipped);
+      if (approvals.length || state.tracked.some(t => !skipped.has(t.path))) await store.save(state);
+    }
+    return { ...outcome, status: approvals.length ? "approval" : "synced", approvals };
+  };
   const tracked = state.tracked.filter(t => note(t.path, rules));
   if (tracked.length !== state.tracked.length) {
     state = { ...state, tracked };
@@ -416,8 +434,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     state = await reclaim(ports, state);
     const local = await scan();
     const remote = await git.tree();
-    const advanced = remote.head !== state.noteHead;
-    if (advanced) {
+    if (remote.head !== state.noteHead) {
       if (!await follows(outcome, git, remote.head, state.noteHead ?? state.watch?.parent)) return outcome;
       // Persist alongside the observations or intent, never ahead of verification.
       if (!state.noteHead && !state.watch) {
@@ -429,7 +446,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     state = await restore(ports, rules, state, local, remote, outcome);
     const review = await reviewEffects(ports, state, local, remote, rules);
     state = review.state;
-    if (review.approvals.length) return { ...outcome, status: "approval", approvals: review.approvals };
+    if (review.approvals.length) return finish(review.approvals);
     if (state.watch && remote.head !== state.watch.parent) {
       const { watch, ...rest } = state;
       state = await git.contains(remote.head, watch.commit) ? confirmed(rest, watch, rules) : rest;
@@ -505,11 +522,11 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     }
     if (!work.approvals.length) vault.preflight?.(work.local);
     const trackingChanged = JSON.stringify(state.tracked) !== JSON.stringify(work.initial);
-    if (trackingChanged || (advanced && work.approvals.length)) {
+    if (trackingChanged) {
       state = { ...state, tracked: work.initial };
       await store.save(state);
     }
-    if (work.approvals.length) return { ...outcome, status: "approval", approvals: work.approvals };
+    if (work.approvals.length) return finish(work.approvals);
     for (const action of work.local) {
       const { path, bytes, expected, copy } = action;
       const covered = async () => !copy || !!expected && holds(await scan(), copy, expected);
@@ -569,13 +586,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     if (!work.remote.length) {
       if (work.local.length || (await git.tree()).head !== remote.head ||
           !current(local, [], await scan())) continue;
-      // Even identical notes can follow a deletion and restoration. Remember
-      // the verified head for observed notes even if other paths were skipped.
-      if (advanced && !trackingChanged) {
-        const skipped = new Set(work.skipped);
-        if (state.tracked.some(t => !skipped.has(t.path))) await store.save(state);
-      }
-      return { ...outcome, status: "synced" };
+      return finish();
     }
     const fresh = async () => current(local, work.local, await scan()) && (await git.tree()).head === remote.head;
     if (!await fresh()) continue;

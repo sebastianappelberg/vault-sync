@@ -216,3 +216,47 @@ it("approving one historical deletion leaves other legacy notes protected", asyn
   expect(f.local).toContainEqual(file("b.md", "b"));
   expect(f.commits.size).toBe(0);
 });
+
+it.each(["rollback", "placement", "rescan"] as const)(
+  "persists a restoration across a pending review or repeated pass (%s)", async scenario => {
+    const f = new Fixture();
+    await f.setRemote("d.md", "other");
+    f.local.push(file("d.md", "other"));
+    await f.seed();
+    f.ports.git.contains = async (head, ancestor) => head.startsWith(ancestor);
+    if (scenario !== "rescan") {
+      f.local.shift();
+      if (scenario === "rollback") {
+        const current = f.state!.tracked.find(t => t.path === "d.md")!.base!;
+        f.state!.effects = [{ path: "d.md", current }];
+      } else {
+        f.state!.notePlacements = [["d.md", null, null]];
+      }
+      expect((await f.run()).status).toBe("approval");
+    }
+
+    await f.setRemote("n.md", null);
+    const deleted = structuredClone(f.remote);
+    await f.setRemote("n.md", "base");
+    const before = structuredClone(f.state);
+    if (scenario === "rescan") {
+      const scan = f.ports.vault.scan;
+      f.ports.vault.scan = async () => {
+        const snapshot = await scan();
+        f.local.push({ kind: "folder", path: "new" });
+        f.ports.vault.scan = scan;
+        return snapshot;
+      };
+      expect((await f.run()).status).toBe("synced");
+    } else {
+      expect(await f.run()).toMatchObject({ status: "approval", approvals: [
+        { direction: scenario, head: f.remote.head, paths: ["d.md"] },
+      ] });
+      f.local.push(file("d.md", "other"));
+    }
+    expect(f.state).toEqual({ ...before, noteHead: f.remote.head });
+    f.ports.git.tree = async () => deleted;
+    expect((await f.run()).status).toBe("retry");
+    expect(f.local).toContainEqual(file("n.md", "base"));
+  },
+);
