@@ -505,7 +505,7 @@ export async function reconcile(ports: Ports, options: Options): Promise<Outcome
     }
     if (!work.approvals.length) vault.preflight?.(work.local);
     const trackingChanged = JSON.stringify(state.tracked) !== JSON.stringify(work.initial);
-    if (trackingChanged || (advanced && state.legacyBases && work.approvals.length)) {
+    if (trackingChanged || (advanced && work.approvals.length)) {
       state = { ...state, tracked: work.initial };
       await store.save(state);
     }

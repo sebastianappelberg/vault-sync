@@ -345,10 +345,12 @@ describe("additional safety boundaries", () => {
     await f.setRemote("a", null);
     await f.setRemote("b", "new");
     await f.setRemote("f", "added");
-    const n = f.writes;
+    const before = structuredClone(f.state);
+    const local = structuredClone(f.local);
     const outcome = await f.run();
     expect(outcome.status).toBe("approval");
-    expect(f.writes).toBe(n);
+    expect(f.state).toEqual({ ...before, noteHead: f.remote.head });
+    expect(f.local).toEqual(local);
     expect((await f.run({ approvals: outcome.approvals })).status).toBe("synced");
     expect(f.local).toContainEqual(file("f", "added"));
   });

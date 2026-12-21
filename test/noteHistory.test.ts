@@ -1,6 +1,50 @@
 import { expect, it } from "vitest";
 import { Fixture, file } from "./engineFixture";
 
+it("remembers a restoration when bulk deletion review is declined", async () => {
+  const f = new Fixture();
+  for (const path of ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md"]) {
+    f.local.push(file(path, "base"));
+    await f.setRemote(path, "base");
+  }
+  expect((await f.run()).status).toBe("synced");
+  expect(f.state?.noteHead).toBe(f.remote.head);
+  const original = structuredClone(f.local);
+  const tracked = f.state?.tracked;
+  f.ports.git.contains = async (head, ancestor) => head.startsWith(ancestor);
+  await f.setRemote("a.md", null);
+  const deleted = structuredClone(f.remote);
+  await f.setRemote("a.md", "base");
+  await f.setRemote("b.md", null);
+  await f.setRemote("c.md", null);
+  const review = await f.run();
+  expect(review).toMatchObject({ status: "approval", approvals: [
+    { direction: "pull", head: f.remote.head, paths: ["b.md", "c.md"] },
+  ] });
+  expect(f.state?.tracked).toEqual(tracked);
+  expect(f.local).toEqual(original);
+
+  // Decline by starting the next sync without a grant.
+  const read = f.ports.git.tree;
+  f.ports.git.tree = async () => deleted;
+  const stale = await f.run();
+  expect(f.local).toEqual(original);
+  expect(stale.status).toBe("retry");
+  expect(f.state?.noteHead).toBe(f.remote.head);
+
+  f.ports.git.tree = read;
+  expect((await f.run()).status).toBe("approval");
+  await f.setRemote("a.md", null);
+  const next = await f.run({ approvals: review.approvals });
+  expect(next).toMatchObject({ status: "approval", approvals: [
+    { direction: "pull", head: f.remote.head, paths: ["a.md", "b.md", "c.md"] },
+  ] });
+  expect(f.local).toEqual(original);
+  expect((await f.run({ approvals: next.approvals })).status).toBe("synced");
+  expect(f.local).toEqual(original.slice(3));
+  expect(f.commits.size).toBe(0);
+});
+
 it("remembers a restoration despite an unrelated skipped path", async () => {
   const f = new Fixture();
   f.remote.entries.push({ kind: "symlink", path: "blocked.md" });
