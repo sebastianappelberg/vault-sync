@@ -78,12 +78,32 @@ async function recovery(plugin: VaultSyncPlugin, path?: string) {
   } catch (error) { new Notice(failure(error), 10000); }
 }
 
-function confirmChanges(plugin: VaultSyncPlugin, repo: string, changes: Approval[]) {
+function confirmation(
+  plugin: VaultSyncPlugin,
+  title: string,
+  approve: string,
+  render: (content: HTMLElement) => void,
+  cancel = "Cancel",
+) {
   return new Promise<boolean>(resolve => {
     const modal = new Modal(plugin.app);
-    modal.setTitle("Review changes on " + repo);
+    modal.setTitle(title);
+    render(modal.contentEl);
+    new Setting(modal.contentEl)
+      .addButton(b => b.setButtonText(cancel).onClick(() => modal.close()))
+      .addButton(b => b.setButtonText(approve).setWarning().onClick(() => {
+        resolve(true);
+        modal.close();
+      }));
+    modal.onClose = () => resolve(false);
+    modal.open();
+  });
+}
+
+function confirmChanges(plugin: VaultSyncPlugin, repo: string, changes: Approval[]) {
+  return confirmation(plugin, "Review changes on " + repo, "Approve listed changes", content => {
     for (const change of changes) {
-      modal.contentEl.createEl("p", { text: change.direction === "placement"
+      content.createEl("p", { text: change.direction === "placement"
         ? change.observed === null
           ? "GitHub changed after a manual pull. Did you move this file aside? Cancel and restore the backup unless you intend to delete the GitHub version."
           : "This file matches an earlier download. GitHub has changed or deleted it. Approve only if you intend to sync this old version, which may restore a deletion. Otherwise back it up and move it aside."
@@ -94,39 +114,22 @@ function confirmChanges(plugin: VaultSyncPlugin, repo: string, changes: Approval
         : change.direction === "push"
         ? "Delete on GitHub (main)" : "Replace or remove on this device" });
       for (const text of change.paths) {
-        modal.contentEl.createEl("div", { text });
+        content.createEl("div", { text });
         if (change.direction === "rollback" || change.direction === "placement") {
-          modal.contentEl.createEl("small", { text: `Local ${change.observed?.slice(0, 12) ?? "missing"} · expected ${change.expected?.slice(0, 12) ?? "absent"} · main ${change.head.slice(0, 12)}` });
-          new Setting(modal.contentEl).addButton(b => b.setButtonText("Inspect recovery versions").onClick(() => recovery(plugin, text)));
+          content.createEl("small", { text: `Local ${change.observed?.slice(0, 12) ?? "missing"} · expected ${change.expected?.slice(0, 12) ?? "absent"} · main ${change.head.slice(0, 12)}` });
+          new Setting(content).addButton(b => b.setButtonText("Inspect recovery versions").onClick(() => recovery(plugin, text)));
         }
       }
     }
-    new Setting(modal.contentEl)
-      .addButton(b => b.setButtonText("Cancel").onClick(() => modal.close()))
-      .addButton(b => b.setButtonText("Approve listed changes").setWarning().onClick(() => {
-        resolve(true);
-        modal.close();
-      }));
-    modal.onClose = () => resolve(false);
-    modal.open();
   });
 }
 
 function confirmReset(plugin: VaultSyncPlugin, repo: string, replaced = false) {
-  return new Promise<boolean>(resolve => {
-    const modal = new Modal(plugin.app);
-    modal.setTitle(replaced ? "Repository replaced" : "Missing device journal");
-    modal.contentEl.createEl("p", { text: replaced
+  const title = replaced ? "Repository replaced" : "Missing device journal";
+  return confirmation(plugin, title, "I checked both — start fresh", content => {
+    content.createEl("p", { text: replaced
       ? `GitHub reports a different repository at ${repo}. This starts a new connection without shared history, with automatic sync off. Inspect and back up both sides before continuing.`
       : `Inspect and back up your vault and GitHub first. Interrupted work and previous bases cannot be recovered. Starting fresh with ${repo} may restore deletions or create conflict copies. Automatic sync starts off for a fresh connection.` });
-    new Setting(modal.contentEl)
-      .addButton(b => b.setButtonText("Cancel").onClick(() => modal.close()))
-      .addButton(b => b.setButtonText("I checked both — start fresh").setWarning().onClick(() => {
-        resolve(true);
-        modal.close();
-      }));
-    modal.onClose = () => resolve(false);
-    modal.open();
   });
 }
 
@@ -144,10 +147,8 @@ function preferences(plugin: VaultSyncPlugin, generation?: string) {
 }
 
 function reviewLibraryChange(plugin: VaultSyncPlugin, change: LibraryReview) {
-  return new Promise<boolean>(resolve => {
-    const modal = new Modal(plugin.app);
-    modal.setTitle("Review a changed library download");
-    const content = modal.contentEl;
+  const approve = change.local === null ? "I deleted this file" : "I edited this file";
+  return confirmation(plugin, "Review a changed library download", approve, content => {
     content.createEl("p", { text: change.path });
     content.createEl("p", { text: "A power loss can leave a partial or missing file even after a successful sync. " +
       "Approve only an intentional change. If unsure, cancel, back up your copy and compare with GitHub." });
@@ -158,25 +159,14 @@ function reviewLibraryChange(plugin: VaultSyncPlugin, change: LibraryReview) {
     content.createEl("p", { text: change.local === null
       ? "The missing file will be included in the index removal review. GitHub keeps its asset."
       : "Sync this device version. If GitHub also changed, keep both versions." });
-    new Setting(content).addButton(b => b.setButtonText("Cancel").onClick(() => modal.close()))
-      .addButton(b => b.setButtonText(change.local === null ? "I deleted this file" : "I edited this file")
-        .setWarning().onClick(() => { resolve(true); modal.close(); }));
-    modal.onClose = () => resolve(false);
-    modal.open();
   });
 }
 
 function confirmRemoval(plugin: VaultSyncPlugin, paths: string[]) {
-  return new Promise<boolean>(resolve => {
-    const modal = new Modal(plugin.app);
-    modal.setTitle("Remove missing library paths from main?");
-    modal.contentEl.createEl("p", { text: "Approve only intentional moves or deletions. Release assets remain on GitHub." });
-    for (const text of paths) modal.contentEl.createEl("div", { text });
-    new Setting(modal.contentEl).addButton(b => b.setButtonText("Keep entries").onClick(() => modal.close()))
-      .addButton(b => b.setButtonText("Remove entries").setWarning().onClick(() => { resolve(true); modal.close(); }));
-    modal.onClose = () => resolve(false);
-    modal.open();
-  });
+  return confirmation(plugin, "Remove missing library paths from main?", "Remove entries", content => {
+    content.createEl("p", { text: "Approve only intentional moves or deletions. Release assets remain on GitHub." });
+    for (const text of paths) content.createEl("div", { text });
+  }, "Keep entries");
 }
 
 export function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
