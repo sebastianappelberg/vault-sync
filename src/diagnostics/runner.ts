@@ -111,16 +111,30 @@ const PROGRESS_FILE = "progress.json";
 const DRAFTS_FILE = "drafts.json";
 const DRAFT_NAME = "Forge Vault Sync diagnostics (safe to delete)";
 
+class TestDataGenerator {
+  private x: number;
+
+  constructor(seed: number) {
+    this.x = seed >>> 0 || 1;
+  }
+
+  nextWords(count: number): Uint32Array<ArrayBuffer> {
+    const words = new Uint32Array(count);
+    let x = this.x;
+    for (let i = 0; i < words.length; i++) {
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      words[i] = x >>> 0;
+    }
+    this.x = x;
+    return words;
+  }
+}
+
 /** Deterministic test bytes, so a download can be checked against what was uploaded. */
 export function testData(bytes: number, seed: number): Uint8Array {
-  const words = new Uint32Array(Math.ceil(bytes / 4));
-  let x = seed >>> 0 || 1;
-  for (let i = 0; i < words.length; i++) {
-    x ^= x << 13;
-    x ^= x >>> 17;
-    x ^= x << 5;
-    words[i] = x >>> 0;
-  }
+  const words = new TestDataGenerator(seed).nextWords(Math.ceil(bytes / 4));
   return new Uint8Array(words.buffer, 0, bytes);
 }
 
@@ -128,13 +142,13 @@ export function testData(bytes: number, seed: number): Uint8Array {
  * The bytes of `testData(…, seed)`, produced and compared a piece at a time, so
  * a download of any size can be checked as it arrives without holding a copy.
  */
-class TestDataStream {
-  private x: number;
+export class TestDataStream {
+  private readonly generator: TestDataGenerator;
   private block = new Uint8Array(0);
   private at = 0;
 
   constructor(seed: number) {
-    this.x = seed >>> 0 || 1;
+    this.generator = new TestDataGenerator(seed);
   }
 
   /** Whether `chunk` equals the next bytes of the test data; consumes them either way. */
@@ -152,16 +166,7 @@ class TestDataStream {
   }
 
   private refill(): void {
-    // The same generator as testData, one block of words at a time.
-    const words = new Uint32Array(64 * 1024);
-    let x = this.x;
-    for (let i = 0; i < words.length; i++) {
-      x ^= x << 13;
-      x ^= x >>> 17;
-      x ^= x << 5;
-      words[i] = x >>> 0;
-    }
-    this.x = x;
+    const words = this.generator.nextWords(64 * 1024);
     this.block = new Uint8Array(words.buffer);
     this.at = 0;
   }

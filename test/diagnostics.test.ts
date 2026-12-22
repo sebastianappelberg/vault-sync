@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DiagnosticsRunner, formatReport, testData, type DiagnosticsFiles, type DiagnosticsHost } from "../src/diagnostics/runner";
+import { DiagnosticsRunner, formatReport, testData, TestDataStream, type DiagnosticsFiles, type DiagnosticsHost } from "../src/diagnostics/runner";
 import { DiagnosticsSession } from "../src/diagnostics/session";
 import type { Http } from "../src/github/http";
 import { respond } from "./fakeHttp";
@@ -192,6 +192,23 @@ describe("diagnostics", () => {
     expect(testData(1000, 3)).toEqual(testData(1000, 3));
     expect(testData(1000, 3)).not.toEqual(testData(1000, 4));
     expect(testData(1001, 3).byteLength).toBe(1001);
+  });
+
+  it.each([
+    [0, [270369, 67634689, 2647435461], [437906867, 3529265892, 1478435428]],
+    [-1, [253983, 4228382207, 1958451267], [4087747422, 141868216, 1671273065]],
+  ] as const)("preserves test bytes across word and block boundaries for seed %i", (seed, first, boundary) => {
+    const block = 256 * 1024;
+    const data = testData(block + 7, seed);
+    expect(data.slice(0, 12)).toEqual(new Uint8Array(new Uint32Array(first).buffer));
+    expect(data.slice(block - 4)).toEqual(new Uint8Array(new Uint32Array(boundary).buffer, 0, 11));
+
+    const stream = new TestDataStream(seed + 2 ** 32);
+    let start = 0;
+    for (const end of [1, 6, block - 1, block + 2, data.length]) {
+      expect(stream.matches(data.subarray(start, end))).toBe(true);
+      start = end;
+    }
   });
 
   it("reports the largest size that worked, and lists its draft release for the owner to delete", async () => {
