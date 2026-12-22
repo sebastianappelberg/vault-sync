@@ -1,6 +1,6 @@
 /** The HTTP shape the GitHub code needs. The plugin implements it with Obsidian's `requestUrl`. */
 
-export interface HttpRequest {
+interface HttpRequest {
   url: string;
   method?: string;
   headers?: Record<string, string>;
@@ -19,7 +19,7 @@ export interface HttpResponse {
 export type Http = (request: HttpRequest) => Promise<HttpResponse>;
 
 /** The part of Obsidian's `requestUrl` that `httpOver` uses. */
-export type RequestUrl = (request: HttpRequest & { throw: false }) => Promise<{
+type RequestUrl = (request: HttpRequest & { throw: false }) => Promise<{
   status: number;
   headers: Record<string, string>;
   arrayBuffer: ArrayBuffer;

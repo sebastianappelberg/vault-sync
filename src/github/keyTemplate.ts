@@ -8,7 +8,7 @@
  * picks "Only select repositories" and the repository by hand. Metadata: read
  * is always added by GitHub.
  */
-export interface KeyTemplate {
+interface KeyTemplate {
   /** Shown in GitHub's key list. At most 40 characters. */
   name: string;
   description?: string;
@@ -19,7 +19,7 @@ export interface KeyTemplate {
   permissions: Record<string, "read" | "write">;
 }
 
-export const NEW_KEY_PAGE = "https://github.com/settings/personal-access-tokens/new";
+const NEW_KEY_PAGE = "https://github.com/settings/personal-access-tokens/new";
 
 export function keyTemplateUrl(t: KeyTemplate): string {
   const params = new URLSearchParams();

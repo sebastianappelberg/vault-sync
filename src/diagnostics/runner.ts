@@ -56,7 +56,7 @@ export interface DiagnosticsOptions {
   fileSizesMB?: number[];
 }
 
-export interface Check {
+interface Check {
   section: string;
   name: string;
   ok: boolean | null;
@@ -84,7 +84,7 @@ export interface Checkpoint {
 }
 
 /** What reading the draft release list found. Only `absent` means there is verifiably no list. */
-export type DraftsRead = { state: "absent" } | { state: "found"; releases: ReleaseRecord[] } | { state: "unreadable"; reason: string };
+type DraftsRead = { state: "absent" } | { state: "found"; releases: ReleaseRecord[] } | { state: "unreadable"; reason: string };
 
 /** A draft release Diagnostics created, or may have created (its creation answer never arrived). */
 export interface ReleaseRecord {
@@ -128,7 +128,7 @@ export function testData(bytes: number, seed: number): Uint8Array {
  * The bytes of `testData(…, seed)`, produced and compared a piece at a time, so
  * a download of any size can be checked as it arrives without holding a copy.
  */
-export class TestDataStream {
+class TestDataStream {
   private x: number;
   private block = new Uint8Array(0);
   private at = 0;

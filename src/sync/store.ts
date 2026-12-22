@@ -2,7 +2,7 @@ import type { App } from "obsidian";
 import type { Conflict, State, Store } from "../engine";
 import { SyncError } from "./error";
 
-export interface ConflictReport extends Conflict { id: string }
+interface ConflictReport extends Conflict { id: string }
 
 export class MissingJournal extends SyncError {
   constructor(readonly generation: string) {

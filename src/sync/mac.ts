@@ -37,11 +37,11 @@ declare function require(module: "fs"): {
   };
 };
 
-export interface MacRescue { rescued: Uint8Array; releaseQuarantine(): Promise<void> }
+interface MacRescue { rescued: Uint8Array; releaseQuarantine(): Promise<void> }
 export type MacReplaceResult = { landed: false } | { landed: true } & Partial<MacRescue>;
 /** Runs the synchronous commit while no Obsidian file operation is in
  * progress. False, without running it, if the note is gone. */
-export type Exclusively = (commit: () => void) => Promise<boolean>;
+type Exclusively = (commit: () => void) => Promise<boolean>;
 
 export function createStderrPhaseTracker(onPhase: (phase: string) => void) {
   const decoder = new TextDecoder();
@@ -439,7 +439,7 @@ function run(args) {
 // note lands in the private directory under the held name, which nothing else
 // ever uses but a complete clone about to be swapped. The helper leaves it
 // intact: only Node reclaims it, once the journal has settled the change.
-export const macChangeScript = macLibrary + String.raw`
+const macChangeScript = macLibrary + String.raw`
 function run(args) {
   var meta = start(args, 7), size = meta[0], expected = meta[1], nextSize = meta[2], nextHash = meta[3];
   var removing = nextSize === null, held = stage + ".held", displaced = -1;
@@ -532,7 +532,7 @@ function run(args) {
 // user's, private and hold exactly the files left to remove before each change,
 // so one that gained an entry keeps it and its protection. Stopping anywhere
 // leaves only empty files for the next pass.
-export const macTidyScript = macLibrary + String.raw`
+const macTidyScript = macLibrary + String.raw`
 function run(args) {
   function bind(name, result, args) { ObjC.bindFunction(name, [result, args]); }
   var ptr = "void *", str = "char *", int = "int", word = "unsigned long";

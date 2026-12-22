@@ -229,7 +229,7 @@ function runUnlinkDir(command: string, args: string[], fd: number, stdin?: Uint8
   });
 }
 
-export type LinkHelper = readonly [command: string, args: string[]];
+type LinkHelper = readonly [command: string, args: string[]];
 
 export function linkHelpers(root: string, path: string): LinkHelper[] {
   const dest = root + "/" + path;

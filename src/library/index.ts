@@ -8,7 +8,7 @@ export const LIMIT = 20 * 1024 * 1024;
 export const book = /\.(pdf|epub)$/i;
 export const key = (p: string) => p.normalize("NFC").toUpperCase().toLowerCase();
 export type RecordEntry = { sha256: string; size: number; asset: string };
-export type Index = Map<string, RecordEntry>;
+type Index = Map<string, RecordEntry>;
 export function validPath(path: string) {
   return safe(path) && !path.split("/").some(part => part.startsWith(".")) &&
     new TextDecoder().decode(new TextEncoder().encode(path)) === path;
