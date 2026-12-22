@@ -26,10 +26,14 @@ export default class VaultSyncPlugin extends Plugin {
   private readonly autoSlot = "forge-vault-sync:auto";
   readonly scheduler = new Scheduler(poll => runSync(this, false, { poll }));
 
+  private autoState() {
+    const generation = typeof this.app.loadLocalStorage === "function" ? connection(this.app)?.generation : undefined;
+    const enabled = !this.disposed && !!generation && this.app.loadLocalStorage(this.autoSlot) === generation;
+    return { enabled, generation };
+  }
+
   autoEnabled() {
-    if (this.disposed || typeof this.app.loadLocalStorage !== "function") return false;
-    const generation = connection(this.app)?.generation;
-    return !!generation && this.app.loadLocalStorage(this.autoSlot) === generation;
+    return !this.disposed && this.autoState().enabled;
   }
 
   setAuto(generation: string, value: boolean) {
@@ -38,8 +42,8 @@ export default class VaultSyncPlugin extends Plugin {
   }
 
   refreshAuto() {
-    this.scheduler.enable(this.autoEnabled(), typeof this.app.loadLocalStorage === "function"
-      ? connection(this.app)?.generation : undefined);
+    const { enabled, generation } = this.autoState();
+    this.scheduler.enable(enabled, generation);
   }
 
   private startAuto() {
