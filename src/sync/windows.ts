@@ -1,6 +1,4 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
-import { sendVerified, type Child, type Transfer } from "./publication";
+import { runVerifiedChild, sendVerified, type Child, type Transfer } from "./publication";
 import { SyncError } from "./error";
 
 declare function require(module: "child_process"): {
@@ -25,14 +23,108 @@ export function windowsPath(root: string, path: string) {
       /^(?:conin\$|conout\$|com[¹²³\d]|lpt[¹²³\d]|con|prn|aux|nul) *(?:\.|$)/i.test(part));
 }
 
+interface WindowsScriptOptions {
+  createDirs: boolean;
+  body: string;
+  catchCleanup: string;
+  exactName?: boolean;
+  stage?: boolean;
+  verifyTarget?: boolean;
+  rename?: boolean;
+}
+
+const HAS_EXACT_NAME_HELPER = String.raw`  function HasExactName($parentDir, $expectedName) {
+    $entries = @([IO.Directory]::EnumerateFileSystemEntries($parentDir) | Where-Object { [IO.Path]::GetFileName($_) -ieq $expectedName })
+    return ($entries.Count -eq 1 -and [string]::Equals([IO.Path]::GetFileName($entries[0]),$expectedName,[StringComparison]::Ordinal))
+  }`;
+
+const HANDOFF_DIR_LOCK_HELPER = String.raw`  function HandoffDirLock {
+    foreach ($l in $locks) { CheckDir $l }
+    # Hand off only $dir's lock to share read+write (still denying delete/rename) while an open child handle keeps $dir non-empty.
+    $script:pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
+    if ($script:pubLock.IsInvalid) { throw 'publock' }
+    CheckDir $script:pubLock
+    $locks[-1].Dispose()
+  }`;
+
+const RENAME_HANDLE_HELPER = String.raw`  function RenameHandle($targetHandle, $destPath) {
+    # FILE_RENAME_INFO, zero ReplaceIfExists and RootDirectory, absolute UTF-16 name.
+    $destBytes = [Text.Encoding]::Unicode.GetBytes($destPath)
+    $offset = 2 * [intptr]::Size
+    $info = [byte[]]::new($offset+6+$destBytes.Length)
+    [BitConverter]::GetBytes([int]$destBytes.Length).CopyTo($info,$offset)
+    $destBytes.CopyTo($info,$offset+4)
+    return $api::SetFileInformationByHandle($targetHandle,3,$info,$info.Length)
+  }`;
+
+const WRITE_VERIFIED_STAGE_HELPER = String.raw`  function WriteVerifiedStage {
+    $stage = [IO.Path]::Combine($dir,'.forge-vault-sync-'+[guid]::NewGuid().ToString()+'.part')
+    # GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, CREATE_NEW.
+    $script:h = $api::CreateFileW($stage,3221291008,0,[intptr]::Zero,1,128,[intptr]::Zero)
+    if ($script:h.IsInvalid) { throw 'stage' }
+    $script:cleanupStage = $true
+    foreach ($l in $locks) { CheckDir $l }
+    $script:file = [IO.FileStream]::new($script:h,[IO.FileAccess]::ReadWrite)
+    $script:inputStream = [Console]::OpenStandardInput()
+    $script:outputStream = [Console]::OpenStandardOutput()
+    $script:outputStream.WriteByte(1)
+    $script:outputStream.Flush()
+    $buf = [byte[]]::new(1048576)
+    $remaining = [long]$env:FORGE_SIZE
+    while ($remaining -gt 0) {
+      $n = $script:inputStream.Read($buf,0,[Math]::Min([long]$buf.Length,$remaining))
+      if (!$n) { throw 'short' }
+      $script:file.Write($buf,0,$n)
+      $remaining -= $n
+    }
+    $script:file.Flush($true)
+    $script:file.Position = 0
+    $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($script:file)
+    if ([BitConverter]::ToString($digest).Replace('-','') -ne $env:FORGE_HASH) { throw 'hash' }
+  }`;
+
+const OPEN_VERIFIED_TARGET_HELPER = String.raw`  function OpenVerifiedTarget($targetPath, $leafName) {
+    if (!(HasExactName $dir $leafName)) { return $false }
+    # GENERIC_READ | DELETE, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    $script:ht = $api::CreateFileW($targetPath,2147549184,1,[intptr]::Zero,3,0x00200000,[intptr]::Zero)
+    if ($script:ht.IsInvalid) { return $false }
+    $tag = [byte[]]::new(8)
+    if (!$api::GetFileInformationByHandleEx($script:ht,9,$tag,$tag.Length)) { return $false }
+    # Reject read-only (0x1), directory (0x10) and reparse point (0x400).
+    if (([BitConverter]::ToUInt32($tag,0) -band 0x411) -ne 0) { return $false }
+    $std = [byte[]]::new(24)
+    if (!$api::GetFileInformationByHandleEx($script:ht,1,$std,$std.Length)) { return $false }
+    if ([BitConverter]::ToInt64($std,8) -ne [long]$env:FORGE_EXPECTED_SIZE) { return $false }
+    if ([BitConverter]::ToUInt32($std,16) -ne 1 -or $std[20] -ne 0 -or $std[21] -ne 0) { return $false }
+    $targetGuid = FinalPath $script:ht 1
+    $expectedTargetGuid = if ($prevGuid.EndsWith('\',[StringComparison]::Ordinal)) { $prevGuid + $leafName } else { $prevGuid + '\' + $leafName }
+    if (!$targetGuid -or ![string]::Equals($targetGuid,$expectedTargetGuid,[StringComparison]::Ordinal)) { return $false }
+    $script:tFile = [IO.FileStream]::new($script:ht,[IO.FileAccess]::Read)
+    $tDigest = [Security.Cryptography.SHA256]::Create().ComputeHash($script:tFile)
+    if ([BitConverter]::ToString($tDigest).Replace('-','') -ne $env:FORGE_EXPECTED_HASH) { return $false }
+    return $true
+  }`;
+
 // Windows PowerShell 5.1. Bind only the required kernel32 calls in memory.
 // No compiler, script files, command interpolation or path-based stage cleanup.
-function buildWindowsScript(createDirs: boolean, body: string, catchCleanup: string) {
+function buildWindowsScript(options: WindowsScriptOptions) {
+  const { createDirs, body, catchCleanup, exactName, stage, verifyTarget, rename } = options;
+  const helpers = [
+    exactName ? HAS_EXACT_NAME_HELPER : "",
+    HANDOFF_DIR_LOCK_HELPER,
+    rename ? RENAME_HANDLE_HELPER : "",
+    stage ? WRITE_VERIFIED_STAGE_HELPER : "",
+    verifyTarget ? OPEN_VERIFIED_TARGET_HELPER : "",
+  ].filter(Boolean).join("\n");
+
   const walkBranch = createDirs
-    ? String.raw`      if (!$matchesHere.Count) {
+    ? String.raw`      $matchesHere = @([IO.Directory]::EnumerateFileSystemEntries($dir) | Where-Object { [IO.Path]::GetFileName($_) -ieq $name })
+      $dir = [IO.Path]::Combine($dir,$name)
+      if (!$matchesHere.Count) {
         if (!$api::CreateDirectoryW($dir,[intptr]::Zero)) { exit 1 }
       } elseif ($matchesHere.Count -ne 1 -or ![string]::Equals([IO.Path]::GetFileName($matchesHere[0]),$name,[StringComparison]::Ordinal)) { exit 1 }`
-    : String.raw`      if ($matchesHere.Count -ne 1 -or ![string]::Equals([IO.Path]::GetFileName($matchesHere[0]),$name,[StringComparison]::Ordinal)) { exit 2 }`;
+    : String.raw`      if (!(HasExactName $dir $name)) { exit 2 }
+      $dir = [IO.Path]::Combine($dir,$name)`;
 
   const openAndVerifyChild = createDirs
     ? String.raw`    # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT, share read only (deny write and delete/rename).
@@ -66,6 +158,8 @@ $ht = $null
 $tFile = $null
 $hd = $null
 $pubLock = $null
+$inputStream = $null
+$outputStream = $null
 $locks = @()
 $cleanupStage = $false
 try {
@@ -123,13 +217,12 @@ try {
     $attr = [BitConverter]::ToUInt32($tag,0)
     if (($attr -band 0x410) -ne 16) { throw 'dir' }
   }
+${helpers}
   $prevGuid = $null
   $dir = $root
   for ($i=0; $i -lt $parts.Length; $i++) {
     if ($i -gt 0) {
       $name = $parts[$i-1]
-      $matchesHere = @([IO.Directory]::EnumerateFileSystemEntries($dir) | Where-Object { [IO.Path]::GetFileName($_) -ieq $name })
-      $dir = [IO.Path]::Combine($dir,$name)
 ${walkBranch}
     }
 ${openAndVerifyChild}
@@ -183,47 +276,15 @@ ${catchCleanup}
 `;
 }
 
-const PUBLISH_BODY = String.raw`  $stage = [IO.Path]::Combine($dir,'.forge-vault-sync-'+[guid]::NewGuid().ToString()+'.part')
-  # GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, CREATE_NEW.
-  $h = $api::CreateFileW($stage,3221291008,0,[intptr]::Zero,1,128,[intptr]::Zero)
-  if ($h.IsInvalid) { exit 1 }
-  $cleanupStage = $true
-  foreach ($l in $locks) { CheckDir $l }
-  $file = [IO.FileStream]::new($h,[IO.FileAccess]::ReadWrite)
-  $inputStream = [Console]::OpenStandardInput()
-  $outputStream = [Console]::OpenStandardOutput()
-  $outputStream.WriteByte(1)
-  $outputStream.Flush()
-  $buf = [byte[]]::new(1048576)
-  $remaining = [long]$env:FORGE_SIZE
-  while ($remaining -gt 0) {
-    $n = $inputStream.Read($buf,0,[Math]::Min([long]$buf.Length,$remaining))
-    if (!$n) { throw 'short' }
-    $file.Write($buf,0,$n)
-    $remaining -= $n
-  }
-  $file.Flush($true)
-  $file.Position = 0
-  $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($file)
-  if ([BitConverter]::ToString($digest).Replace('-','') -ne $env:FORGE_HASH) { throw 'hash' }
+const PUBLISH_BODY = String.raw`  WriteVerifiedStage
   $outputStream.WriteByte(2)
   $outputStream.Flush()
   # EOF alone is never permission to publish, even for an empty note.
   if ($inputStream.ReadByte() -ne 1 -or $inputStream.ReadByte() -ne -1) { throw 'abort' }
-  # FILE_RENAME_INFO, zero ReplaceIfExists and RootDirectory, absolute UTF-16 name.
-  $dest = [Text.Encoding]::Unicode.GetBytes([IO.Path]::Combine($dir,$parts[-1]))
-  $offset = 2 * [intptr]::Size
-  $info = [byte[]]::new($offset+6+$dest.Length)
-  [BitConverter]::GetBytes([int]$dest.Length).CopyTo($info,$offset)
-  $dest.CopyTo($info,$offset+4)
-  foreach ($l in $locks) { CheckDir $l }
   # $stage is exclusively open inside $dir, keeping $dir non-empty so it cannot become a junction.
-  # Hand off only $dir's lock to share read+write (still denying delete/rename) for FileRenameInfo.
-  $pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
-  if ($pubLock.IsInvalid) { throw 'publock' }
-  CheckDir $pubLock
-  $locks[-1].Dispose()
-  if (!$api::SetFileInformationByHandle($h,3,$info,$info.Length)) { throw 'rename' }
+  HandoffDirLock
+  $target = [IO.Path]::Combine($dir,$parts[-1])
+  if (!(RenameHandle $h $target)) { throw 'rename' }
   $cleanupStage = $false
   $file.Dispose()
   [GC]::KeepAlive($pubLock)
@@ -242,71 +303,18 @@ const REPLACE_BODY = String.raw`  function CleanupAndExit([int]$code) {
     [GC]::KeepAlive($locks)
     exit $code
   }
-  function RenameHandle($targetHandle, $destPath) {
-    # FILE_RENAME_INFO, zero ReplaceIfExists and RootDirectory, absolute UTF-16 name.
-    $destBytes = [Text.Encoding]::Unicode.GetBytes($destPath)
-    $offset = 2 * [intptr]::Size
-    $info = [byte[]]::new($offset+6+$destBytes.Length)
-    [BitConverter]::GetBytes([int]$destBytes.Length).CopyTo($info,$offset)
-    $destBytes.CopyTo($info,$offset+4)
-    return $api::SetFileInformationByHandle($targetHandle,3,$info,$info.Length)
-  }
   $leafName = $parts[-1]
-  $leafMatches = @([IO.Directory]::EnumerateFileSystemEntries($dir) | Where-Object { [IO.Path]::GetFileName($_) -ieq $leafName })
-  if ($leafMatches.Count -ne 1 -or ![string]::Equals([IO.Path]::GetFileName($leafMatches[0]),$leafName,[StringComparison]::Ordinal)) { CleanupAndExit 2 }
-  $stage = [IO.Path]::Combine($dir,'.forge-vault-sync-'+[guid]::NewGuid().ToString()+'.part')
-  # GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, CREATE_NEW.
-  $h = $api::CreateFileW($stage,3221291008,0,[intptr]::Zero,1,128,[intptr]::Zero)
-  if ($h.IsInvalid) { throw 'stage' }
-  $cleanupStage = $true
-  foreach ($l in $locks) { CheckDir $l }
-  $file = [IO.FileStream]::new($h,[IO.FileAccess]::ReadWrite)
-  $inputStream = [Console]::OpenStandardInput()
-  $outputStream = [Console]::OpenStandardOutput()
-  $outputStream.WriteByte(1)
-  $outputStream.Flush()
-  $buf = [byte[]]::new(1048576)
-  $remaining = [long]$env:FORGE_SIZE
-  while ($remaining -gt 0) {
-    $n = $inputStream.Read($buf,0,[Math]::Min([long]$buf.Length,$remaining))
-    if (!$n) { throw 'short' }
-    $file.Write($buf,0,$n)
-    $remaining -= $n
-  }
-  $file.Flush($true)
-  $file.Position = 0
-  $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($file)
-  if ([BitConverter]::ToString($digest).Replace('-','') -ne $env:FORGE_HASH) { throw 'hash' }
+  if (!(HasExactName $dir $leafName)) { CleanupAndExit 2 }
+  WriteVerifiedStage
   # Re-check exact spelling and lock existing target H_T (GENERIC_READ | DELETE, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT).
-  $leafMatches = @([IO.Directory]::EnumerateFileSystemEntries($dir) | Where-Object { [IO.Path]::GetFileName($_) -ieq $leafName })
-  if ($leafMatches.Count -ne 1 -or ![string]::Equals([IO.Path]::GetFileName($leafMatches[0]),$leafName,[StringComparison]::Ordinal)) { CleanupAndExit 2 }
   $target = [IO.Path]::Combine($dir,$leafName)
-  $ht = $api::CreateFileW($target,2147549184,1,[intptr]::Zero,3,0x00200000,[intptr]::Zero)
-  if ($ht.IsInvalid) { CleanupAndExit 2 }
-  $tag = [byte[]]::new(8)
-  if (!$api::GetFileInformationByHandleEx($ht,9,$tag,$tag.Length)) { CleanupAndExit 2 }
-  # Reject read-only (0x1), directory (0x10) and reparse point (0x400).
-  if (([BitConverter]::ToUInt32($tag,0) -band 0x411) -ne 0) { CleanupAndExit 2 }
-  $std = [byte[]]::new(24)
-  if (!$api::GetFileInformationByHandleEx($ht,1,$std,$std.Length)) { CleanupAndExit 2 }
-  if ([BitConverter]::ToInt64($std,8) -ne [long]$env:FORGE_EXPECTED_SIZE) { CleanupAndExit 2 }
-  if ([BitConverter]::ToUInt32($std,16) -ne 1 -or $std[20] -ne 0 -or $std[21] -ne 0) { CleanupAndExit 2 }
-  $targetGuid = FinalPath $ht 1
-  $expectedTargetGuid = if ($prevGuid.EndsWith('\',[StringComparison]::Ordinal)) { $prevGuid + $leafName } else { $prevGuid + '\' + $leafName }
-  if (!$targetGuid -or ![string]::Equals($targetGuid,$expectedTargetGuid,[StringComparison]::Ordinal)) { CleanupAndExit 2 }
-  $tFile = [IO.FileStream]::new($ht,[IO.FileAccess]::Read)
-  $tDigest = [Security.Cryptography.SHA256]::Create().ComputeHash($tFile)
-  if ([BitConverter]::ToString($tDigest).Replace('-','') -ne $env:FORGE_EXPECTED_HASH) { CleanupAndExit 2 }
+  if (!(OpenVerifiedTarget $target $leafName)) { CleanupAndExit 2 }
   $outputStream.WriteByte(2)
   $outputStream.Flush()
   # EOF alone is never permission to publish, even for an empty note.
   if ($inputStream.ReadByte() -ne 1 -or $inputStream.ReadByte() -ne -1) { throw 'abort' }
-  foreach ($l in $locks) { CheckDir $l }
   # Both $stage and H_T are open inside $dir, keeping $dir non-empty so it cannot become a junction.
-  $pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
-  if ($pubLock.IsInvalid) { throw 'publock' }
-  CheckDir $pubLock
-  $locks[-1].Dispose()
+  HandoffDirLock
   # Step 1: Rename H_T to unique hidden quarantine Q (ReplaceIfExists = 0).
   $quarantine = [IO.Path]::Combine($dir,'.forge-vault-sync-old-'+[guid]::NewGuid().ToString()+'.part')
   if (!(RenameHandle $ht $quarantine)) { throw 'step1' }
@@ -323,35 +331,18 @@ const REPLACE_BODY = String.raw`  function CleanupAndExit([int]$code) {
   exit 0`;
 
 const DELETE_BODY = String.raw`  $leafName = $parts[-1]
-  $leafMatches = @([IO.Directory]::EnumerateFileSystemEntries($dir) | Where-Object { [IO.Path]::GetFileName($_) -ieq $leafName })
-  if ($leafMatches.Count -ne 1 -or ![string]::Equals([IO.Path]::GetFileName($leafMatches[0]),$leafName,[StringComparison]::Ordinal)) { [GC]::KeepAlive($locks); exit 2 }
   $target = [IO.Path]::Combine($dir,$leafName)
-  # GENERIC_READ | DELETE, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
-  $ht = $api::CreateFileW($target,2147549184,1,[intptr]::Zero,3,0x00200000,[intptr]::Zero)
-  if ($ht.IsInvalid) { [GC]::KeepAlive($locks); exit 2 }
-  $tag = [byte[]]::new(8)
-  if (!$api::GetFileInformationByHandleEx($ht,9,$tag,$tag.Length)) { $ht.Dispose(); [GC]::KeepAlive($locks); exit 2 }
-  if (([BitConverter]::ToUInt32($tag,0) -band 0x411) -ne 0) { $ht.Dispose(); [GC]::KeepAlive($locks); exit 2 }
-  $std = [byte[]]::new(24)
-  if (!$api::GetFileInformationByHandleEx($ht,1,$std,$std.Length)) { $ht.Dispose(); [GC]::KeepAlive($locks); exit 2 }
-  if ([BitConverter]::ToInt64($std,8) -ne [long]$env:FORGE_EXPECTED_SIZE) { $ht.Dispose(); [GC]::KeepAlive($locks); exit 2 }
-  if ([BitConverter]::ToUInt32($std,16) -ne 1 -or $std[20] -ne 0 -or $std[21] -ne 0) { $ht.Dispose(); [GC]::KeepAlive($locks); exit 2 }
-  $targetGuid = FinalPath $ht 1
-  $expectedTargetGuid = if ($prevGuid.EndsWith('\',[StringComparison]::Ordinal)) { $prevGuid + $leafName } else { $prevGuid + '\' + $leafName }
-  if (!$targetGuid -or ![string]::Equals($targetGuid,$expectedTargetGuid,[StringComparison]::Ordinal)) { $ht.Dispose(); [GC]::KeepAlive($locks); exit 2 }
-  $tFile = [IO.FileStream]::new($ht,[IO.FileAccess]::Read)
-  $tDigest = [Security.Cryptography.SHA256]::Create().ComputeHash($tFile)
-  if ([BitConverter]::ToString($tDigest).Replace('-','') -ne $env:FORGE_EXPECTED_HASH) { $tFile.Dispose(); [GC]::KeepAlive($locks); exit 2 }
+  if (!(OpenVerifiedTarget $target $leafName)) {
+    if ($tFile) { try { $tFile.Dispose() } catch {} } elseif ($ht -and !$ht.IsInvalid) { try { $ht.Dispose() } catch {} }
+    [GC]::KeepAlive($locks)
+    exit 2
+  }
   $inputStream = [Console]::OpenStandardInput()
   $outputStream = [Console]::OpenStandardOutput()
   $outputStream.WriteByte(2)
   $outputStream.Flush()
   if ($inputStream.ReadByte() -ne 1 -or $inputStream.ReadByte() -ne -1) { throw 'abort' }
-  foreach ($l in $locks) { CheckDir $l }
-  $pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
-  if ($pubLock.IsInvalid) { throw 'publock' }
-  CheckDir $pubLock
-  $locks[-1].Dispose()
+  HandoffDirLock
   if (!(MarkDelete $ht)) { throw 'delete' }
   $tFile.Dispose()
   [GC]::KeepAlive($pubLock)
@@ -361,8 +352,7 @@ const DELETE_BODY = String.raw`  $leafName = $parts[-1]
 const DELETE_CLEANUP = String.raw`  if ($tFile) { try { $tFile.Dispose() } catch {} } elseif ($ht -and !$ht.IsInvalid) { try { $ht.Dispose() } catch {} }`;
 
 const RMDIR_BODY = String.raw`  $leafName = $parts[-1]
-  $leafMatches = @([IO.Directory]::EnumerateFileSystemEntries($dir) | Where-Object { [IO.Path]::GetFileName($_) -ieq $leafName })
-  if ($leafMatches.Count -ne 1 -or ![string]::Equals([IO.Path]::GetFileName($leafMatches[0]),$leafName,[StringComparison]::Ordinal)) { [GC]::KeepAlive($locks); exit 2 }
+  if (!(HasExactName $dir $leafName)) { [GC]::KeepAlive($locks); exit 2 }
   $target = [IO.Path]::Combine($dir,$leafName)
   # GENERIC_READ | DELETE, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
   $hd = $api::CreateFileW($target,2147549184,1,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
@@ -372,11 +362,7 @@ const RMDIR_BODY = String.raw`  $leafName = $parts[-1]
   $expectedTargetGuid = if ($prevGuid.EndsWith('\',[StringComparison]::Ordinal)) { $prevGuid + $leafName } else { $prevGuid + '\' + $leafName }
   if (!$targetGuid -or ![string]::Equals($targetGuid,$expectedTargetGuid,[StringComparison]::Ordinal)) { $hd.Dispose(); [GC]::KeepAlive($locks); exit 2 }
   if (@([IO.Directory]::EnumerateFileSystemEntries($target)).Count -gt 0) { $hd.Dispose(); [GC]::KeepAlive($locks); exit 2 }
-  foreach ($l in $locks) { CheckDir $l }
-  $pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
-  if ($pubLock.IsInvalid) { throw 'publock' }
-  CheckDir $pubLock
-  $locks[-1].Dispose()
+  HandoffDirLock
   if (!(MarkDelete $hd)) {
     if (@([IO.Directory]::EnumerateFileSystemEntries($target)).Count -gt 0) {
       $hd.Dispose()
@@ -393,10 +379,35 @@ const RMDIR_BODY = String.raw`  $leafName = $parts[-1]
 
 const RMDIR_CLEANUP = String.raw`  if ($hd -and !$hd.IsInvalid) { try { $hd.Dispose() } catch {} }`;
 
-export const script = buildWindowsScript(true, PUBLISH_BODY, STAGE_CLEANUP);
-export const replaceScript = buildWindowsScript(false, REPLACE_BODY, STAGE_CLEANUP);
-export const deleteScript = buildWindowsScript(false, DELETE_BODY, DELETE_CLEANUP);
-export const rmdirScript = buildWindowsScript(false, RMDIR_BODY, RMDIR_CLEANUP);
+export const script = buildWindowsScript({
+  createDirs: true,
+  stage: true,
+  rename: true,
+  body: PUBLISH_BODY,
+  catchCleanup: STAGE_CLEANUP,
+});
+export const replaceScript = buildWindowsScript({
+  createDirs: false,
+  exactName: true,
+  stage: true,
+  verifyTarget: true,
+  rename: true,
+  body: REPLACE_BODY,
+  catchCleanup: STAGE_CLEANUP,
+});
+export const deleteScript = buildWindowsScript({
+  createDirs: false,
+  exactName: true,
+  verifyTarget: true,
+  body: DELETE_BODY,
+  catchCleanup: DELETE_CLEANUP,
+});
+export const rmdirScript = buildWindowsScript({
+  createDirs: false,
+  exactName: true,
+  body: RMDIR_BODY,
+  catchCleanup: RMDIR_CLEANUP,
+});
 
 function spawnPowerShell(psScript: string, env: Record<string, string>, stdio: string[]) {
   const { SystemRoot, SYSTEMROOT } = require("process").env;
@@ -410,126 +421,13 @@ function spawnPowerShell(psScript: string, env: Record<string, string>, stdio: s
     });
 }
 
-async function runWindowsCommit(
-  child: Child,
-  prepare: () => Promise<void>,
-  stream?: { size: number; hash: string; transfer: Transfer },
-): Promise<boolean> {
-  // Wait for the exclusive stage (when streaming) before sending bytes and for
-  // locked verification (ack 2) before journaling. A pipe write callback only
-  // confirms acceptance by Node.
-  const casMiss = Symbol("casMiss");
-  let ready!: () => void, verified!: () => void;
-  const opened = new Promise<void>(resolve => { ready = resolve; });
-  const checked = new Promise<void>(resolve => { verified = resolve; });
-  let failed = false, acked = false, badAck = false, clientError = false, committed = false;
-  let exitCode: unknown = null;
-  const isCasMiss = () => !committed && !acked && !badAck && !clientError && exitCode === 2;
-  const closed = new Promise<boolean>(resolve => {
-    const fail = () => {
-      failed = true;
-      resolve(false);
-    };
-    child.once("error", () => {
-      clientError = true;
-      fail();
-    });
-    child.once("close", code => {
-      exitCode = code;
-      if (!committed || code !== 0 || failed) fail();
-      else resolve(true);
-    });
-    child.stdin.on("error", () => {
-      failed = true;
-    });
-    child.stdout.on("error", () => {
-      clientError = true;
-      fail();
-    });
-    const expectedAcks = stream ? [1, 2] : [2];
-    let ackIndex = 0;
-    child.stdout.on("data", bytes => {
-      for (const byte of bytes) {
-        if (ackIndex >= expectedAcks.length || byte !== expectedAcks[ackIndex]) {
-          badAck = true;
-          return fail();
-        }
-        if (expectedAcks[ackIndex++] === 1) ready();
-        else {
-          acked = true;
-          verified();
-        }
-      }
-    });
-  });
-  const wait = async (step: Promise<void>) => {
-    await Promise.race([step, closed]);
-    if (failed) {
-      if (isCasMiss()) throw casMiss;
-      throw new Error();
-    }
-  };
-  try {
-    if (stream) {
-      const { size, hash, transfer } = stream;
-      await wait(opened);
-      const digest = sha256.create();
-      let total = 0;
-      await transfer(async chunk => {
-        if (failed) {
-          if (isCasMiss()) throw casMiss;
-          throw new Error();
-        }
-        const bytes = new Uint8Array(chunk);
-        total += bytes.length;
-        if (total > size) {
-          clientError = true;
-          throw new Error();
-        }
-        digest.update(bytes);
-        await new Promise<void>((resolve, reject) =>
-          child.stdin.write(bytes, error => {
-            if (error) {
-              clientError = true;
-              reject(error);
-            } else resolve();
-          }));
-      });
-      if (total !== size || bytesToHex(digest.digest()) !== hash.toLowerCase()) {
-        clientError = true;
-        throw new Error();
-      }
-    }
-    await wait(checked);
-    try {
-      await prepare();
-    } catch (error) {
-      clientError = true;
-      throw error;
-    }
-    if (failed) {
-      if (isCasMiss()) throw casMiss;
-      throw new Error();
-    }
-  } catch (error) {
-    child.stdin.end();
-    await closed;
-    if (error === casMiss) return false;
-    throw error;
-  }
-  committed = true;
-  child.stdin.end(Uint8Array.of(1));
-  if (!await closed) throw new Error();
-  return true;
-}
-
 export function sendWindowsCas(child: Child, size: number, hash: string, transfer: Transfer,
   prepare: () => Promise<void>): Promise<boolean> {
-  return runWindowsCommit(child, prepare, { size, hash, transfer });
+  return runVerifiedChild(child, prepare, { stream: { size, hash, transfer }, casMissExitCode: 2 });
 }
 
 export function runWindowsDelete(child: Child, prepare: () => Promise<void> = async () => {}): Promise<boolean> {
-  return runWindowsCommit(child, prepare);
+  return runVerifiedChild(child, prepare, { casMissExitCode: 2 });
 }
 
 export function runWindowsRmdir(child: Pick<Child, "once">): Promise<boolean> {

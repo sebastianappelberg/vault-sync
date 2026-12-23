@@ -15,64 +15,135 @@ export interface Child {
 }
 export type Transfer = (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>;
 
-export async function sendVerified(child: Child, size: number, hash: string, transfer: Transfer,
-  prepare: () => Promise<void>, header?: Uint8Array) {
-  // Wait for the exclusive stage before downloading and for flushed readback
-  // before journaling. A pipe write callback only confirms acceptance by Node.
+export interface VerifiedStream {
+  size: number;
+  hash: string;
+  transfer: Transfer;
+}
+
+export interface ChildCommitOptions {
+  header?: Uint8Array;
+  stream?: VerifiedStream;
+  casMissExitCode?: number;
+}
+
+export async function runVerifiedChild(
+  child: Child,
+  prepare: () => Promise<void>,
+  options: ChildCommitOptions = {},
+): Promise<boolean> {
+  // Wait for the exclusive stage (when streaming) before sending bytes and for
+  // flushed readback / locked verification (ack 2) before journaling. A pipe
+  // write callback only confirms acceptance by Node.
+  const { header, stream, casMissExitCode } = options;
+  const protocolFailed = Symbol("protocolFailed");
   let ready!: () => void, verified!: () => void;
   const opened = new Promise<void>(resolve => { ready = resolve; });
   const checked = new Promise<void>(resolve => { verified = resolve; });
-  let failed = false, committed = false;
+  let failed = false, acked = false, badAck = false, clientError = false, committed = false;
+  let exitCode: unknown = null;
+  const isCasMiss = () =>
+    casMissExitCode !== undefined && !committed && !acked && !badAck && !clientError && exitCode === casMissExitCode;
   const closed = new Promise<boolean>(resolve => {
     const fail = () => {
       failed = true;
       resolve(false);
     };
-    child.once("error", fail);
+    child.once("error", () => {
+      clientError = true;
+      fail();
+    });
     child.once("close", code => {
-      if (!committed || code !== 0) fail();
+      exitCode = code;
+      if (!committed || code !== 0 || failed) fail();
       else resolve(true);
     });
-    child.stdin.on("error", fail);
-    child.stdout.on("error", fail);
-    let next = 1;
+    child.stdin.on("error", () => {
+      failed = true;
+      if (casMissExitCode === undefined) resolve(false);
+    });
+    child.stdout.on("error", () => {
+      clientError = true;
+      fail();
+    });
+    const expectedAcks = stream ? [1, 2] : [2];
+    let ackIndex = 0;
     child.stdout.on("data", bytes => {
       for (const byte of bytes) {
-        if (byte !== next || next > 2) return fail();
-        if (next++ === 1) ready();
-        else verified();
+        if (ackIndex >= expectedAcks.length || byte !== expectedAcks[ackIndex]) {
+          badAck = true;
+          return fail();
+        }
+        if (expectedAcks[ackIndex++] === 1) ready();
+        else {
+          acked = true;
+          verified();
+        }
       }
     });
   });
+  const checkFailed = () => {
+    if (failed) throw protocolFailed;
+  };
   const wait = async (step: Promise<void>) => {
     await Promise.race([step, closed]);
-    if (failed) throw new Error();
+    checkFailed();
   };
-  const digest = sha256.create();
-  let total = 0;
+  const writeChunk = (bytes: Uint8Array) =>
+    new Promise<void>((resolve, reject) =>
+      child.stdin.write(bytes, error => {
+        if (error) {
+          clientError = true;
+          reject(error);
+        } else resolve();
+      }));
   try {
-    if (header) await wait(new Promise<void>((resolve, reject) =>
-      child.stdin.write(header, error => error ? reject(error) : resolve())));
-    await wait(opened);
-    await transfer(async chunk => {
-      if (failed) throw new Error();
-      const bytes = new Uint8Array(chunk);
-      total += bytes.length;
-      if (total > size) throw new Error();
-      digest.update(bytes);
-      await new Promise<void>((resolve, reject) =>
-        child.stdin.write(bytes, error => error ? reject(error) : resolve()));
-    });
-    if (total !== size || bytesToHex(digest.digest()) !== hash) throw new Error();
+    if (header) await wait(writeChunk(header));
+    if (stream) {
+      const { size, hash, transfer } = stream;
+      await wait(opened);
+      const digest = sha256.create();
+      let total = 0;
+      await transfer(async chunk => {
+        checkFailed();
+        const bytes = new Uint8Array(chunk);
+        total += bytes.length;
+        if (total > size) {
+          clientError = true;
+          throw new Error();
+        }
+        digest.update(bytes);
+        await writeChunk(bytes);
+      });
+      if (total !== size || bytesToHex(digest.digest()) !== hash.toLowerCase()) {
+        clientError = true;
+        throw new Error();
+      }
+    }
     await wait(checked);
-    await prepare();
-    if (failed) throw new Error();
+    try {
+      await prepare();
+    } catch (error) {
+      clientError = true;
+      throw error;
+    }
+    checkFailed();
   } catch (error) {
     child.stdin.end();
     await closed;
+    if (error === protocolFailed) {
+      if (isCasMiss()) return false;
+      throw new Error();
+    }
     throw error;
   }
   committed = true;
   child.stdin.end(Uint8Array.of(1));
   if (!await closed) throw new Error();
+  return true;
+}
+
+export async function sendVerified(child: Child, size: number, hash: string, transfer: Transfer,
+  prepare: () => Promise<void>, header?: Uint8Array) {
+  await runVerifiedChild(child, prepare, { header, stream: { size, hash, transfer } });
 }

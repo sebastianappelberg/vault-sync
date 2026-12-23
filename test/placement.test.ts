@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { expect, test, vi } from "vitest";
 import { digest } from "../src/library/assets";
-import { sendVerified } from "../src/sync/publication";
+import { runVerifiedChild, sendVerified } from "../src/sync/publication";
 import {
   deleteScript,
   deleteWindows,
@@ -66,33 +66,57 @@ test("Windows script keeps directory locks share-read-only until rename handoff"
   expect(windowsScript).toContain(
     "$lock = $api::CreateFileW($dir,2147483648,1,[intptr]::Zero,3,0x02200000,[intptr]::Zero)",
   );
-  expect(windowsScript).toContain(
-    "$h = $api::CreateFileW($stage,3221291008,0,[intptr]::Zero,1,128,[intptr]::Zero)",
-  );
   const checkBody = windowsScript.match(/function CheckDir\(\$l\)\s*\{[\s\S]*?\n  \}/)?.[0] ?? "";
   expect(checkBody).toContain("$api::GetFileInformationByHandleEx($l,9,$tag,$tag.Length)");
   expect(checkBody).toContain("($attr -band 0x410) -ne 16");
-  const stageIdx = windowsScript.indexOf("$h = $api::CreateFileW($stage,");
-  const readyIdx = windowsScript.indexOf("$outputStream.WriteByte(1)");
-  const commitIdx = windowsScript.indexOf("$inputStream.ReadByte() -ne 1");
-  const pubLockLine = "$pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)";
-  const pubLockIdx = windowsScript.indexOf(pubLockLine);
-  const checkPubIdx = windowsScript.indexOf("CheckDir $pubLock");
-  const disposeLockIdx = windowsScript.indexOf("$locks[-1].Dispose()");
-  const renameIdx = windowsScript.indexOf("$api::SetFileInformationByHandle($h,3,$info,$info.Length)");
-  const fileDisposeIdx = windowsScript.indexOf("$file.Dispose()");
-  const keepAlivePubIdx = windowsScript.indexOf("[GC]::KeepAlive($pubLock)");
-  expect(stageIdx).toBeGreaterThan(-1);
-  expect(readyIdx).toBeGreaterThan(stageIdx);
-  expect(commitIdx).toBeGreaterThan(readyIdx);
-  expect(windowsScript.slice(0, commitIdx)).not.toMatch(/CreateFileW\([^,]+,[^,]+,3,/);
-  expect(windowsScript.slice(stageIdx, readyIdx)).toContain("foreach ($l in $locks) { CheckDir $l }");
-  expect(windowsScript.slice(commitIdx, pubLockIdx)).toContain("foreach ($l in $locks) { CheckDir $l }");
-  expect(pubLockIdx).toBeGreaterThan(commitIdx);
+
+  const stageHelper = windowsScript.match(/function WriteVerifiedStage\s*\{[\s\S]*?\n  \}/)?.[0] ?? "";
+  expect(stageHelper).toContain(
+    "$script:h = $api::CreateFileW($stage,3221291008,0,[intptr]::Zero,1,128,[intptr]::Zero)",
+  );
+  const stageCreateIdx = stageHelper.indexOf("$script:h = $api::CreateFileW($stage,");
+  const stageReadyIdx = stageHelper.indexOf("$script:outputStream.WriteByte(1)");
+  expect(stageCreateIdx).toBeGreaterThan(-1);
+  expect(stageReadyIdx).toBeGreaterThan(stageCreateIdx);
+  expect(stageHelper.slice(stageCreateIdx, stageReadyIdx)).toContain("foreach ($l in $locks) { CheckDir $l }");
+
+  const handoffHelper = windowsScript.match(/function HandoffDirLock\s*\{[\s\S]*?\n  \}/)?.[0] ?? "";
+  const checkBeforePubIdx = handoffHelper.indexOf("foreach ($l in $locks) { CheckDir $l }");
+  const pubLockLine = "$script:pubLock = $api::CreateFileW($dir,2147483648,3,[intptr]::Zero,3,0x02200000,[intptr]::Zero)";
+  const pubLockIdx = handoffHelper.indexOf(pubLockLine);
+  const checkPubIdx = handoffHelper.indexOf("CheckDir $script:pubLock");
+  const disposeLockIdx = handoffHelper.indexOf("$locks[-1].Dispose()");
+  expect(checkBeforePubIdx).toBeGreaterThan(-1);
+  expect(pubLockIdx).toBeGreaterThan(checkBeforePubIdx);
   expect(checkPubIdx).toBeGreaterThan(pubLockIdx);
   expect(disposeLockIdx).toBeGreaterThan(checkPubIdx);
-  expect(renameIdx).toBeGreaterThan(disposeLockIdx);
-  expect(fileDisposeIdx).toBeGreaterThan(renameIdx);
+
+  const renameHelper = windowsScript.match(/function RenameHandle\(\$targetHandle, \$destPath\)\s*\{[\s\S]*?\n  \}/)?.[0] ?? "";
+  expect(renameHelper).toContain("$api::SetFileInformationByHandle($targetHandle,3,$info,$info.Length)");
+
+  // Share mode 3 (read+write) must appear only once, inside HandoffDirLock.
+  const share3Matches = [...windowsScript.matchAll(/CreateFileW\([^,]+,[^,]+,3,/g)];
+  expect(share3Matches).toHaveLength(1);
+  expect(handoffHelper).toMatch(/CreateFileW\([^,]+,[^,]+,3,/);
+
+  const bodyStart = windowsScript.indexOf("\n  WriteVerifiedStage");
+  const body = windowsScript.slice(bodyStart);
+  const callStageIdx = body.indexOf("WriteVerifiedStage");
+  const ack2Idx = body.indexOf("$outputStream.WriteByte(2)");
+  const commitIdx = body.indexOf("$inputStream.ReadByte() -ne 1");
+  const callHandoffIdx = body.indexOf("HandoffDirLock");
+  const renameIdx = body.indexOf("RenameHandle $h $target");
+  const boundaryIdx = body.indexOf("$cleanupStage = $false");
+  const fileDisposeIdx = body.indexOf("$file.Dispose()");
+  const keepAlivePubIdx = body.indexOf("[GC]::KeepAlive($pubLock)");
+  expect(bodyStart).toBeGreaterThan(-1);
+  expect(callStageIdx).toBeGreaterThan(-1);
+  expect(ack2Idx).toBeGreaterThan(callStageIdx);
+  expect(commitIdx).toBeGreaterThan(ack2Idx);
+  expect(callHandoffIdx).toBeGreaterThan(commitIdx);
+  expect(renameIdx).toBeGreaterThan(callHandoffIdx);
+  expect(boundaryIdx).toBeGreaterThan(renameIdx);
+  expect(fileDisposeIdx).toBeGreaterThan(boundaryIdx);
   expect(keepAlivePubIdx).toBeGreaterThan(fileDisposeIdx);
 });
 
@@ -137,7 +161,7 @@ test("Windows script binds required kernel32 entrypoints and enforces handle-lev
   }
 
   const rootGateStart = windowsScript.indexOf("if ($i -eq 0) {");
-  const stageStart = windowsScript.indexOf("$stage = [IO.Path]::Combine");
+  const stageStart = windowsScript.indexOf("\n  WriteVerifiedStage");
   expect(rootGateStart).toBeGreaterThan(windowsScript.indexOf("CheckDir $lock"));
   expect(stageStart).toBeGreaterThan(rootGateStart);
   const rootGate = windowsScript.slice(rootGateStart, stageStart);
@@ -488,13 +512,13 @@ test.skipIf(process.platform === "win32")("read-only creation leaves the produce
 
 test("Windows scripts enforce handle-based cleanup, F2 gate, no dir creation, and two-step quarantine", () => {
   // publishWindows script cleans up stage via handle in catch only before rename succeeds.
-  expect(windowsScript).toContain("$cleanupStage = $true");
+  expect(windowsScript).toContain("$script:cleanupStage = $true");
   expect(windowsScript).toContain("$cleanupStage = $false");
   const pubCatch = windowsScript.slice(windowsScript.lastIndexOf("\n} catch {"));
   expect(pubCatch).toContain("MarkDelete $h");
   expect(pubCatch).toContain("$cleanupStage");
   expect(windowsScript.lastIndexOf("$cleanupStage = $false")).toBeGreaterThan(
-    windowsScript.indexOf("$api::SetFileInformationByHandle($h,3,$info,$info.Length)"),
+    windowsScript.indexOf("RenameHandle $h $target"),
   );
 
   for (const [label, ps] of [
@@ -512,9 +536,13 @@ test("Windows scripts enforce handle-based cleanup, F2 gate, no dir creation, an
     expect(ps, label).toContain("FileDispositionInfoEx");
     expect(ps, label).toContain("SetFileInformationByHandle($targetHandle,21,$ex,4)");
     expect(ps, label).toContain("SetFileInformationByHandle($targetHandle,4,$basic,1)");
-    expect(ps, label).toContain("CheckDir $pubLock");
+    expect(ps, label).toContain("function HandoffDirLock");
+    expect(ps, label).toContain("CheckDir $script:pubLock");
     expect(ps, label).toContain("[GC]::KeepAlive($pubLock)");
     expect(ps, label).toContain("[GC]::KeepAlive($locks)");
+    const handoffHelper = ps.match(/function HandoffDirLock\s*\{[\s\S]*?\n  \}/)?.[0] ?? "";
+    expect([...ps.matchAll(/CreateFileW\([^,]+,[^,]+,3,/g)], label).toHaveLength(1);
+    expect(handoffHelper, label).toMatch(/CreateFileW\([^,]+,[^,]+,3,/);
   }
 
   for (const [label, ps] of [
@@ -522,47 +550,73 @@ test("Windows scripts enforce handle-based cleanup, F2 gate, no dir creation, an
     ["delete", deleteScript],
     ["rmdir", rmdirScript],
   ] as const) {
+    expect(ps, `${label} must include HasExactName helper`).toContain("function HasExactName");
     expect(ps, `${label} must not create missing directories`).not.toContain("$api::CreateDirectoryW");
     expect(ps, `${label} must verify directory FinalPath spelling`).toContain("FinalPath $lock 1");
     expect(ps, `${label} must reject non-exact case`).toContain("[StringComparison]::Ordinal");
   }
 
-  // replaceScript: dwShareMode = 1 for all locks/H_T until post-commit $pubLock (dwShareMode = 3),
+  // Only include helpers each script actually uses.
+  expect(deleteScript).not.toContain("function WriteVerifiedStage");
+  expect(deleteScript).not.toContain("function RenameHandle");
+  expect(rmdirScript).not.toContain("function WriteVerifiedStage");
+  expect(rmdirScript).not.toContain("function RenameHandle");
+  expect(rmdirScript).not.toContain("function OpenVerifiedTarget");
+
+  for (const [label, ps] of [
+    ["replace", replaceScript],
+    ["delete", deleteScript],
+  ] as const) {
+    const openHelper = ps.match(/function OpenVerifiedTarget\(\$targetPath, \$leafName\)\s*\{[\s\S]*?\n  \}/)?.[0] ?? "";
+    expect(openHelper, label).toContain("HasExactName $dir $leafName");
+    expect(openHelper, label).toContain("2147549184,1,[intptr]::Zero,3,0x00200000");
+    expect(openHelper, label).toContain("0x411");
+    expect(openHelper, label).toContain("GetFileInformationByHandleEx($script:ht,1,$std,$std.Length)");
+    expect(openHelper, label).toContain("FORGE_EXPECTED_SIZE");
+    expect(openHelper, label).toContain("FORGE_EXPECTED_HASH");
+    expect(openHelper, label).toContain("FinalPath $script:ht 1");
+  }
+
+  // replaceScript: dwShareMode = 1 for all locks/H_T until post-commit HandoffDirLock (dwShareMode = 3),
   // verifies 0x411 + FileStandardInfo + FinalPath + expected SHA-256, and flips $cleanupStage after Step 1.
-  const repCommit = replaceScript.indexOf("$inputStream.ReadByte() -ne 1");
-  const repPubLock = replaceScript.indexOf("$pubLock = $api::CreateFileW($dir,2147483648,3,");
-  const repStep1 = replaceScript.indexOf("RenameHandle $ht $quarantine");
-  const repBoundary = replaceScript.lastIndexOf("$cleanupStage = $false");
-  const repStep2 = replaceScript.indexOf("RenameHandle $h $target");
-  const repStep3 = replaceScript.indexOf("MarkDelete $ht");
-  expect(repCommit).toBeGreaterThan(-1);
-  expect(replaceScript.slice(0, repCommit)).not.toMatch(/CreateFileW\([^,]+,[^,]+,3,/);
-  expect(replaceScript).toContain("2147549184,1,[intptr]::Zero,3,0x00200000");
-  expect(replaceScript).toContain("0x411");
-  expect(replaceScript).toContain("GetFileInformationByHandleEx($ht,1,$std,$std.Length)");
-  expect(replaceScript).toContain("FORGE_EXPECTED_SIZE");
-  expect(replaceScript).toContain("FORGE_EXPECTED_HASH");
-  expect(replaceScript).toContain("FinalPath $ht 1");
-  expect(replaceScript).toContain("'.forge-vault-sync-old-'+[guid]::NewGuid().ToString()+'.part'");
-  expect(repPubLock).toBeGreaterThan(repCommit);
-  expect(repStep1).toBeGreaterThan(repPubLock);
+  const repBody = replaceScript.slice(replaceScript.indexOf("\n  function CleanupAndExit"));
+  const repHasExact = repBody.indexOf("HasExactName $dir $leafName");
+  const repStage = repBody.indexOf("WriteVerifiedStage");
+  const repOpenTarget = repBody.indexOf("OpenVerifiedTarget $target $leafName");
+  const repAck2 = repBody.indexOf("$outputStream.WriteByte(2)");
+  const repCommit = repBody.indexOf("$inputStream.ReadByte() -ne 1");
+  const repHandoff = repBody.indexOf("HandoffDirLock");
+  const repStep1 = repBody.indexOf("RenameHandle $ht $quarantine");
+  const repBoundary = repBody.indexOf("$cleanupStage = $false");
+  const repStep2 = repBody.indexOf("RenameHandle $h $target");
+  const repStep3 = repBody.indexOf("MarkDelete $ht");
+  expect(repHasExact).toBeGreaterThan(-1);
+  expect(repStage).toBeGreaterThan(repHasExact);
+  expect(repOpenTarget).toBeGreaterThan(repStage);
+  expect(repAck2).toBeGreaterThan(repOpenTarget);
+  expect(repCommit).toBeGreaterThan(repAck2);
+  expect(repHandoff).toBeGreaterThan(repCommit);
+  expect(repStep1).toBeGreaterThan(repHandoff);
   expect(repBoundary).toBeGreaterThan(repStep1);
   expect(repStep2).toBeGreaterThan(repBoundary);
   expect(repStep3).toBeGreaterThan(repStep2);
+  expect(replaceScript).toContain("'.forge-vault-sync-old-'+[guid]::NewGuid().ToString()+'.part'");
   const repCatch = replaceScript.slice(replaceScript.lastIndexOf("\n} catch {"));
   expect(repCatch).toContain("MarkDelete $h");
   expect(repCatch).not.toContain("MarkDelete $ht");
 
-  // deleteScript: handshake ack 2 before post-commit $pubLock (dwShareMode = 3) and MarkDelete $ht.
-  const delCommit = deleteScript.indexOf("$inputStream.ReadByte() -ne 1");
-  const delPubLock = deleteScript.indexOf("$pubLock = $api::CreateFileW($dir,2147483648,3,");
-  expect(delCommit).toBeGreaterThan(-1);
-  expect(deleteScript.slice(0, delCommit)).not.toMatch(/CreateFileW\([^,]+,[^,]+,3,/);
-  expect(deleteScript).toContain("0x411");
-  expect(deleteScript).toContain("FORGE_EXPECTED_SIZE");
-  expect(deleteScript).toContain("FORGE_EXPECTED_HASH");
-  expect(deleteScript).toContain("MarkDelete $ht");
-  expect(delPubLock).toBeGreaterThan(delCommit);
+  // deleteScript: handshake ack 2 before post-commit HandoffDirLock (dwShareMode = 3) and MarkDelete $ht.
+  const delBody = deleteScript.slice(deleteScript.indexOf("\n  $leafName = $parts[-1]"));
+  const delOpenTarget = delBody.indexOf("OpenVerifiedTarget $target $leafName");
+  const delAck2 = delBody.indexOf("$outputStream.WriteByte(2)");
+  const delCommit = delBody.indexOf("$inputStream.ReadByte() -ne 1");
+  const delHandoff = delBody.indexOf("HandoffDirLock");
+  const delMark = delBody.indexOf("MarkDelete $ht");
+  expect(delOpenTarget).toBeGreaterThan(-1);
+  expect(delAck2).toBeGreaterThan(delOpenTarget);
+  expect(delCommit).toBeGreaterThan(delAck2);
+  expect(delHandoff).toBeGreaterThan(delCommit);
+  expect(delMark).toBeGreaterThan(delHandoff);
 
   // rmdirScript: opens with BACKUP_SEMANTICS | OPEN_REPARSE_POINT, verifies IsDir & FinalPath & emptiness, uses MarkDelete $hd.
   expect(rmdirScript).toContain("2147549184,1,[intptr]::Zero,3,0x02200000");
@@ -570,6 +624,56 @@ test("Windows scripts enforce handle-based cleanup, F2 gate, no dir creation, an
   expect(rmdirScript).toContain("FinalPath $hd 1");
   expect(rmdirScript).toContain("EnumerateFileSystemEntries($target)");
   expect(rmdirScript).toContain("MarkDelete $hd");
+});
+
+test("Windows scripts keep balanced syntax and safe PowerShell 5.1 helper scoping", () => {
+  const countDelimiters = (source: string) => {
+    let braces = 0, parens = 0, inSingleQuote = false, inComment = false;
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i]!;
+      if (inComment) {
+        if (ch === "\n") inComment = false;
+        continue;
+      }
+      if (inSingleQuote) {
+        if (ch === "'") {
+          if (source[i + 1] === "'") i++;
+          else inSingleQuote = false;
+        }
+        continue;
+      }
+      if (ch === "#") { inComment = true; continue; }
+      if (ch === "'") { inSingleQuote = true; continue; }
+      if (ch === "{") braces++;
+      else if (ch === "}") { braces--; expect(braces).toBeGreaterThanOrEqual(0); }
+      else if (ch === "(") parens++;
+      else if (ch === ")") { parens--; expect(parens).toBeGreaterThanOrEqual(0); }
+    }
+    expect(inSingleQuote).toBe(false);
+    expect(braces).toBe(0);
+    expect(parens).toBe(0);
+  };
+
+  const trackedVars = ["h", "file", "cleanupStage", "ht", "tFile", "pubLock", "inputStream", "outputStream"];
+  for (const [label, ps] of [
+    ["publish", windowsScript],
+    ["replace", replaceScript],
+    ["delete", deleteScript],
+    ["rmdir", rmdirScript],
+  ] as const) {
+    countDelimiters(ps);
+    const hasExact = ps.match(/function HasExactName\([^)]*\)\s*\{[\s\S]*?\n  \}/)?.[0];
+    if (hasExact) expect(hasExact, `${label} HasExactName must not shadow $Matches`).not.toMatch(/\$matches\b/i);
+    for (const helperName of ["WriteVerifiedStage", "OpenVerifiedTarget", "HandoffDirLock"]) {
+      const helper = ps.match(new RegExp(`function ${helperName}\\b[\\s\\S]*?\\n  \\}`))?.[0];
+      if (!helper) continue;
+      for (const name of trackedVars) {
+        expect(helper, `${label} ${helperName} must use $script:${name} for assignment`).not.toMatch(
+          new RegExp(`(^|[^:\\w])\\$${name}\\s*=`),
+        );
+      }
+    }
+  }
 });
 
 test.each([
@@ -694,6 +798,167 @@ test.each([
   else events.emit("close", code);
   if (expected === "reject") await expect(run).rejects.toThrow();
   else expect(await run).toBe(expected);
+});
+
+test("sendVerified writes header before ack 1 and payload, and rejects header write failure", async () => {
+  const header = new TextEncoder().encode("hdr\n");
+  for (const failHeader of [false, true]) {
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const output: number[] = [];
+    const end = vi.fn((_commit?: Uint8Array) => events.emit("close", 0));
+    const child = Object.assign(events, {
+      stdout,
+      stdin: Object.assign(new EventEmitter(), {
+        write(bytes: Uint8Array, callback: (error?: Error) => void) {
+          if (failHeader && output.length === 0) return callback(new Error("header failed"));
+          output.push(...bytes);
+          callback();
+          if (output.length === header.length) stdout.emit("data", Uint8Array.of(1));
+          else if (output.length === header.length + data.length) stdout.emit("data", Uint8Array.of(2));
+        },
+        end,
+      }),
+    });
+    const transfer = vi.fn(async (append: (chunk: ArrayBuffer) => Promise<void>) => {
+      await append(data.slice().buffer);
+    });
+    const prepare = vi.fn(async () => {});
+    const run = sendVerified(child, data.length, hash, transfer, prepare, header);
+    if (failHeader) {
+      await expect(run).rejects.toThrow("header failed");
+      expect(transfer).not.toHaveBeenCalled();
+      expect(prepare).not.toHaveBeenCalled();
+      expect(end).toHaveBeenCalledWith();
+    } else {
+      await run;
+      expect(output).toEqual([...header, ...data]);
+      expect(transfer).toHaveBeenCalledTimes(1);
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(end).toHaveBeenCalledWith(Uint8Array.of(1));
+    }
+  }
+});
+
+test("sendVerified rejects exit code 2 instead of treating it as a CAS miss", async () => {
+  const events = new EventEmitter();
+  const stdout = new EventEmitter();
+  const end = vi.fn(() => events.emit("close", 2));
+  const child = Object.assign(events, {
+    stdout,
+    stdin: Object.assign(new EventEmitter(), { write: vi.fn(), end }),
+  });
+  const run = sendVerified(child, data.length, hash, async () => {}, async () => {});
+  events.emit("close", 2);
+  await expect(run).rejects.toThrow();
+  expect(end).toHaveBeenCalledWith();
+});
+
+test("sendWindowsCas compares SHA-256 hex case-insensitively", async () => {
+  const runCase = async (expectedHash: string) => {
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const output: number[] = [];
+    const end = vi.fn(() => events.emit("close", 0));
+    const child = Object.assign(events, {
+      stdout,
+      stdin: Object.assign(new EventEmitter(), {
+        write(bytes: Uint8Array, callback: (error?: Error) => void) {
+          output.push(...bytes);
+          callback();
+          if (output.length === data.length) stdout.emit("data", Uint8Array.of(2));
+        },
+        end,
+      }),
+    });
+    const promise = sendWindowsCas(child, data.length, expectedHash, async append => {
+      await append(data.slice().buffer);
+    }, async () => {});
+    stdout.emit("data", Uint8Array.of(1));
+    return promise;
+  };
+  expect(await runCase(hash.toUpperCase())).toBe(true);
+  await expect(runCase("0".repeat(64).toUpperCase())).rejects.toThrow();
+});
+
+test.each(["stdin", "stdout"] as const)(
+  "sendWindowsCas handles %s error followed by close(2)",
+  async stream => {
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const stdin = new EventEmitter();
+    const end = vi.fn();
+    const child = Object.assign(events, {
+      stdout,
+      stdin: Object.assign(stdin, { write: vi.fn(), end }),
+    });
+    const prepare = vi.fn(async () => {});
+    const run = sendWindowsCas(child, data.length, hash, async () => {}, prepare);
+    (stream === "stdin" ? stdin : stdout).emit("error", new Error("pipe"));
+    events.emit("close", 2);
+    if (stream === "stdin") expect(await run).toBe(false);
+    else await expect(run).rejects.toThrow();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(end).toHaveBeenCalledWith();
+  },
+);
+
+test("runVerifiedChild supports empty stream and rejects overflow or extra ack bytes", async () => {
+  const emptyHash = digest(new Uint8Array(0));
+  {
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const end = vi.fn(() => events.emit("close", 0));
+    const child = Object.assign(events, {
+      stdout,
+      stdin: Object.assign(new EventEmitter(), { write: vi.fn(), end }),
+    });
+    const prepare = vi.fn(async () => {});
+    const run = runVerifiedChild(child, prepare, {
+      stream: { size: 0, hash: emptyHash, transfer: async () => {} },
+      casMissExitCode: 2,
+    });
+    stdout.emit("data", Uint8Array.of(1, 2));
+    expect(await run).toBe(true);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(end).toHaveBeenCalledWith(Uint8Array.of(1));
+  }
+  {
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const end = vi.fn(() => events.emit("close", 0));
+    const child = Object.assign(events, {
+      stdout,
+      stdin: Object.assign(new EventEmitter(), { write: vi.fn(), end }),
+    });
+    const prepare = vi.fn(async () => {});
+    const run = runVerifiedChild(child, prepare, {
+      stream: { size: 2, hash: emptyHash, transfer: async append => { await append(new Uint8Array(3).buffer); } },
+      casMissExitCode: 2,
+    });
+    stdout.emit("data", Uint8Array.of(1));
+    await expect(run).rejects.toThrow();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(end).toHaveBeenCalledWith();
+  }
+  {
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const end = vi.fn(() => events.emit("close", 2));
+    const child = Object.assign(events, {
+      stdout,
+      stdin: Object.assign(new EventEmitter(), { write: vi.fn(), end }),
+    });
+    const prepare = vi.fn(async () => {});
+    const run = runVerifiedChild(child, prepare, {
+      stream: { size: 0, hash: emptyHash, transfer: async () => {} },
+      casMissExitCode: 2,
+    });
+    stdout.emit("data", Uint8Array.of(1, 2, 0));
+    await expect(run).rejects.toThrow();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(end).toHaveBeenCalledWith();
+  }
 });
 
 test.skipIf(process.platform !== "win32")("native NTFS locked-handle replace, delete and removeEmptyFolder", async () => {
