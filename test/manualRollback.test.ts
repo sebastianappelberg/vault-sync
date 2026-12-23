@@ -304,7 +304,7 @@ test("F3 a placed conflict download cannot resurrect its deleted GitHub copy", a
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test("F1 durableWrites is false on win32, manual and Android and retains rollback protection", async () => {
+test("F1 durableWrites is false on manual and Android, and an unflushed vault retains rollback protection", async () => {
   const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-durable-"));
   try {
     const { s, index } = await libraryServer(), a = await libraryDevice(s);
@@ -313,12 +313,13 @@ test("F1 durableWrites is false on win32, manual and Android and retains rollbac
     expect(a.vault.durableWrites).toBe(false);
 
     const d = await desktop(s, root, "win32");
-    expect(d.vault.durableWrites).toBe(false);
+    expect(d.vault.durableWrites).toBe(true);
     expect(new Notes(d.host as unknown as Vault, fs, "linux").durableWrites).toBe(true);
     expect(new Notes(d.host as unknown as Vault, fs, "darwin").durableWrites).toBe(true);
     expect(new Notes(d.host as unknown as Vault, fs, "manual").durableWrites).toBe(false);
 
-    // Simulate win32 automatic note and book placement without requiring PowerShell.
+    // Simulate automatic note and book placement that cannot confirm a flush.
+    Object.defineProperty(d.vault, "durableWrites", { value: false });
     d.vault.atomicCreate = (path, content) => path === "README.md" && content.length > 0;
     d.vault.replace = async (path, expected, next) => {
       if (expected || !next) return false;
@@ -353,14 +354,14 @@ test("F1 durableWrites is false on win32, manual and Android and retains rollbac
     expect(saved.effects).toContainEqual({ path: "README.md", current: await blobSha(bytes("initial")) });
     expect(saved.libraryProtected).toContainEqual(["Book.pdf", digest(bytes("verified"))]);
 
-    // Simulate losing the un-flushed Windows directory entry for Book.pdf after a power cut.
+    // Simulate losing the un-flushed directory entry for Book.pdf after a power cut.
     await fs.unlink(join(root, "Book.pdf"));
     const afterBookLoss = await run();
     expect(afterBookLoss.outcome.status).toBe("synced");
     expect(afterBookLoss.pending.join()).toContain("incomplete download");
     expect(index()["Book.pdf"].sha256).toBe(digest(bytes("verified")));
 
-    // Simulate losing the un-flushed Windows directory entry for README.md after a power cut.
+    // Simulate losing the un-flushed directory entry for README.md after a power cut.
     await fs.unlink(join(root, "README.md"));
     const afterNoteLoss = await run();
     expect(afterNoteLoss.outcome.status).toBe("approval");

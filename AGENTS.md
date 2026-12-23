@@ -38,7 +38,7 @@ Other programs altering the plugin's own `0700` folder `~/Library/Application Su
 
 These are how the platforms meet the five rules today. Don't weaken them.
 
-- **Windows (local NTFS):** mandatory handle locks for updates, deletions and folder removal.
+- **Windows (local NTFS):** mandatory handle locks for updates, deletions and folder removal. The folder is flushed (`FlushFileBuffers`) after every name change, and before a displaced original is removed.
 - **macOS:**
   - Root creation is descriptor-only (`fclonefileat` + `ftruncate(0)`), so a substituted stage is never published. An empty root note is instead created exclusively at its name, with no stage.
   - Nested creation uses `renameatx_np` with `RENAME_EXCL | RENAME_NOFOLLOW_ANY`, updates use `RENAME_SWAP | RENAME_NOFOLLOW_ANY`, and deletions use `RENAME_EXCL | RENAME_NOFOLLOW_ANY` into quarantine. All go through the pinned vault root.

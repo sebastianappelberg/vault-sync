@@ -47,6 +47,19 @@ const HANDOFF_DIR_LOCK_HELPER = String.raw`  function HandoffDirLock {
     $locks[-1].Dispose()
   }`;
 
+// Make a name change durable before reporting success. NTFS flushes a folder's
+// metadata through a handle with write access. A lock that denies writes to the
+// same folder must be released first.
+const FLUSH_DIR_HELPER = String.raw`  function FlushDir($path) {
+    # GENERIC_WRITE, share all, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    $flush = $api::CreateFileW($path,1073741824,7,[intptr]::Zero,3,0x02200000,[intptr]::Zero)
+    if ($flush.IsInvalid) { throw 'flushdir' }
+    try {
+      CheckDir $flush
+      if (!$api::FlushFileBuffers($flush)) { throw 'flushdir' }
+    } finally { $flush.Dispose() }
+  }`;
+
 const RENAME_HANDLE_HELPER = String.raw`  function RenameHandle($targetHandle, $destPath) {
     # FILE_RENAME_INFO, zero ReplaceIfExists and RootDirectory, absolute UTF-16 name.
     $destBytes = [Text.Encoding]::Unicode.GetBytes($destPath)
@@ -112,6 +125,7 @@ function buildWindowsScript(options: WindowsScriptOptions) {
   const helpers = [
     exactName ? HAS_EXACT_NAME_HELPER : "",
     HANDOFF_DIR_LOCK_HELPER,
+    FLUSH_DIR_HELPER,
     rename ? RENAME_HANDLE_HELPER : "",
     stage ? WRITE_VERIFIED_STAGE_HELPER : "",
     verifyTarget ? OPEN_VERIFIED_TARGET_HELPER : "",
@@ -172,6 +186,7 @@ try {
   $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
   Bind CreateDirectoryW ([bool]) @([string],[intptr])
   Bind CreateFileW $handle @([string],[uint32],[int],[intptr],[int],[int],[intptr])
+  Bind FlushFileBuffers ([bool]) @($handle)
   Bind GetDriveTypeW ([uint32]) @([string])
   Bind GetFileInformationByHandleEx ([bool]) @($handle,[int],[byte[]],[int])
   Bind GetFinalPathNameByHandleW ([uint32]) @($handle,[byte[]],[uint32],[uint32])
@@ -286,6 +301,14 @@ const PUBLISH_BODY = String.raw`  WriteVerifiedStage
   $target = [IO.Path]::Combine($dir,$parts[-1])
   if (!(RenameHandle $h $target)) { throw 'rename' }
   $cleanupStage = $false
+  FlushDir $dir
+  # Folders above may be new too. The open note below keeps them from being moved.
+  $up = $dir
+  for ($i = $locks.Length - 2; $i -ge 0; $i--) {
+    $locks[$i].Dispose()
+    $up = [IO.Path]::GetDirectoryName($up)
+    FlushDir $up
+  }
   $file.Dispose()
   [GC]::KeepAlive($pubLock)
   [GC]::KeepAlive($locks)
@@ -322,6 +345,8 @@ const REPLACE_BODY = String.raw`  function CleanupAndExit([int]$code) {
   $cleanupStage = $false
   # Step 2: Rename H_S to target leaf (ReplaceIfExists = 0).
   if (!(RenameHandle $h $target)) { throw 'step2' }
+  # Keep the displaced original until the new name is on disk.
+  FlushDir $dir
   # Step 3: Mark quarantined H_T delete-on-close via pinned handle.
   if (!(MarkDelete $ht)) { throw 'step3' }
   $tFile.Dispose()
@@ -345,6 +370,7 @@ const DELETE_BODY = String.raw`  $leafName = $parts[-1]
   HandoffDirLock
   if (!(MarkDelete $ht)) { throw 'delete' }
   $tFile.Dispose()
+  FlushDir $dir
   [GC]::KeepAlive($pubLock)
   [GC]::KeepAlive($locks)
   exit 0`;
@@ -373,6 +399,7 @@ const RMDIR_BODY = String.raw`  $leafName = $parts[-1]
     throw 'rmdir'
   }
   $hd.Dispose()
+  FlushDir $dir
   [GC]::KeepAlive($pubLock)
   [GC]::KeepAlive($locks)
   exit 0`;

@@ -116,7 +116,7 @@ function written(ports: Ports, state: State, path: string, current: SHA | null, 
 }
 
 // Only a confirmed publication advances bases and releases its notices.
-function confirmed(state: State, publication: Publication, rules: PathRules): State {
+function confirmed(ports: Ports, state: State, publication: Publication, rules: PathRules): State {
   const after = publication.after.filter(t => note(t.path, rules));
   let next = update(state, after);
   const landed = new Map(after.map(t => [t.path, t.base]));
@@ -126,8 +126,10 @@ function confirmed(state: State, publication: Publication, rules: PathRules): St
     [path, sha, !source && sha && landed.get(path) === sha ? sha : source]);
   if (next.effects) next.effects = next.effects.flatMap(effect => {
     const current = landed.get(effect.path);
-    // A published edit or approved deletion settles the original copy.
-    if (effect.missingOnly && current !== undefined && current !== effect.current) return [];
+    // A published edit or approved deletion settles the original copy. Where
+    // our writes are flushed, it also settles an older or interrupted write:
+    // the owner has reviewed the difference, and the next one is a new edit.
+    if ((effect.missingOnly || ports.vault.durableWrites) && current !== undefined && current !== effect.current) return [];
     return current === undefined ? effect : { ...effect, current };
   });
   for (const conflict of publication.reports ?? []) next = enqueue(next, { ...conflict, publishedFirst: true });
@@ -172,7 +174,8 @@ async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], re
     const approved = options.approvals?.some(a => a.direction === "rollback" &&
       a.head === head && a.expected === current && a.observed === observed && a.paths.includes(path));
     if (!approved) approvals.push({ direction: "rollback", head, observed, expected: current, paths: [path] });
-    else if ((upstream.get(path) ?? null) === observed) next = remember(ports, next, path, observed);
+    else if ((upstream.get(path) ?? null) === observed)
+      next = ports.vault.durableWrites ? forget(next, path) : remember(ports, next, path, observed);
   }
   // An exported snapshot can be placed long after main changed or deleted it.
   // Never treat that exact old download as a fresh edit without review.
@@ -309,7 +312,7 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
         landed = await git.contains(latest.head, pending.commit);
       }
     }
-    if (landed) next = confirmed({ ...settled, noteHead: pending.commit }, pending, rules);
+    if (landed) next = confirmed(ports, { ...settled, noteHead: pending.commit }, pending, rules);
   } else if (pending.action.kind === "replace") {
     const { path, copy, expected, after } = pending.action;
     if (pending.quarantine) displaced = await vault.rescue?.(pending.quarantine, pending.action) ?? null;
@@ -482,7 +485,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     if (review.approvals.length) return finish(review.approvals);
     if (state.watch && remote.head !== state.watch.parent) {
       const { watch, ...rest } = state;
-      state = await git.contains(remote.head, watch.commit) ? confirmed(rest, watch, rules) : rest;
+      state = await git.contains(remote.head, watch.commit) ? confirmed(ports, rest, watch, rules) : rest;
       await store.save(state);
       state = await deliver(ports, rules, outcome, state);
     }
@@ -628,7 +631,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       if (++refusals >= 5) break;
       continue;
     }
-    state = confirmed({ ...state, noteHead: commit }, pending, rules);
+    state = confirmed(ports, { ...state, noteHead: commit }, pending, rules);
     await store.save(state);
     state = await deliver(ports, rules, outcome, state);
   }

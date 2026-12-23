@@ -148,6 +148,7 @@ test("Windows script binds required kernel32 entrypoints and enforces handle-lev
   expect(bindings).toEqual([
     { name: "CreateDirectoryW", result: "([bool])", params: "[string],[intptr]" },
     { name: "CreateFileW", result: "$handle", params: "[string],[uint32],[int],[intptr],[int],[int],[intptr]" },
+    { name: "FlushFileBuffers", result: "([bool])", params: "$handle" },
     { name: "GetDriveTypeW", result: "([uint32])", params: "[string]" },
     { name: "GetFileInformationByHandleEx", result: "([bool])", params: "$handle,[int],[byte[]],[int]" },
     { name: "GetFinalPathNameByHandleW", result: "([uint32])", params: "$handle,[byte[]],[uint32],[uint32]" },
@@ -624,6 +625,31 @@ test("Windows scripts enforce handle-based cleanup, F2 gate, no dir creation, an
   expect(rmdirScript).toContain("FinalPath $hd 1");
   expect(rmdirScript).toContain("EnumerateFileSystemEntries($target)");
   expect(rmdirScript).toContain("MarkDelete $hd");
+});
+
+test("Windows scripts flush the folder after every name change and before success", () => {
+  const order = (ps: string, ...markers: string[]) => {
+    let at = ps.indexOf("\n  HandoffDirLock\n");
+    expect(at).toBeGreaterThan(-1);
+    for (const marker of markers) {
+      const next = ps.indexOf(marker, at + 1);
+      expect(next, marker).toBeGreaterThan(at);
+      at = next;
+    }
+  };
+  order(windowsScript, "RenameHandle $h $target", "$cleanupStage = $false", "FlushDir $dir",
+    "$locks[$i].Dispose()", "FlushDir $up", "exit 0");
+  // The displaced original stays until the new name is durable.
+  order(replaceScript, "RenameHandle $h $target", "FlushDir $dir", "MarkDelete $ht", "exit 0");
+  // The name goes when the marked handle closes.
+  order(deleteScript, "MarkDelete $ht", "$tFile.Dispose()", "FlushDir $dir", "exit 0");
+  order(rmdirScript, "MarkDelete $hd", "throw 'rmdir'", "$hd.Dispose()", "FlushDir $dir", "exit 0");
+  for (const ps of [windowsScript, replaceScript, deleteScript, rmdirScript]) {
+    expect(ps).toContain("$api::CreateFileW($path,1073741824,7,[intptr]::Zero,3,0x02200000,[intptr]::Zero)");
+    expect(ps).toContain("if (!$api::FlushFileBuffers($flush)) { throw 'flushdir' }");
+    // Windows limits a whole command line to 32,767 characters.
+    expect(ps.length + ps.split('"').length).toBeLessThan(32_000);
+  }
 });
 
 test("Windows scripts keep balanced syntax and safe PowerShell 5.1 helper scoping", () => {

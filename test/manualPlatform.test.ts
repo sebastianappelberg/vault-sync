@@ -714,8 +714,8 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
       return outcome;
     };
 
-    // Windows allows updates (text, binary, BOM), deletions, and root/nested rmdir; durableWrites stays false (F1).
-    expect(vault.durableWrites).toBe(false);
+    // Windows allows updates (text, binary, BOM), deletions, and root/nested rmdir, and flushes each of them.
+    expect(vault.durableWrites).toBe(true);
     expect(vault.manualPull({ kind: "replace", path: "a.md", expected: bytes("old"), bytes: bytes("new"), after: [] })).toBe(false);
     expect(vault.manualPull({ kind: "replace", path: "Dir/a.md", expected: bin1, bytes: bin2, after: [] })).toBe(false);
     expect(vault.manualPull({ kind: "replace", path: "Dir/a.md", expected: bytes("old"), bytes: null, after: [] })).toBe(false);
@@ -824,8 +824,8 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
     expect((await run(false)).status).toBe("synced");
 
     // 4b. Clean 3-way merge (merge.md): follows the buffered F7 contract — no auto-written conflict copy
-    //     before approval; both localMergeEdit (archived as "Observed on device" during rollback review
-    //     because durableWrites is false) and mergedText ("Intended write") survive in Journal.backups and hidden .part files.
+    //     before approval; both localMergeEdit (archived as "Before write")
+    //     and mergedText ("Intended write") survive in Journal.backups and hidden .part files.
     const localMergeEdit = "local four\ntwo\nremote three\n";
     const remoteMergeEdit = "local one\ntwo\nremote four\n";
     const mergedText = "local four\ntwo\nremote four\n";
@@ -848,14 +848,14 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
     const newNonPart4b = (await fs.readdir(realRoot)).filter(n => !entriesBefore4b.has(n) && !n.endsWith(".part"));
     expect(newNonPart4b).toEqual([]);
     expect(await new Journal(connection(d.app)!).listBackups()).toEqual(expect.arrayContaining([
-      expect.objectContaining({ path: "merge.md", source: "Observed on device", bytes: bytes(localMergeEdit) }),
+      expect.objectContaining({ path: "merge.md", source: "Before write", bytes: bytes(localMergeEdit) }),
       expect.objectContaining({ path: "merge.md", source: "Intended write", bytes: bytes(mergedText) }),
     ]));
     expect((await run(true)).status).toBe("synced");
     expect(await fs.readFile(join(realRoot, "merge.md"), "utf8")).toBe(remoteMergeEdit);
     expect(s.read("merge.md")).toBe(remoteMergeEdit);
     expect(await new Journal(connection(d.app)!).listBackups()).toEqual(expect.arrayContaining([
-      expect.objectContaining({ path: "merge.md", source: "Observed on device", bytes: bytes(localMergeEdit) }),
+      expect.objectContaining({ path: "merge.md", source: "Before write", bytes: bytes(localMergeEdit) }),
       expect.objectContaining({ path: "merge.md", source: "Intended write", bytes: bytes(mergedText) }),
     ]));
     expect(await fs.readFile(join(realRoot, files4b.oldPart), "utf8")).toBe(localMergeEdit);
@@ -1164,7 +1164,7 @@ test.each([1, 2])("single win32 client with %i local creations missing after upl
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test("single win32 client retains rollback review after uploading an edit to a download", async () => {
+test("a win32 client uploads edits and deletions of a download without review", async () => {
   const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "win-downloaded-"));
   try {
     const s = await server();
@@ -1179,15 +1179,12 @@ test("single win32 client retains rollback review after uploading an edit to a d
     expect(syncResult(await d.run())).toBe("done");
     const file = join(root, "README.md");
     await fs.writeFile(file, "edited");
-    expect(syncResult(await d.run())).toBe("rollback");
-    expect(syncResult(await d.run(true))).toBe("done");
+    expect(syncResult(await d.run())).toBe("done");
     expect(s.read("README.md")).toBe("edited");
     expect(await fs.readFile(file, "utf8")).toBe("edited");
     await fs.unlink(file);
-    const result = await d.run();
-    expect(syncResult(result)).toBe("missing");
-    expect(result.approvals[0]).toMatchObject({ direction: "rollback", observed: null, paths: ["README.md"] });
-    expect(s.read("README.md")).toBe("edited");
+    expect(syncResult(await d.run())).toBe("done");
+    expect(s.entries().some(e => e.path === "README.md")).toBe(false);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 

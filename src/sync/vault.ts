@@ -339,7 +339,7 @@ export class Notes implements Vault {
 
   get mobile() { return !this.disk; }
   get durableWrites() {
-    return this.disk !== null && (this.platform === "linux" || this.platform === "darwin");
+    return this.disk !== null && ["linux", "darwin", "win32"].includes(this.platform);
   }
   libraryPaths = new Set<string>();
 

@@ -28,7 +28,7 @@ Android uploads PDFs and EPUBs up to 20 MiB. Larger Android downloads need manua
 
 ## Install with BRAT
 
-The trials use **0.3.13**. BRAT can install this build only after its GitHub release is published. Until then, use the [local installation steps](docs/manual-sync.md#installation-and-status).
+The trials use **0.3.14**. BRAT can install this build only after its GitHub release is published. Until then, use the [local installation steps](docs/manual-sync.md#installation-and-status).
 
 1. In Obsidian, install and enable **BRAT** from the community plugins.
 2. Run **BRAT: Add a beta plugin for testing** and enter this repository's `owner/name` as shown on GitHub.
@@ -54,7 +54,7 @@ npm run dev     # rebuild on change
 
 ## Releasing
 
-For the prepared 0.3.13 test build, wait until the **Test** workflow passes on Linux, macOS and Windows for the version bump on `main`, then run the **Release** workflow there. Release itself tests only on Linux. For a future release, use `npm version <new-version>` and push the resulting tag with `git push --follow-tags`. The tag must match the manifest version without a `v` prefix. A version that already has a release is refused, so published files never change; bump the version instead. Either way, the workflow builds the plugin and publishes `main.js`, `manifest.json` and `styles.css` as a release named after the manifest version, which is what BRAT installs. It uploads the files to a draft and publishes that draft in a separate step, only once every upload answered 201 Created. If an upload fails, the run stops with an incomplete draft: delete it on the Releases page and run the workflow again for the same version (a version left as a draft is refused until then). If only publishing can't be confirmed, the files are all there: publish the draft on the Releases page.
+For the prepared 0.3.14 test build, wait until the **Test** workflow passes on Linux, macOS and Windows for the version bump on `main`, then run the **Release** workflow there. Release itself tests only on Linux. For a future release, use `npm version <new-version>` and push the resulting tag with `git push --follow-tags`. The tag must match the manifest version without a `v` prefix. A version that already has a release is refused, so published files never change; bump the version instead. Either way, the workflow builds the plugin and publishes `main.js`, `manifest.json` and `styles.css` as a release named after the manifest version, which is what BRAT installs. It uploads the files to a draft and publishes that draft in a separate step, only once every upload answered 201 Created. If an upload fails, the run stops with an incomplete draft: delete it on the Releases page and run the workflow again for the same version (a version left as a draft is refused until then). If only publishing can't be confirmed, the files are all there: publish the draft on the Releases page.
 
 ## License
 
