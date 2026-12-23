@@ -333,7 +333,7 @@ test("Android receives deletions from GitHub, keeps a late edit and reopens clea
   expect([host.held().length, asked, lines, s.pushes]).toEqual([1, [], [], pushes]);
   const state = await load();
   expect(state.pending).toBeUndefined();
-  expect(state.backups).toContainEqual(expect.objectContaining({ path: "Gone.md", bytes: bytes("gone") }));
+  expect(await new Journal(connection(a.app)!).listBackups()).toContainEqual(expect.objectContaining({ path: "Gone.md", bytes: bytes("gone") }));
   expect(state.tracked.some(t => t.path.startsWith("."))).toBe(false);
 
   // An edit just before the move comes back as a conflict copy on both sides.
@@ -2957,15 +2957,14 @@ test("Windows local NTFS automation handles updates, binary/BOM, merges, conflic
     await expect(fs.lstat(join(realRoot, "merge.md"))).rejects.toMatchObject({ code: "ENOENT" });
     const newNonPart4b = (await fs.readdir(realRoot)).filter(n => !entriesBefore4b.has(n) && !n.endsWith(".part"));
     expect(newNonPart4b).toEqual([]);
-    expect(stateAfter4bReview.backups).toEqual(expect.arrayContaining([
+    expect(await new Journal(connection(d.app)!).listBackups()).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: "merge.md", source: "Observed on device", bytes: bytes(localMergeEdit) }),
       expect.objectContaining({ path: "merge.md", source: "Intended write", bytes: bytes(mergedText) }),
     ]));
     expect((await run(true)).status).toBe("synced");
     expect(await fs.readFile(join(realRoot, "merge.md"), "utf8")).toBe(remoteMergeEdit);
     expect(s.read("merge.md")).toBe(remoteMergeEdit);
-    const stateAfter4bSync = await new Journal(connection(d.app)!).load();
-    expect(stateAfter4bSync.backups).toEqual(expect.arrayContaining([
+    expect(await new Journal(connection(d.app)!).listBackups()).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: "merge.md", source: "Observed on device", bytes: bytes(localMergeEdit) }),
       expect.objectContaining({ path: "merge.md", source: "Intended write", bytes: bytes(mergedText) }),
     ]));
@@ -3257,7 +3256,7 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
       expect(s.read(updConflict)).toBe("rescued update edit");
       expect(s.read(delConflict)).toBe("rescued delete edit");
       const finalState = await new Journal(connection(d.app)!).load();
-      expect(finalState.backups).toEqual(expect.arrayContaining([
+      expect(await new Journal(connection(d.app)!).listBackups()).toEqual(expect.arrayContaining([
         expect.objectContaining({ path: "rescue-upd.md", sha: updSha, source: "Pre-swap edit" }),
         expect.objectContaining({ path: "rescue-del.md", sha: delSha, source: "Pre-swap edit" }),
       ]));

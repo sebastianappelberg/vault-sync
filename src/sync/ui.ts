@@ -61,7 +61,7 @@ async function recovery(plugin: VaultSyncPlugin, path?: string) {
   try {
     const target = connection(plugin.app);
     if (!target) throw new SyncError("No device journal is connected.");
-    const { backups = [] } = await new Journal(target).load();
+    const backups = await new Journal(target).listBackups();
     const modal = new Modal(plugin.app);
     modal.setTitle("Recovery versions for " + target.name);
     const urls: string[] = [];

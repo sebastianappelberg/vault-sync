@@ -1,5 +1,5 @@
 import type { App } from "obsidian";
-import type { Conflict, State, Store } from "../engine";
+import type { Backup, Conflict, State, Store } from "../engine";
 import { SyncError } from "./error";
 
 interface ConflictReport extends Conflict { id: string }
@@ -48,8 +48,25 @@ function needsRecovery(state: State) {
     state.reports?.length || state.losses?.length || state.watch);
 }
 
+interface StoredBackup extends Backup { seq: number }
+
+function backupId(path: string, sha: string) {
+  return JSON.stringify([path, sha]);
+}
+
+function isValidBackup(value: unknown): value is Backup {
+  return Boolean(value && typeof value === "object" &&
+    typeof (value as Backup).path === "string" && typeof (value as Backup).sha === "string");
+}
+
+function toBackup(value: Backup): Backup {
+  return { path: value.path, sha: value.sha, bytes: value.bytes, source: value.source };
+}
+
 /** Structured clone preserves Uint8Array. Resolve only after strict transaction commit. */
 export class Journal implements Store {
+  private readonly persistedBackups = new Set<string>();
+  private legacyChecked = false;
   constructor(private readonly target: Connection) {}
 
   private open() {
@@ -112,6 +129,45 @@ export class Journal implements Store {
     } finally { db.close(); }
   }
 
+  // Separate backup keys keep routine saves from re-cloning historical bytes.
+  async listBackups(): Promise<Backup[]> {
+    const db = await this.open();
+    try {
+      return await new Promise<Backup[]>((resolve, reject) => {
+        const key = [this.target.id, this.target.generation];
+        const prefix = [...key, "backup"];
+        const tx = db.transaction("journal", "readonly");
+        const records = tx.objectStore("journal");
+        const main = records.get(key);
+        const stored = records.getAll(IDBKeyRange.bound(prefix, [...prefix, []]));
+        tx.onabort = () => reject(tx.error ?? new SyncError("Journal transaction aborted."));
+        tx.oncomplete = () => {
+          const seen = new Set<string>();
+          const result: Backup[] = [];
+          const add = (entry: unknown) => {
+            if (!isValidBackup(entry)) return;
+            const id = backupId(entry.path, entry.sha);
+            if (seen.has(id)) return;
+            seen.add(id);
+            result.push(toBackup(entry));
+          };
+          if (Array.isArray(main.result?.backups)) {
+            for (const entry of main.result.backups) add(entry);
+          }
+          if (Array.isArray(stored.result)) {
+            const seqOf = (v: unknown) =>
+              typeof (v as StoredBackup | undefined)?.seq === "number"
+                ? (v as StoredBackup).seq
+                : Number.MAX_SAFE_INTEGER;
+            const sorted = [...stored.result].sort((a, b) => seqOf(a) - seqOf(b));
+            for (const entry of sorted) add(entry);
+          }
+          resolve(result);
+        };
+      });
+    } finally { db.close(); }
+  }
+
   private async transaction(state?: State): Promise<State> {
     const db = await this.open();
     try {
@@ -120,19 +176,91 @@ export class Journal implements Store {
         const tx = db.transaction("journal", state ? "readwrite" : "readonly", { durability: "strict" });
         if (state && tx.durability !== "strict") throw new SyncError("Strict IndexedDB durability required.");
         const records = tx.objectStore("journal");
-        const request = state ? records.put(state, key) : records.get(key);
         const flagKey = [...key, "recovery"];
-        const flag = state ? undefined : records.get(flagKey);
-        if (state) records.put(needsRecovery(state), flagKey);
-        tx.onabort = () => reject(tx.error);
+        const committedIds: string[] = [];
+        let request: IDBRequest | undefined;
+        let flag: IDBRequest | undefined;
+
+        if (!state) {
+          request = records.get(key);
+          flag = records.get(flagKey);
+        } else {
+          let record = state;
+          if ("backups" in state) {
+            const { backups: _, ...rest } = state;
+            record = rest;
+          }
+          const persistBackups = (backups: unknown[]) => {
+            const pending: { backup: Backup; id: string }[] = [];
+            const queued = new Set<string>();
+            for (const entry of backups) {
+              if (!isValidBackup(entry)) continue;
+              const id = backupId(entry.path, entry.sha);
+              if (this.persistedBackups.has(id) || queued.has(id)) continue;
+              queued.add(id);
+              pending.push({ backup: entry, id });
+            }
+            if (!pending.length) return;
+            const seqKey = [...key, "backupSeq"];
+            const backupPrefix = [...key, "backup"];
+            const seqReq = records.get(seqKey);
+            const checks = pending.map(({ backup, id }) => {
+              const backupKey = [...backupPrefix, backup.path, backup.sha];
+              return { backup, id, backupKey, exists: records.getKey(backupKey) };
+            });
+            checks[checks.length - 1]!.exists.onsuccess = () => {
+              let nextSeq = typeof seqReq.result === "number" && Number.isSafeInteger(seqReq.result) && seqReq.result >= 0
+                ? seqReq.result : 0;
+              let wrote = false;
+              for (const { backup, id, backupKey, exists } of checks) {
+                committedIds.push(id);
+                if (exists.result !== undefined) continue;
+                const stored: StoredBackup = {
+                  path: backup.path,
+                  sha: backup.sha,
+                  bytes: backup.bytes,
+                  source: backup.source,
+                  seq: nextSeq++,
+                };
+                records.put(stored, backupKey);
+                wrote = true;
+              }
+              if (wrote) records.put(nextSeq, seqKey);
+            };
+          };
+
+          if (!this.legacyChecked) {
+            const prior = records.get(key);
+            request = records.put(record, key);
+            records.put(needsRecovery(state), flagKey);
+            prior.onsuccess = () => {
+              const legacy = Array.isArray(prior.result?.backups) ? prior.result.backups : [];
+              persistBackups([...legacy, ...(state.backups ?? [])]);
+            };
+          } else {
+            request = records.put(record, key);
+            records.put(needsRecovery(state), flagKey);
+            if (state.backups?.length) persistBackups(state.backups);
+          }
+        }
+
+        tx.onabort = () => reject(tx.error ?? new SyncError("Journal transaction aborted."));
         tx.oncomplete = () => {
-          const result = state ?? request.result;
+          const result = state ?? request?.result;
           if (result === undefined) reject(new MissingJournal(this.target.generation));
           else if (!Array.isArray(result?.tracked)) reject(new SyncError("Invalid journal. Preserve device storage for recovery."));
           else if (flag && (typeof flag.result !== "boolean" || "legacyBases" in result ||
               !result.noteHead && (result.tracked.length || result.library?.length || result.pending || result.watch)))
             reject(new SyncError("Unsupported journal. Preserve device storage and back up the vault before recovery."));
-          else resolve(result);
+          else {
+            if (state) {
+              this.legacyChecked = true;
+              for (const id of committedIds) this.persistedBackups.add(id);
+            } else if (!Array.isArray(result.backups) || !result.backups.length) {
+              this.legacyChecked = true;
+            }
+            resolve(result);
+          }
         };
       });
     } finally { db.close(); }

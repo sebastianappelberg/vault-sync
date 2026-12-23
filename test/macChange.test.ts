@@ -872,7 +872,7 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
       expect(reports).toEqual([copy]);
       expect(await text(copy)).toBe("Mac edit");
       expect(f.get(copy)).toBe("Mac edit");
-      expect((await journal.load()).backups).toEqual(expect.arrayContaining([
+      expect(await journal.listBackups()).toEqual(expect.arrayContaining([
         expect.objectContaining({ path: copy, bytes: bytes("Mac edit") }),
         expect.objectContaining({ path: "n.md", bytes: bytes("Mac edit") }),
         expect.objectContaining({ path: "n.md", bytes: bytes("GitHub edit") }),
