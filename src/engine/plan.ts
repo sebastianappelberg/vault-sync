@@ -9,9 +9,8 @@ function countMove(pool: Map<SHA, number>, sha: SHA): boolean {
   return true;
 }
 
-async function guard(s: Snapshot, direction: BulkApproval["direction"], files: Map<string, SHA>,
-  changes: Change[]): Promise<BulkApproval[]> {
-  if (files.size < 5) return [];
+/** Existing files a direction replaces or removes. An addition in the same plan offsets a move. */
+async function displaced(direction: BulkApproval["direction"], files: Map<string, SHA>, changes: Change[]): Promise<string[]> {
   const added = new Map<SHA, number>();
   for (const { path, bytes } of changes) {
     if (bytes && !files.has(path)) {
@@ -19,13 +18,19 @@ async function guard(s: Snapshot, direction: BulkApproval["direction"], files: M
       added.set(sha, (added.get(sha) ?? 0) + 1);
     }
   }
-  const paths = changes.filter(({ path, bytes }) => {
+  return changes.filter(({ path, bytes }) => {
     const sha = files.get(path);
     if (!sha) return false;
     return bytes ? direction === "pull" : !countMove(added, sha);
-  }).map(c => c.path).sort();
+  }).map(c => c.path);
+}
+
+/** Held files count as if approved, or a large change could pass in parts.
+ * Alone they change nothing, so they need no bulk review yet. */
+function guard(s: Snapshot, direction: BulkApproval["direction"], size: number, now: string[], approved: string[] = []): BulkApproval[] {
+  const paths = [...new Set([...now, ...approved])].sort();
   const head = s.remote.head;
-  if (paths.length * 5 <= files.size || s.approvals?.some(a => a.head === head &&
+  if (size < 5 || !now.length || paths.length * 5 <= size || s.approvals?.some(a => a.head === head &&
     a.direction === direction && paths.every(p => a.paths.includes(p)))) return [];
   return [{ direction, head, paths }];
 }
@@ -33,6 +38,9 @@ async function guard(s: Snapshot, direction: BulkApproval["direction"], files: M
 /** Pure given a complete snapshot. Only the runner interacts with the three ports. */
 export async function plan(s: Snapshot): Promise<Plan> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s.date)) throw new Error("Expected YYYY-MM-DD");
+  // What would happen if the owner approved every file under review.
+  const approved = s.review?.size ? await plan({ ...s, review: undefined }) : undefined;
+  const needed = new Set(approved?.initial.map(t => t.path));
   const key = (path: string) => s.pathKey(path);
   const localSlots = new Slots(key, s.local);
   const remoteSlots = new Slots(key, s.remote.entries);
@@ -50,6 +58,11 @@ export async function plan(s: Snapshot): Promise<Plan> {
   for (const entry of s.remote.entries) {
     if (entry.kind === "file" && note(entry.path, s)) remote.set(entry.path, entry.sha);
     else if (entry.kind !== "folder") block(entry.path);
+  }
+  for (const path of s.review ?? []) {
+    block(path);
+    // It may be gone from both sides. A new conflict copy must not take its name.
+    used.reserve(path);
   }
   // Excluded entries occupy slots, but their contents never participate in
   // move matching or hold a deletion elsewhere in the vault.
@@ -85,7 +98,8 @@ export async function plan(s: Snapshot): Promise<Plan> {
       block(path);
     }
   }
-  const result: Plan = { local: [], remote: [], initial: [], published: [], conflicts: [], skipped: [], approvals: [] };
+  const result: Plan = { local: [], remote: [], initial: [], published: [], conflicts: [], skipped: [], approvals: [],
+    displaced: { pull: [], push: [] } };
   const skipped = new Set<string>();
   const held = new Set<SHA>();
   const paths = [...new Set([...tracked.keys(), ...files.keys(), ...remote.keys()])].sort();
@@ -94,7 +108,9 @@ export async function plan(s: Snapshot): Promise<Plan> {
     const sha = hashes.get(path);
     if (sha) held.add(sha);
     // A held-back remote file has never been observed locally as a deletion.
-    if (!files.has(path)) tracked.delete(path);
+    // One under review was, and so may others it holds up, such as its missing
+    // siblings. Keep every record that an approval would still need.
+    if (!files.has(path) && !s.review?.has(path) && !needed.has(path)) tracked.delete(path);
   };
   const obstructed = (path: string) => [...parents(path), path].some(p => blocked.has(used.key(p)));
   for (const path of paths) {
@@ -263,10 +279,16 @@ export async function plan(s: Snapshot): Promise<Plan> {
   result.local = [...copies, ...removals, ...folders, ...writes];
   // Remove former descendants before inserting a file at their parent path.
   result.remote.sort((a, b) => Number(!!a.bytes) - Number(!!b.bytes));
-  result.skipped = [...skipped];
+  result.skipped = [...skipped].filter(path => !s.review?.has(path));
+  result.displaced = {
+    pull: await displaced("pull", hashes, result.local.filter(c => c.kind === "replace")),
+    push: await displaced("push", remote, result.remote),
+  };
+  // Each plan offsets moves only with its own additions. A conflict copy that
+  // waits for an approval must not excuse a deletion that happens now.
   result.approvals = [
-    ...await guard(s, "pull", hashes, result.local.filter(c => c.kind === "replace")),
-    ...await guard(s, "push", remote, result.remote),
+    ...guard(s, "pull", hashes.size, result.displaced.pull, approved?.displaced.pull),
+    ...guard(s, "push", remote.size, result.displaced.push, approved?.displaced.push),
   ];
   // Approval can be postponed indefinitely. Persist observations now, but
   // reserve generated names only when the pass can actually create them.

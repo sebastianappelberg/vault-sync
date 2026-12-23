@@ -50,7 +50,7 @@ test("a read older than the push parent cannot settle a lost reply", async () =>
   await s.put("other.md", "other");
   a.files.set("New.md", bytes("draft"));
   s.lost = true;
-  await expect(a.run()).rejects.toThrow("lost");
+  await expect(a.run()).rejects.toThrow("Could not reach GitHub");
   s.staleHead = old;
   expect((await a.run()).status).toBe("retry");
   expect((await new Journal(connection(a.app)!).load()).pending?.kind).toBe("push");
@@ -88,10 +88,10 @@ test("offline and lost publish followed by revert recover through compare", asyn
   await a.run();
   a.files.set("README.md", bytes("edit"));
   s.offline = true;
-  await expect(a.run()).rejects.toThrow("offline");
+  await expect(a.run()).rejects.toThrow("Could not reach GitHub");
   s.offline = false;
   s.lost = true;
-  await expect(a.run(true)).rejects.toThrow("lost");
+  await expect(a.run(true)).rejects.toThrow("Could not reach GitHub");
   await s.put("README.md", "initial");
   await a.run();
   expect(decode(a.files.get("README.md"))).toBe("initial");
@@ -277,7 +277,7 @@ test("conflict bytes outlive buffered vault writes and a failed run reports the 
     return result;
   };
   const reports: Outcome[] = [];
-  await expect(a.manual.run(a.vault, "fake", "Tablet", o => reports.push(o), async () => false)).rejects.toThrow("offline");
+  await expect(a.manual.run(a.vault, "fake", "Tablet", o => reports.push(o), async () => false)).rejects.toThrow("Could not reach GitHub");
   const copy = reports.flatMap(o => o.conflicts)[0]!.copy;
   expect(decode(a.files.get(copy))).toBe("mine");
   expect(decode(a.files.get("README.md"))).toBe("initial");

@@ -16,12 +16,28 @@ const pauses = {
 export type Result = keyof typeof pauses;
 // Manual library work can finish or fail long after notes have reconciled.
 export type NoteReport = { result: "done" | "skipped"; at: number };
-export type RunResult = Result | { notes: NoteReport; schedule: Result };
+/** Reason must be a controlled message. Paths are the files held for review.
+ * Partial means other work is waiting as well. */
+export type RunResult = Result | { schedule: Result; notes?: NoteReport; reason?: string; paths?: string[]; partial?: boolean };
+
+// These hold back only the files they name, so automatic sync goes on.
+const held = new Set<Result>(["rollback", "missing", "placement"]);
+
+/** Only the listed files wait for the owner. Everything else is settled unless partial. */
+export function onlyHeld(result: Outcome) {
+  return result.status === "approval" && held.has(syncResult(result));
+}
+
+function names(paths: string[] = []) {
+  const shown = paths.slice(0, 3).join(", ");
+  return paths.length > 3 ? `${shown} and ${paths.length - 3} more` : shown;
+}
 
 export function syncResult(result: Outcome): Result {
   if (result.review) return "pulls";
   if (result.status === "approval") {
     const changes = result.approvals;
+    if (changes.some(c => c.direction === "pull" || c.direction === "push")) return "approval";
     if (changes.some(c => c.direction === "rollback" && c.observed === null)) return "missing";
     if (changes.some(c => c.direction === "rollback")) return "rollback";
     if (changes.some(c => c.direction === "placement")) return "placement";
@@ -56,7 +72,7 @@ export class Scheduler {
   private activity = "";
   private lastSuccess?: number;
   private detail = "";
-  private lastRetry?: { at: number; reason: string };
+  private lastRetry?: { at: number; reason: string; resolved?: true };
 
   private nextRetry?: number;
   private readonly listeners = new Set<() => void>();
@@ -189,7 +205,8 @@ export class Scheduler {
     try { run = await task(); }
     catch { run = "retry"; }
     const schedule = typeof run === "string" ? run : run.schedule;
-    const result = typeof run === "string" ? run : run.notes.result;
+    const notes = typeof run === "string" ? undefined : run.notes;
+    const result = notes?.result ?? schedule;
     this.activity = "";
     try {
       if (this.stopped || connectionId !== this.connectionId || result === "cancelled") return;
@@ -197,23 +214,27 @@ export class Scheduler {
       // A scheduling change can cancel future work while this pass finishes.
       const finished = Date.now();
       this.detail = result === "unchanged" ? "Last check found no change on main. No full sync ran."
-        : schedule === "retry" && typeof run !== "string" ? "Manual sync stopped after checking notes. Automatic retries exclude library transfers."
+        : schedule === "retry" && notes ? "Manual sync stopped after checking notes. Automatic retries exclude library transfers."
         : "";
-      if (result === "done") this.lastSuccess = typeof run === "string" ? finished : run.notes.at;
+      if (result === "done") this.lastSuccess = notes?.at ?? finished;
       // A ref-only poll cannot tell whether a local obstruction cleared.
-      if (result !== "unchanged") this.attention = [pauses[schedule], result === "skipped" ? skippedMessage : ""]
+      if (result !== "unchanged") this.attention = [pauses[schedule],
+        typeof run === "string" ? "" : names(run.paths),
+        typeof run !== "string" && run.partial ? "Other changes blocked" : "", result === "skipped" ? skippedMessage : ""]
         .filter(Boolean).join(" · ");
       if (result === "retry" || result === "history") {
         this.lastRetry = {
           at: finished,
           reason: result === "history"
             ? historyMessage
-            : "Sync did not finish. The cause is unknown.",
+            : typeof run !== "string" && run.reason || "Sync did not finish. The cause is unknown.",
         };
-      }
+      } else if (this.lastRetry && (result === "done" || result === "skipped" ||
+          held.has(result) && !(typeof run !== "string" && run.partial)))
+        this.lastRetry = { ...this.lastRetry, resolved: true };
 
       if (generation !== this.generation) return;
-      this.paused = !!pauses[schedule];
+      this.paused = !!pauses[schedule] && !held.has(schedule);
       if (schedule === "retry" || schedule === "history") {
         this.delay = Math.min(300000, this.delay * 2 || 5000);
         this.retryAt = finished + this.delay;

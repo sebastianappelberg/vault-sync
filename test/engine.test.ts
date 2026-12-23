@@ -908,7 +908,7 @@ describe("durableWrites rollback policy", () => {
     expect(f.get(path)).toBeUndefined();
   });
 
-  it("reviews disappearance of a published durable conflict copy but allows edits", async () => {
+  it("syncs edits and the deletion of a published durable conflict copy without review", async () => {
     const f = new Fixture();
     f.ports.vault.buffered = true;
     f.ports.vault.durableWrites = true;
@@ -917,21 +917,34 @@ describe("durableWrites rollback policy", () => {
     await f.setRemote("n.md", "theirs");
     const result = await f.run();
     expect(result.status).toBe("synced");
-    expect(f.state?.effects).toEqual([{ path: copy, current: await blobSha(bytes("mine")), missingOnly: true }]);
+    expect(f.state?.effects ?? []).toEqual([]);
     expect(f.state?.backups?.length).toBeGreaterThan(0);
     expect(result.conflicts[0]!.copy).toBe(copy);
     expect(f.get(copy)).toBe("mine");
-    f.local = [file("n.md", "theirs")];
-    const resync = await f.run();
-    expect(resync.status).toBe("approval");
-    expect(f.get(copy)).toBe("mine");
-    f.local.push(file(copy, "edited"));
+    f.local = [file("n.md", "theirs"), file(copy, "edited")];
     expect((await f.run()).status).toBe("synced");
     expect(f.get(copy)).toBe("edited");
     f.local = [file("n.md", "theirs")];
     expect((await f.run()).status).toBe("synced");
     expect(f.get(copy)).toBeUndefined();
     expect(f.get("n.md")).toBe("theirs");
+    expect(f.state?.backups).toContainEqual(expect.objectContaining({ path: copy, bytes: bytes("mine") }));
+  });
+
+  it("deletes an unchanged copy, also one that an earlier version marked for review", async () => {
+    for (const marked of [false, true]) {
+      const f = new Fixture();
+      f.ports.vault.buffered = f.ports.vault.durableWrites = true;
+      await f.seed("base");
+      f.local = [file("n.md", "mine")];
+      await f.setRemote("n.md", "theirs");
+      await f.run();
+      if (marked) f.state!.effects = [{ path: copy, current: await blobSha(bytes("mine")), missingOnly: true }];
+      f.local = [file("n.md", "theirs")];
+      expect((await f.run()).status).toBe("synced");
+      expect(f.get(copy)).toBeUndefined();
+      expect(f.state?.effects ?? []).toEqual([]);
+    }
   });
 
   it.each([false, true])("still requires rollback approval after an interrupted write on durableWrites vaults (landed=%s)", async landed => {
@@ -1123,10 +1136,9 @@ describe("quarantine rescue ReplaceOutcome", () => {
     expect(f.local).toContainEqual(file(copy, "pre-swap local edit"));
     expect(result.conflicts).toContainEqual({ path: "n.md", copy });
     expect(f.state?.retained ?? []).toEqual([]);
-    expect(f.state?.effects).toEqual([{ path: copy, current: rescuedSha, missingOnly: true }]);
     f.local = [file("n.md", "remote v2")];
-    expect((await f.run()).approvals).toMatchObject([{ direction: "rollback", paths: [copy], observed: null }]);
-    expect(f.get(copy)).toBe("pre-swap local edit");
+    expect((await f.run()).status).toBe("synced");
+    expect(f.get(copy)).toBeUndefined();
     expect(f.state?.backups).toContainEqual(expect.objectContaining({ path: "n.md", sha: rescuedSha, source: "Pre-swap edit" }));
   });
 

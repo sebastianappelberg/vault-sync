@@ -634,6 +634,24 @@ describe("a whole Android sync", () => {
     expect(host.visible()).toEqual([]);
   });
 
+  it("waits for Obsidian to drop a deleted note, then names one that it keeps listing", async () => {
+    const tablet = await begin();
+    tablet.host.lag = 3000;
+    expect((await tablet.sync()).status).toBe("synced");
+    expect(tablet.host.visible()).toEqual([]);
+    vi.useFakeTimers();
+    try {
+      tablet.host.host.getAllLoadedFiles = () => [{ path: "Note.md" }];
+      const failed = expect(tablet.host.notes().scan()).rejects.toThrow("Obsidian still lists Note.md");
+      await vi.advanceTimersByTimeAsync(11000);
+      await failed;
+    } finally { vi.useRealTimers(); }
+    // One that storage still has was missed by the listing, so nothing waits.
+    tablet.host.put("Note.md", "base");
+    tablet.host.adapter.list = async () => ({ files: [], folders: [] });
+    await expect(tablet.host.notes().scan()).rejects.toThrow("Incomplete vault scan");
+  });
+
   it("finishes even if the held note cannot be removed", async () => {
     const tablet = await begin(), { host } = tablet;
     host.hook = (_, op) => { if (op === "remove") throw new Error("EACCES"); };

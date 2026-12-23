@@ -94,6 +94,7 @@ export interface State {
   reports?: Conflict[];
   /** Notes whose edit during an interrupted write may be gone, until reported. */
   losses?: string[];
+  /** Up to 0.3.14, missingOnly marked a conflict copy whose deletion needed review. Now ignored. */
   effects?: { path: string; current: SHA | null; missingOnly?: true }[];
   backups?: Backup[];
   /** An unreported copy may not exist yet. Absent means its report was queued. */
@@ -122,6 +123,9 @@ export interface Options {
   approvals?: Approval[];
 }
 export interface Snapshot extends Options {
+  /** Exact paths waiting for the owner's review. They stay as they are on both
+   * sides, and keep their tracking records so an approval can still apply. */
+  review?: ReadonlySet<string>;
   local: LocalEntry[];
   /** Pure normalized spelling, preserving filename structure and equal exactly for the same vault slot. */
   pathKey(path: string): string;
@@ -145,6 +149,8 @@ export interface Plan {
   conflicts: Conflict[];
   skipped: string[];
   approvals: BulkApproval[]; // outstanding
+  /** Existing files this plan replaces or removes, before any bulk threshold. */
+  displaced: Record<BulkApproval["direction"], string[]>;
 }
 export interface PullReview {
   head: SHA;
@@ -158,4 +164,6 @@ export interface Outcome {
   losses?: string[];
   skipped: string[];
   approvals: Approval[];
+  /** Something else is blocked too. Its error shows once the listed files are settled. */
+  partial?: true;
 }

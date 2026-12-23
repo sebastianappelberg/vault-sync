@@ -854,7 +854,7 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
       return f;
     };
     const run = (f: Fixture) => reconcile(f.ports, options);
-    test("ordinary Mac conflict survives disappearance after publication", async () => {
+    test("an ordinary Mac conflict copy can be deleted after publication", async () => {
       const f = await start();
       const journal = new Journal({ id: 1, generation: crypto.randomUUID(), name: "test" });
       await journal.save(f.state!);
@@ -878,10 +878,7 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
         expect.objectContaining({ path: "n.md", bytes: bytes("GitHub edit") }),
       ]));
       await fs.unlink(at(copy));
-      const review = await run(f);
-      expect(f.get(copy)).toBe("Mac edit");
-      expect(review.approvals).toMatchObject([{ direction: "rollback", paths: [copy], observed: null }]);
-      expect((await f.run({ approvals: review.approvals })).status).toBe("synced");
+      expect((await run(f)).status).toBe("synced");
       expect(f.get(copy)).toBeUndefined();
     });
 

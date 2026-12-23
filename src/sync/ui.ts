@@ -9,7 +9,7 @@ import { SyncError } from "./error";
 import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
 import { same } from "../engine/content";
-import { historyMessage, syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
+import { historyMessage, onlyHeld, syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
 import { conflictSetting } from "./conflicts";
 import { Notes } from "./vault";
 
@@ -176,6 +176,8 @@ export function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
 export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, automatic?: { poll: boolean }): Promise<RunResult> {
   let notes: NoteReport | undefined;
   let outcome: Result = "retry";
+  let reason: string | undefined;
+  let paths: string[] = [], partial: true | undefined;
   let review: PullReview | undefined;
   const lines = new Set<string>();
   let status = "Changes not approved. Run Sync now to review again.";
@@ -199,6 +201,12 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
         await plugin.manual.run(vault, key, plugin.settings.deviceName || "Device", result => {
           review = result.review;
           outcome = syncResult(result);
+          paths = onlyHeld(result) || review ? [...new Set(result.approvals.flatMap(a => a.paths))] : [];
+          partial = result.partial;
+          if (paths.length) status = partial
+            ? "Changes not approved. Some other changes are waiting too. Run Sync now to review again."
+            : "Other notes synced. These files wait for your review. Run Sync now to review again.";
+          else if (result.status === "approval") status = "Changes not approved. Run Sync now to review again.";
           if (!automatic && (outcome === "done" || outcome === "skipped"))
             notes = { result: outcome, at: Date.now() };
           for (const { path, copy, publishedFirst } of result.conflicts) {
@@ -222,6 +230,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
           if (result.status === "retry") status = result.retryReason === "history"
             ? historyMessage + " Retry Sync now shortly. If this continues, check the history of main."
             : "Sync incomplete. Check for changes or branch protection and retry.";
+          reason = result.status === "retry" && !result.review ? status : undefined;
         }, (repo, changes) => automatic ? Promise.resolve(false) : confirmChanges(plugin, repo, changes), automatic ? undefined : {
           selection: preferences(plugin, connection(plugin.app)?.generation).selection, vault, review: change => reviewLibraryChange(plugin, change),
           remove: paths => confirmRemoval(plugin, paths),
@@ -236,11 +245,19 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
     });
   } catch (error) {
     status = failure(error);
+    reason = status;
+    paths = [];
     outcome = error instanceof MissingJournal ? "journal" : "retry";
   }
   const warning = plugin.manual.expiry?.warning(true);
   if (warning) new Notice(warning, 10000);
-  if (automatic) return outcome;
+  // Assigned in callbacks, which the compiler does not follow.
+  const schedule = outcome as Result;
+  const report: RunResult = notes ? { notes, schedule }
+    : schedule === "retry" && reason ? { schedule, reason }
+    : paths.length && !review ? { schedule, paths, partial } : schedule;
+  if (automatic) return report;
+  for (const path of paths) lines.add("Waiting for review: " + path);
   if (!lines.size && status === "Notes synced.") new Notice(status);
   else {
     const modal = new Modal(plugin.app);
@@ -250,7 +267,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
     if (review) desktopReview(modal, review);
     modal.open();
   }
-  return notes ? { notes, schedule: outcome } : outcome;
+  return report;
 }
 
 export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
@@ -325,7 +342,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
   if (existing) {
     if (Platform.isDesktopApp || Platform.isAndroidApp) {
       new Setting(container).setName("Automatic note sync on this device")
-        .setDesc("Starts immediately. Includes attachments and deletions. Use Sync now below to review paused changes, see skipped paths or transfer library files. Automatic sync resumes once reviews are resolved.")
+        .setDesc("Starts immediately. Includes attachments and deletions. Use Sync now below to review held files and paused changes, see skipped paths or transfer library files. Automatic sync resumes once reviews are resolved.")
         .addToggle(toggle => toggle.setValue(plugin.autoEnabled()).onChange(value => {
           plugin.setAuto(existing.generation, value);
           toggle.setValue(plugin.autoEnabled());
@@ -386,7 +403,8 @@ export function showSyncStatus(plugin: VaultSyncPlugin) {
     update(retry, status.nextRetry === undefined ? "" :
       "Next retry · " + new Date(status.nextRetry).toLocaleString());
     update(lastRetry, status.lastRetry
-      ? "Last retry reason this session · " + new Date(status.lastRetry.at).toLocaleString() + " · " + status.lastRetry.reason
+      ? "Last retry reason this session · " + new Date(status.lastRetry.at).toLocaleString() + " · " + status.lastRetry.reason +
+        (status.lastRetry.resolved ? " Resolved by a later sync." : "")
       : "");
     update(success, "Last successful full note sync this session · " +
       (status.lastSuccess === undefined ? "None yet" : new Date(status.lastSuccess).toLocaleString()));

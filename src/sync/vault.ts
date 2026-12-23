@@ -560,11 +560,18 @@ export class Notes implements Vault {
         if (!folders.has(part)) break;
       }
     }
-    for (const { path } of this.host.getAllLoadedFiles()) {
-      if (path && path !== "/" && !seen.has(path) && !parents(path).some(p => seen.has(p) && !folders.has(p)))
-        throw incomplete();
+    const unseen = () => this.host.getAllLoadedFiles().map(f => f.path).filter(path =>
+      path && path !== "/" && !seen.has(path) && !parents(path).some(p => seen.has(p) && !folders.has(p)));
+    // Android can go on listing a deleted note for seconds. Wait while the
+    // storage itself says the item is gone, but never for one that is there.
+    for (let attempt = 0; ; attempt++) {
+      const stale = unseen();
+      if (!stale.length) return entries;
+      if (this.disk) throw incomplete();
+      for (const path of stale) if (await this.host.adapter.exists(path)) throw incomplete();
+      if (attempt === 40) throw new SyncError(`Obsidian still lists ${stale[0]}, which is no longer in the vault's storage. Sync will try again. If this continues, restart Obsidian.`);
+      await new Promise(resolve => setTimeout(resolve, 250));
     }
-    return entries;
   }
 
   preflight(actions: LocalAction[]) {

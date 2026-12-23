@@ -1,10 +1,10 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { Scheduler, syncResult, visible, type Result } from "../src/sync/scheduler";
+import { Scheduler, syncResult, visible, type Result, type RunResult } from "../src/sync/scheduler";
 
 const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 function fixture() {
   vi.useFakeTimers();
-  const run = vi.fn(async (_poll: boolean): Promise<Result> => "done");
+  const run = vi.fn(async (_poll: boolean): Promise<RunResult> => "done");
   const scheduler = new Scheduler(run);
   scheduler.foreground(true);
   return { scheduler, run };
@@ -111,10 +111,10 @@ test("skips stay visible through idle checks without blocking edits or manual re
   await tick(20000);
   expect(run.mock.calls).toEqual([[false], [true]]);
   expect(scheduler.snapshot().attention).toBe("Paths skipped · Sync now for details");
-  await scheduler.manual(async () => "missing");
+  await scheduler.manual(async () => "pulls");
   scheduler.edit();
   await tick(30000);
-  expect(scheduler.snapshot().attention).toBe("Check missing files · Sync now");
+  expect(scheduler.snapshot().attention).toBe("Manual pulls · Sync now");
   expect(run).toHaveBeenCalledTimes(2);
   await scheduler.manual(async () => "skipped");
   scheduler.edit();
@@ -143,6 +143,35 @@ test("only full success advances the session time and a new connection clears it
   expect(scheduler.snapshot().lastSuccess).toBe(Date.now());
   scheduler.enable(false, "two");
   expect(scheduler.snapshot().lastSuccess).toBeUndefined();
+});
+
+test.each(["missing", "rollback", "placement"] as const)("files held as %s are named while automatic sync goes on", async held => {
+  const { scheduler, run } = fixture();
+  run.mockResolvedValueOnce({ schedule: held, paths: ["a.md", "b.md", "c.md", "d.md", "e.md"] }).mockResolvedValueOnce("unchanged");
+  scheduler.enable(true);
+  await tick(20000);
+  expect(run.mock.calls).toEqual([[false], [true]]);
+  expect(scheduler.snapshot()).toMatchObject({ state: "Idle", lastSuccess: undefined,
+    attention: expect.stringContaining("Sync now · a.md, b.md, c.md and 2 more") });
+  scheduler.edit();
+  await tick(2000);
+  expect(run).toHaveBeenCalledTimes(3);
+  expect(scheduler.snapshot().attention).toBe("");
+});
+
+test("a controlled retry reason is shown and marked resolved after success", async () => {
+  const { scheduler, run } = fixture();
+  run.mockResolvedValueOnce({ schedule: "retry", reason: "Could not reach GitHub." });
+  scheduler.enable(true);
+  await tick(0);
+  const at = Date.now();
+  expect(scheduler.snapshot().lastRetry).toEqual({ at, reason: "Could not reach GitHub." });
+  await scheduler.manual(async () => ({ schedule: "missing", paths: ["a.md"], partial: true }));
+  expect(scheduler.snapshot().lastRetry?.resolved).toBeUndefined();
+  expect(scheduler.snapshot().attention).toBe("Check missing files · Sync now · a.md · Other changes blocked");
+  scheduler.edit();
+  await tick(5000);
+  expect(scheduler.snapshot().lastRetry).toEqual({ at, reason: "Could not reach GitHub.", resolved: true });
 });
 
 test("history retry follows edit debounce and generic failures never expose payloads", async () => {
@@ -185,7 +214,7 @@ test("the most recent retry survives recovery and idle checks only for the same 
   await tick(20000);
   expect(scheduler.snapshot()).toMatchObject({ lastRetry: retry, detail: expect.stringContaining("no change") });
   scheduler.enable(false, "one");
-  expect(scheduler.snapshot().lastRetry).toEqual(retry);
+  expect(scheduler.snapshot().lastRetry).toEqual({ ...retry, resolved: true });
   scheduler.enable(false, "two");
   expect(scheduler.snapshot().lastRetry).toBeUndefined();
 });

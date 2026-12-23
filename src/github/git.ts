@@ -17,12 +17,18 @@ function encode(bytes: Uint8Array): string {
   return result;
 }
 
+// The original error may hold request details, so it goes no further.
+async function send(http: Http, request: Parameters<Http>[0]) {
+  try { return await http(request); }
+  catch { throw new SyncError("Could not reach GitHub. Check the network connection."); }
+}
+
 export interface MainRef { head: string; etag?: string }
 
 async function readMain(http: Http, name: string, token: string, previous?: MainRef): Promise<MainRef> {
   const headers = freshHeaders(token);
   if (previous?.etag) headers["If-None-Match"] = previous.etag;
-  const response = await http({ url: API + "/repos/" + name + "/git/ref/heads/main", method: "GET", headers });
+  const response = await send(http, { url: API + "/repos/" + name + "/git/ref/heads/main", method: "GET", headers });
   if (response.status === 304 && previous?.etag) return previous;
   if (response.status !== 200) throw new SyncError(`GitHub HTTP ${response.status}. Check main, access and rate limits.`);
   const ref = JSON.parse(response.text);
@@ -55,7 +61,7 @@ export class GitHub implements Git {
   get repositoryId() { return this.id!; }
 
   private async request(path: string, method = "GET", data?: unknown) {
-    const response = await this.http({
+    const response = await send(this.http, {
       url: API + "/repos/" + this.name + path, method,
       // Only the repository itself can change here. The rest is addressed by SHA.
       headers: path ? apiHeaders(this.token) : freshHeaders(this.token),

@@ -36,8 +36,10 @@ for (const boundary of ["intent", "written", "committed", "published"]) {
     const head = f.remote.head;
     const result = await f.run();
     expect(result.status).toBe("approval");
+    expect(result.approvals.flatMap(a => a.paths)).toEqual(["n.md"]);
     expect(f.remote.head).toBe(head);
-    expect(f.local).toEqual(damaged === null ? [] : [file("n.md", damaged)]);
+    // The uncertain note stays as it is. The unrelated one syncs.
+    expect(f.local).toEqual([...damaged === null ? [] : [file("n.md", damaged)], file("other.md", "concurrent")]);
     expect(f.state).toMatchObject({ backups: expect.arrayContaining([
       expect.objectContaining({ path: "n.md", bytes: bytes(mine) }),
       expect.objectContaining({ path: "n.md", bytes: bytes(merged) }),

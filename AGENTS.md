@@ -46,7 +46,8 @@ These are how the platforms meet the five rules today. Don't weaken them.
   - Updates and deletions run inside Obsidian's `adapter.process`, so they never overlap an Obsidian save. Every open the plugin makes itself refuses links and other file types without blocking, and a named pipe that took a note's place is released.
 - **Linux desktop:** exclusive creation at the vault root. Nested pulls, note updates and note deletions are manual. Empty root folders are removed automatically only where the filesystem is verified as case-sensitive.
 - **Android:** only Obsidian's public API. Deletions move the note into a hidden quarantine, where it is checked again at every sync and kept until Obsidian restarts.
-- **Desktop writes confirmed by `fsync` (owner decision, 2026-12-18):** once a write and its parent directory are flushed, routine first-edit confirmation prompts (`rollback`) are not required. Crash-journal recovery, conflict copies, backups and the 20% mass-change safeguard remain enforced.
+- **Desktop writes confirmed by `fsync` (owner decision, 2026-12-18):** once a write and its parent directory are flushed, routine first-edit confirmation prompts (`rollback`) are not required. Crash-journal recovery, conflict copies, backups and the 20% mass-change safeguard remain enforced. Deleting a conflict copy is an ordinary deletion and isn't reviewed (owner decision, 2026-12-23).
+- **A review holds back only its own file (owner decision, 2026-12-23):** a missing file, an uncertain edit or an older download stays as it is on both sides, with its tracking record, until the owner decides. Everything else keeps syncing. Only bulk changes, manual pulls, a missing key and a missing journal pause automatic sync. The 20% safeguard counts held files too, as if they were approved.
 
 ## Guarantees
 

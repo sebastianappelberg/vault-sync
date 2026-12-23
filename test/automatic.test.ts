@@ -1,6 +1,7 @@
 import { expect, test, vi } from "vitest";
 import type VaultSyncPlugin from "../src/main";
 import type { Manual } from "../src/sync/manual";
+import { SyncError } from "../src/sync/error";
 import { runSync } from "../src/sync/ui";
 
 const { modal, notice } = vi.hoisted(() => ({ modal: vi.fn(), notice: vi.fn() }));
@@ -26,6 +27,31 @@ test("automatic sync preserves warnings, refuses approval without a dialog and n
   expect(modal).not.toHaveBeenCalled();
   expect(notice).toHaveBeenCalledWith(expect.stringContaining("saved as copy"), 0);
   expect(notice).toHaveBeenCalledWith(expect.stringContaining("lost was interrupted"), 0);
+});
+
+test("automatic sync names held files and passes on only controlled failure messages", async () => {
+  const run = vi.fn<Manual["run"]>();
+  const plugin = {
+    manual: { exclusive: (task: () => Promise<void>) => task(), run },
+    getSecret: () => "fake", autoEnabled: () => true, settings: { deviceName: "Tablet" },
+    app: { vault: { configDir: ".obsidian", adapter: { getFullPath: () => "/storage/emulated/0/test" } } },
+  } as unknown as VaultSyncPlugin;
+  run.mockImplementationOnce(async (_vault, _key, _device, report) => {
+    report({ status: "approval", skipped: [], conflicts: [],
+      approvals: [{ direction: "rollback", head: "h", expected: "x", observed: null, paths: ["gone.md"] }] });
+  });
+  expect(await runSync(plugin, false, { poll: false })).toEqual({ schedule: "missing", paths: ["gone.md"] });
+  run.mockImplementationOnce(async (_vault, _key, _device, report) => {
+    report({ status: "approval", skipped: [], conflicts: [], review: { head: "h", actions: [] },
+      approvals: [{ direction: "rollback", head: "h", expected: "x", observed: null, paths: ["gone.md"] }] });
+  });
+  expect(await runSync(plugin, false, { poll: false })).toBe("pulls");
+  run.mockRejectedValueOnce(new SyncError("Pending local removal of a.md"));
+  expect(await runSync(plugin, false, { poll: false })).toEqual({ schedule: "retry", reason: "Pending local removal of a.md" });
+  run.mockRejectedValueOnce(new Error("https://host/?signature=secret"));
+  const hidden = await runSync(plugin, false, { poll: false });
+  expect(hidden).toMatchObject({ schedule: "retry", reason: expect.stringContaining("Sync stopped") });
+  expect(JSON.stringify(hidden)).not.toContain("secret");
 });
 
 test("automatic sync distinguishes missing credentials, idle polls and obstructed paths", async () => {

@@ -1042,7 +1042,7 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
 
     // No unnecessary rollback prompts after clean durableWrites syncs.
     const savedBefore = await new Journal(connection(d.app)!).load();
-    expect(savedBefore.effects).toMatchObject([{ path: expect.stringMatching(/^conflict \(conflict /), missingOnly: true }]);
+    expect(savedBefore.effects ?? []).toEqual([]);
 
     // 3. In-process precheck catches stale/missing files before invoking macReplacer.
     const beforePrecheck = replacerCalls;
@@ -1092,12 +1092,7 @@ test("darwin simulated Manual.run round-trip: updates, deletions, precheck, quar
         expect.objectContaining({ path: "rescue-del.md", sha: delSha, source: "Pre-swap edit" }),
       ]));
       expect(finalState.retained ?? []).toEqual([]);
-      expect(finalState.effects).toHaveLength(3);
-      expect(finalState.effects).toEqual(expect.arrayContaining([
-        ...savedBefore.effects!,
-        { path: updConflict, current: updSha, missingOnly: true },
-        { path: delConflict, current: delSha, missingOnly: true },
-      ]));
+      expect(finalState.effects ?? []).toEqual([]);
     } finally { saveSpy.mockRestore(); }
   } finally {
     await fs.rm(base, { recursive: true, force: true });

@@ -106,13 +106,10 @@ function forget(state: State, path: string): State {
   return { ...state, effects: state.effects.filter(e => e.path !== path) };
 }
 
-// A flushed copy created here needs review only if it disappears.
-// Keep full rollback checks for buffered and interrupted writes.
-function written(ports: Ports, state: State, path: string, current: SHA | null, generated: boolean): State {
-  if (!ports.vault.durableWrites) return remember(ports, state, path, current);
-  const next = forget(state, path);
-  if (!generated || !ports.vault.buffered) return next;
-  return { ...next, effects: [...(next.effects ?? []), { path, current, missingOnly: true }] };
+// A flushed write needs no review later, not even of a conflict copy that goes
+// missing. Keep full rollback checks for buffered and interrupted writes.
+function written(ports: Ports, state: State, path: string, current: SHA | null): State {
+  return ports.vault.durableWrites ? forget(state, path) : remember(ports, state, path, current);
 }
 
 // Only a confirmed publication advances bases and releases its notices.
@@ -126,10 +123,10 @@ function confirmed(ports: Ports, state: State, publication: Publication, rules: 
     [path, sha, !source && sha && landed.get(path) === sha ? sha : source]);
   if (next.effects) next.effects = next.effects.flatMap(effect => {
     const current = landed.get(effect.path);
-    // A published edit or approved deletion settles the original copy. Where
-    // our writes are flushed, it also settles an older or interrupted write:
-    // the owner has reviewed the difference, and the next one is a new edit.
-    if ((effect.missingOnly || ports.vault.durableWrites) && current !== undefined && current !== effect.current) return [];
+    // Where our writes are flushed, a published edit or approved deletion
+    // settles an older or interrupted write: the owner has reviewed the
+    // difference, and the next one is a new edit.
+    if (ports.vault.durableWrites && current !== undefined && current !== effect.current) return [];
     return current === undefined ? effect : { ...effect, current };
   });
   for (const conflict of publication.reports ?? []) next = enqueue(next, { ...conflict, publishedFirst: true });
@@ -160,9 +157,8 @@ async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], re
       effects.set(path, offered);
     }
   }
-  for (const { path, current, missingOnly } of next.effects ?? []) {
+  for (const { path, current } of next.effects ?? []) {
     const entry = entries.get(path);
-    if (missingOnly && (entry?.kind === "file" || bases.get(path) !== current || upstream.get(path) !== current)) continue;
     if (entry && entry.kind !== "file" && entry.kind !== "folder") continue;
     const bytes = entry?.kind === "file" ? entry.bytes : null;
     const observed = bytes && (hashes.get(path) ?? await blobSha(bytes));
@@ -247,6 +243,10 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
   if (!state.retained?.length) return state;
   const slots = new Slots(p => ports.vault.pathKey(p), [...local, ...remote.entries]);
   const retained = [...state.retained];
+  // A missing file may await review under its name. An interrupted copy of our
+  // own reuses the name it was given.
+  for (const { path, current } of state.effects ?? [])
+    if (current && !retained.some(r => r.copy === path)) slots.reserve(path);
   const published = new Set<number>();
   for (let i = 0; i < retained.length; i++) {
     let item = retained[i]!;
@@ -266,7 +266,7 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
       state = { ...remember(ports, state, copy, item.sha), retained: [...retained] };
       await ports.store.save(state);
       if (!didLand(await ports.vault.replace(copy, null, item.bytes))) throw new Error("Conflict rescue obstructed");
-      state = written(ports, state, copy, item.sha, true);
+      state = written(ports, state, copy, item.sha);
       local.push({ kind: "file", path: copy, bytes: item.bytes });
     }
     if (item.unreported) {
@@ -463,6 +463,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     }
     return { ...outcome, status: approvals.length ? "approval" : "synced", approvals };
   };
+  if (state.effects?.some(e => e.missingOnly)) state = { ...state, effects: state.effects.filter(e => !e.missingOnly) };
   const tracked = state.tracked.filter(t => note(t.path, rules));
   if (tracked.length !== state.tracked.length) {
     state = { ...state, tracked };
@@ -482,7 +483,9 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     state = await restore(ports, rules, state, local, remote, outcome);
     const review = await reviewEffects(ports, state, local, remote, rules);
     state = review.state;
-    if (review.approvals.length) return finish(review.approvals);
+    // Only these files wait for the owner. Everything else syncs first, then the
+    // last pass asks about them against the head it ends on.
+    const waiting = review.approvals;
     if (state.watch && remote.head !== state.watch.parent) {
       const { watch, ...rest } = state;
       state = await git.contains(remote.head, watch.commit) ? confirmed(ports, rest, watch, rules) : rest;
@@ -490,7 +493,8 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       state = await deliver(ports, rules, outcome, state);
     }
     const { blobs, hashes } = await verified(git, remote, local, state, rules);
-    const work = await plan({ ...rules, local, remote, blobs, localHashes: hashes, tracked: state.tracked });
+    const work = await plan({ ...rules, local, remote, blobs, localHashes: hashes, tracked: state.tracked,
+      review: new Set(waiting.flatMap(a => a.paths)) });
     outcome.skipped = work.skipped;
     const manual = !work.approvals.length && vault.manualPull
       ? work.local.filter(action => vault.manualPull!(action)) : [];
@@ -537,20 +541,29 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
           actions.push({ ...action, incoming });
         }
         await store.save({ ...state, tracked: work.initial, notePlacements: placements });
-        return { ...outcome, review: { head: remote.head, actions } };
+        return { ...outcome, ...(waiting.length && { status: "approval", approvals: waiting }),
+          review: { head: remote.head, actions } };
       }
       work.local = automatic;
       work.remote = work.remote.filter(c => independent.has(c.path));
       work.published = work.published.filter(t => independent.has(t.path));
       work.conflicts = [];
     }
-    if (!work.approvals.length) vault.preflight?.(work.local);
+    if (!work.approvals.length) {
+      try { vault.preflight?.(work.local); }
+      catch (error) {
+        // Don't let one blocked change keep the owner from reviewing another.
+        if (!waiting.length) throw error;
+        outcome.partial = true;
+        return finish(waiting);
+      }
+    }
     const trackingChanged = !sameTracked(state.tracked, work.initial);
     if (trackingChanged) {
       state = { ...state, tracked: work.initial };
       await store.save(state);
     }
-    if (work.approvals.length) return finish(work.approvals);
+    if (work.approvals.length) return finish([...waiting, ...work.approvals]);
     for (const action of work.local) {
       const { path, bytes, expected, copy } = action;
       const covered = async () => !copy || !!expected && (vault.holds ? await vault.holds(copy, expected) : holds(await scan(), copy, expected));
@@ -587,7 +600,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       const intent = rescue ? { ...pending, quarantine: undefined } : pending;
       if (complete) {
         state = protect(ports, update(state, action.after), action, pending.beforeHash);
-        state = written(ports, state, path, pending.afterHash, work.conflicts.some(c => c.copy === path));
+        state = written(ports, state, path, pending.afterHash);
         if (copy) state = enqueue(state, { path, copy });
       }
       await store.save(complete ? state : { ...state, pending: intent });
@@ -605,7 +618,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     if (!work.remote.length) {
       if (work.local.length || (await git.tree()).head !== remote.head ||
           !current(local, [], await scan())) continue;
-      return finish();
+      return finish(waiting);
     }
     const fresh = async () => current(local, work.local, await scan()) && (await git.tree()).head === remote.head;
     if (!await fresh()) continue;

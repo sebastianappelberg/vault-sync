@@ -5,6 +5,7 @@ import { reconcile, type Approval, type Outcome, type Vault } from "../engine";
 import { GitHub, type MainRef } from "../github/git";
 import type { Http } from "../github/http";
 import { SyncError } from "./error";
+import { onlyHeld } from "./scheduler";
 import { activate, connection, Journal, MissingJournal, type JournalState } from "./store";
 import type { App } from "obsidian";
 
@@ -97,10 +98,10 @@ export class Manual {
           await syncLibrary(git, assets, await store.load(), (next: JournalState) => store.save(next), device, library, target, verified?.head);
         }
       } finally {
-        if (result.status !== "approval") await vault.tidy?.(() => store.load());
+        if (result.status !== "approval" || onlyHeld(result)) await vault.tidy?.(() => store.load());
       }
       // Use the ref verified by reconcile, never a later, unprocessed head.
-      if (result.status === "synced" && verified)
+      if ((result.status === "synced" || onlyHeld(result) && !result.partial) && verified)
         this.checked = { generation: target.generation, ref: verified };
       if (result.status !== "approval") return;
       if (!await approve(target.name, result.approvals)) return;
