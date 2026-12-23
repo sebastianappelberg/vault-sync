@@ -55,7 +55,9 @@ export async function plan(s: Snapshot): Promise<Plan> {
   // move matching or hold a deletion elsewhere in the vault.
   const raw = new Map<string, SHA>();
   for (const entry of s.local) {
-    if (entry.kind === "file" && note(entry.path, s)) raw.set(entry.path, await blobSha(entry.bytes));
+    if (entry.kind === "file" && note(entry.path, s)) {
+      raw.set(entry.path, s.localHashes?.get(entry.path) ?? await blobSha(entry.bytes));
+    }
   }
   const missing = new Map<SHA, number>();
   const trackedArrivals: SHA[] = [];

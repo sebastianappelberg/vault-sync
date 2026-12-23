@@ -6,6 +6,7 @@ import { Notes } from "../src/sync/vault";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { blobSha, plan } from "../src/engine";
+import { sameTracked } from "../src/engine/reconcile";
 import { note } from "../src/engine/paths";
 import type { Snapshot } from "../src/engine";
 import { bytes, copy, file, Fixture, options } from "./engineFixture";
@@ -1274,4 +1275,157 @@ describe("quarantine rescue ReplaceOutcome", () => {
     expect((await f.run()).status).toBe("synced");
     expect(order.slice(0, 2)).toEqual(["save", "release"]);
   });
+});
+
+describe("engine performance and correctness helpers", () => {
+  it("compares tracked arrays structurally without relying on order or JSON serialization", () => {
+    const a = { path: "a.md", base: "aaa", localSha: "bbb", uncertain: ["ccc", "ddd"] };
+    const aReordered = { uncertain: ["ccc", "ddd"], localSha: "bbb", base: "aaa", path: "a.md" };
+    const b = { path: "b.md", base: undefined, localSha: null };
+    const bExplicit = { path: "b.md" as string, localSha: null };
+
+    expect(sameTracked([], [])).toBe(true);
+    expect(sameTracked([a, b], [bExplicit, aReordered])).toBe(true);
+    expect(sameTracked([{ path: "x.md", base: undefined }], [{ path: "x.md" }])).toBe(true);
+
+    // Length, path, and duplicate differences.
+    expect(sameTracked([a], [a, b])).toBe(false);
+    expect(sameTracked([a], [{ ...a, path: "other.md" }])).toBe(false);
+    expect(sameTracked([a, a], [a, b])).toBe(false);
+    expect(sameTracked([a, b], [a, a])).toBe(false);
+
+    // base differences: undefined vs null vs SHA.
+    expect(sameTracked([{ path: "x.md" }], [{ path: "x.md", base: null }])).toBe(false);
+    expect(sameTracked([{ path: "x.md", base: null }], [{ path: "x.md", base: "aaa" }])).toBe(false);
+    expect(sameTracked([{ path: "x.md", base: "aaa" }], [{ path: "x.md", base: "bbb" }])).toBe(false);
+
+    // localSha differences: undefined vs null vs SHA.
+    expect(sameTracked([{ path: "x.md" }], [{ path: "x.md", localSha: null }])).toBe(false);
+    expect(sameTracked([{ path: "x.md", localSha: null }], [{ path: "x.md", localSha: "aaa" }])).toBe(false);
+    expect(sameTracked([{ path: "x.md", localSha: "aaa" }], [{ path: "x.md", localSha: "bbb" }])).toBe(false);
+
+    // uncertain differences: undefined vs [], values, length, order.
+    expect(sameTracked([{ path: "x.md" }], [{ path: "x.md", uncertain: [] }])).toBe(false);
+    expect(sameTracked([a], [{ ...a, uncertain: ["ccc", "eee"] }])).toBe(false);
+    expect(sameTracked([a], [{ ...a, uncertain: ["ccc"] }])).toBe(false);
+    expect(sameTracked([a], [{ ...a, uncertain: ["ddd", "ccc"] }])).toBe(false);
+  });
+
+  it("reuses localHashes in plan() and avoids double-hashing in reconcile()", async () => {
+    const aBytes = bytes("alpha");
+    const bBytes = bytes("beta");
+    const aSha = await blobSha(aBytes);
+    const bSha = await blobSha(bBytes);
+    const baseSnapshot: Snapshot = {
+      ...options,
+      pathKey: path => path,
+      local: [file("a.md", "alpha"), file("b.md", "beta")],
+      tracked: [{ path: "a.md", base: aSha }, { path: "b.md", base: bSha }],
+      remote: {
+        head: "h1",
+        entries: [{ kind: "file", path: "a.md", sha: aSha }, { kind: "file", path: "b.md", sha: bSha }],
+      },
+      blobs: new Map([[aSha, aBytes], [bSha, bBytes]]),
+    };
+
+    const digest = vi.spyOn(crypto.subtle, "digest");
+    try {
+      const full = await plan({ ...baseSnapshot, localHashes: new Map([["a.md", aSha], ["b.md", bSha]]) });
+      expect(digest).toHaveBeenCalledTimes(0);
+      expect(full.local).toEqual([]);
+      expect(full.remote).toEqual([]);
+      expect(full.initial).toEqual([{ path: "a.md", base: aSha }, { path: "b.md", base: bSha }]);
+
+      digest.mockClear();
+      await plan({ ...baseSnapshot, localHashes: new Map([["a.md", aSha]]) });
+      expect(digest).toHaveBeenCalledTimes(1);
+
+      digest.mockClear();
+      await plan(baseSnapshot);
+      expect(digest).toHaveBeenCalledTimes(2);
+
+      const f = new Fixture();
+      f.local = [file("a.md", "alpha"), file("b.md", "beta")];
+      await f.setRemote("a.md", "alpha");
+      await f.setRemote("b.md", "beta");
+      await f.run();
+      digest.mockClear();
+      expect((await f.run()).status).toBe("synced");
+      expect(digest).toHaveBeenCalledTimes(2);
+    } finally {
+      digest.mockRestore();
+    }
+  });
+
+  it("uses vault.holds in covered() instead of extra full scans and falls back when absent", async () => {
+    const setupConflict = async () => {
+      const f = new Fixture();
+      await f.seed();
+      f.local = [file("n.md", "mine")];
+      await f.setRemote("n.md", "theirs");
+      return f;
+    };
+
+    const withHolds = await setupConflict();
+    const scanWithHolds = vi.spyOn(withHolds.ports.vault, "scan");
+    const holdsSpy = vi.fn(async (path: string, expected: Uint8Array) =>
+      withHolds.local.some(e => e.path === path && e.kind === "file" &&
+        e.bytes.length === expected.length && e.bytes.every((byte, i) => byte === expected[i])));
+    withHolds.ports.vault.holds = holdsSpy;
+
+    expect((await withHolds.run()).status).toBe("synced");
+    expect(withHolds.get("n.md")).toBe("theirs");
+    expect(withHolds.get(copy)).toBe("mine");
+    expect(holdsSpy).toHaveBeenCalledTimes(2);
+    expect(holdsSpy).toHaveBeenNthCalledWith(1, copy, bytes("mine"));
+    expect(holdsSpy).toHaveBeenNthCalledWith(2, copy, bytes("mine"));
+
+    const withoutHolds = await setupConflict();
+    const scanWithoutHolds = vi.spyOn(withoutHolds.ports.vault, "scan");
+    expect((await withoutHolds.run()).status).toBe("synced");
+    expect(withoutHolds.get("n.md")).toBe("theirs");
+    expect(withoutHolds.get(copy)).toBe("mine");
+    expect(scanWithoutHolds.mock.calls.length).toBe(scanWithHolds.mock.calls.length + 2);
+  });
+
+  it.each(["pre-replace", "post-replace"] as const)(
+    "replans or recovers safely when vault.holds returns false (%s)", async phase => {
+      const f = new Fixture();
+      await f.seed();
+      f.local = [file("n.md", "mine")];
+      await f.setRemote("n.md", "theirs");
+
+      let injected = false;
+      f.ports.vault.holds = async (path, expected) => {
+        if (!injected && path === copy) {
+          if (phase === "pre-replace") {
+            injected = true;
+            f.local = f.local.map(e => e.path === copy ? file(copy, "edited copy") : e);
+            return false;
+          }
+          if (f.local.some(e => e.path === "n.md" && e.kind === "file" &&
+              new TextDecoder().decode(e.bytes) === "theirs")) {
+            injected = true;
+            f.local = f.local.filter(e => e.path !== copy);
+            return false;
+          }
+        }
+        return f.local.some(e => e.path === path && e.kind === "file" &&
+          e.bytes.length === expected.length && e.bytes.every((byte, i) => byte === expected[i]));
+      };
+
+      const result = await f.run();
+      expect(injected).toBe(true);
+      expect(result.status).toBe("synced");
+      expect(f.get("n.md")).toBe("theirs");
+      if (phase === "pre-replace") {
+        expect(f.get(copy)).toBe("edited copy");
+        expect(f.get(copy.replace(".md", " 2.md"))).toBe("mine");
+      } else {
+        const copies = f.local.filter(e => e.path !== "n.md").map(e =>
+          e.kind === "file" ? new TextDecoder().decode(e.bytes) : "");
+        expect(copies).toContain("mine");
+      }
+    },
+  );
 });

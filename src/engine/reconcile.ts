@@ -18,6 +18,23 @@ function holds(local: LocalEntry[], path: string, bytes: Uint8Array): boolean {
   return local.some(e => e.path === path && e.kind === "file" && same(e.bytes, bytes));
 }
 
+function sameUncertain(a?: SHA[], b?: SHA[]): boolean {
+  return a === b || !!a && !!b && a.length === b.length && a.every((sha, i) => sha === b[i]);
+}
+
+export function sameTracked(a: Tracked[], b: Tracked[]): boolean {
+  if (a.length !== b.length) return false;
+  const byPath = new Map(b.map(t => [t.path, t]));
+  if (byPath.size !== a.length) return false;
+  for (const x of a) {
+    const y = byPath.get(x.path);
+    if (!y) return false;
+    byPath.delete(x.path);
+    if (x.base !== y.base || x.localSha !== y.localSha || !sameUncertain(x.uncertain, y.uncertain)) return false;
+  }
+  return true;
+}
+
 // Queue in the same commit as the effect. A crash during notification
 // can repeat a message but cannot consume it before the UI receives it.
 function enqueue(state: State, conflict: Conflict): State {
@@ -367,7 +384,7 @@ async function verified(git: Git, remote: Tree, local: LocalEntry[], state: Stat
     await fetch(entry.sha);
     if (base && here && base !== here) await fetch(base);
   }
-  return blobs;
+  return { blobs, hashes };
 }
 
 /** Check the complete observation, including the absence of paths about to be deleted on Git. */
@@ -439,8 +456,8 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       await store.save(state);
       state = await deliver(ports, rules, outcome, state);
     }
-    const blobs = await verified(git, remote, local, state, rules);
-    const work = await plan({ ...rules, local, remote, blobs, tracked: state.tracked });
+    const { blobs, hashes } = await verified(git, remote, local, state, rules);
+    const work = await plan({ ...rules, local, remote, blobs, localHashes: hashes, tracked: state.tracked });
     outcome.skipped = work.skipped;
     const manual = !work.approvals.length && vault.manualPull
       ? work.local.filter(action => vault.manualPull!(action)) : [];
@@ -495,7 +512,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       work.conflicts = [];
     }
     if (!work.approvals.length) vault.preflight?.(work.local);
-    const trackingChanged = JSON.stringify(state.tracked) !== JSON.stringify(work.initial);
+    const trackingChanged = !sameTracked(state.tracked, work.initial);
     if (trackingChanged) {
       state = { ...state, tracked: work.initial };
       await store.save(state);
@@ -503,7 +520,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     if (work.approvals.length) return finish(work.approvals);
     for (const action of work.local) {
       const { path, bytes, expected, copy } = action;
-      const covered = async () => !copy || !!expected && holds(await scan(), copy, expected);
+      const covered = async () => !copy || !!expected && (vault.holds ? await vault.holds(copy, expected) : holds(await scan(), copy, expected));
       const pending = {
         kind: "local" as const, action,
         beforeHash: expected && await blobSha(expected),

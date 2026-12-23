@@ -29,6 +29,8 @@ export interface Vault {
   pathKey(path: string): string;
   /** Complete snapshot including folders and obstructions. Throw on incomplete scan. */
   scan(tracked?: Tracked[], placements?: State["notePlacements"]): Promise<LocalEntry[]>;
+  /** Return true only if the exact stored path currently holds a regular file with those exact bytes. */
+  holds?(path: string, expected: Uint8Array): Promise<boolean>;
   /** Atomic, durable, exact spelling including parents. Create missing parents.
    * False means stale (including wrong spelling or occupied slot), no change. */
   replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome>;
@@ -134,6 +136,8 @@ export interface Snapshot extends Options {
   tracked: Tracked[];
   remote: Tree;
   blobs: ReadonlyMap<SHA, Uint8Array>; // verified remote and merge-base bytes
+  /** Optional precomputed Git blob SHA-1 hashes for local managed files, keyed by exact path. */
+  localHashes?: ReadonlyMap<string, SHA>;
 }
 export interface Conflict {
   path: string;
