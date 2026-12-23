@@ -5,8 +5,10 @@ import type { Manual } from "../src/sync/manual";
 import { showSyncStatus, syncNow } from "../src/sync/ui";
 
 const elements: Row[] = [];
+const modals: Array<{ closed: boolean; close(): void }> = [];
 class Row {
   constructor(public textContent = "") {}
+  disabled = false;
   createDiv() { return new Row(); }
   createEl(_tag: string, options?: { text: string }) {
     const row = new Row(options?.text);
@@ -23,23 +25,29 @@ vi.mock("obsidian", () => ({
   Notice: class {},
   Modal: class {
     contentEl = new Row();
+    closed = false;
     setTitle() {}
     open() {}
     onClose() {}
-    close() { this.onClose(); }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.onClose();
+    }
+    constructor() { modals.push(this); }
   },
 }));
 
 test("opening status only observes live changes until Sync now is pressed", async () => {
   vi.useFakeTimers();
-  vi.stubGlobal("window", globalThis);
   try {
     const run = vi.fn(async () => "done" as const);
     const scheduler = new Scheduler(run);
     const manual = vi.spyOn(scheduler, "manual").mockResolvedValue(undefined);
-    const text = () => elements.map(el => el.textContent).join(" ");
+    const before = elements.length;
+    const text = () => elements.slice(before).map(el => el.textContent).join(" ");
     showSyncStatus({ scheduler } as VaultSyncPlugin);
-    await vi.advanceTimersByTimeAsync(1000);
+    expect(vi.getTimerCount()).toBe(0);
     expect(text()).toContain("Automatic sync off");
     expect(run).not.toHaveBeenCalled();
     expect(manual).not.toHaveBeenCalled();
@@ -47,7 +55,7 @@ test("opening status only observes live changes until Sync now is pressed", asyn
     run.mockRejectedValueOnce(Error("private.md"));
     scheduler.foreground(true);
     scheduler.enable(true);
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(0);
     expect(text()).toContain("Next retry");
     expect(text()).not.toContain("private.md");
     await vi.advanceTimersByTimeAsync(5000);
@@ -55,13 +63,63 @@ test("opening status only observes live changes until Sync now is pressed", asyn
     expect(text()).toContain("cause is unknown");
     expect(text()).toContain("Idle");
     scheduler.enable(false);
-    elements.find(el => el.textContent === "Sync now")!.onclick!();
+    elements.slice(before).find(el => el.textContent === "Sync now")!.onclick!();
     expect(manual).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
   } finally {
-    vi.unstubAllGlobals();
     vi.useRealTimers();
   }
+});
+
+test("status updates reactively without timers and unsubscribes on close or stop", async () => {
+  const scheduler = new Scheduler(async () => "done");
+  const before = elements.length;
+  const modalBefore = modals.length;
+  const view = () => elements.slice(before);
+  const text = () => view().map(el => el.textContent).join(" ");
+  const syncButton = () => view().find(el => el.textContent === "Sync now")!;
+
+  showSyncStatus({ scheduler } as VaultSyncPlugin);
+  const modal = modals[modalBefore]!;
+  expect(text()).toContain("Automatic sync off");
+  expect(syncButton().disabled).toBe(false);
+
+  scheduler.network(false);
+  let finish!: (value: "done") => void;
+  const run = scheduler.manual(() => new Promise(resolve => { finish = resolve; }));
+  expect(text()).toContain("Manual sync queued");
+  expect(syncButton().disabled).toBe(true);
+  await Promise.resolve();
+  expect(text()).toContain("Syncing");
+  expect(syncButton().disabled).toBe(true);
+
+  finish("done");
+  await run;
+  expect(text()).not.toContain("None yet");
+  expect(text()).toContain("Last successful full note sync this session");
+  expect(syncButton().disabled).toBe(false);
+
+  scheduler.foreground(true);
+  scheduler.enable(true);
+  expect(text()).toContain("Device reports offline");
+
+  modal.close();
+  const snapshotAfterClose = text();
+  scheduler.network(true);
+  expect(text()).toBe(snapshotAfterClose);
+
+  const beforeSecond = elements.length;
+  const secondModalIndex = modals.length;
+  showSyncStatus({ scheduler } as VaultSyncPlugin);
+  const secondModal = modals[secondModalIndex]!;
+  expect(secondModal.closed).toBe(false);
+  scheduler.stop();
+  expect(secondModal.closed).toBe(true);
+  expect(elements.slice(beforeSecond).map(el => el.textContent).join(" ")).not.toContain("Stopped");
+
+  const thirdModalIndex = modals.length;
+  showSyncStatus({ scheduler } as VaultSyncPlugin);
+  expect(modals[thirdModalIndex]!.closed).toBe(true);
 });
 
 test.each([

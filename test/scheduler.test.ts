@@ -239,3 +239,169 @@ test.each(["done", "history", "approval", "skipped"] as const)(
       lastSuccess: undefined, lastRetry: undefined, nextRetry: undefined, attention: "",
     });
   });
+
+test("subscribe notifies on snapshot transitions and respects unsubscribe", async () => {
+  const { scheduler, run } = fixture();
+  const seen: string[] = [];
+  const nextRetries: Array<number | undefined> = [];
+  const manualPending: boolean[] = [];
+  const unsubscribe = scheduler.subscribe(() => {
+    const snap = scheduler.snapshot();
+    seen.push(snap.state);
+    nextRetries.push(snap.nextRetry);
+    manualPending.push(snap.manualPending);
+  });
+
+  // foreground(true) is a no-op because fixture already set it
+  scheduler.foreground(true);
+  expect(seen).toEqual([]);
+
+  // edit while disabled does not notify
+  scheduler.edit();
+  expect(seen).toEqual([]);
+
+  // enable -> Changes pending -> timer fires -> Syncing -> Idle
+  scheduler.enable(true);
+  expect(seen.at(-1)).toBe("Changes pending");
+  await tick(0);
+  expect(seen).toContain("Syncing");
+  expect(seen.at(-1)).toBe("Idle");
+
+  // edit while enabled schedules debounced run
+  const afterEnable = seen.length;
+  scheduler.edit();
+  expect(seen.slice(afterEnable)).toEqual(["Changes pending"]);
+
+  // poll timer fires -> Checking GitHub -> Idle
+  await tick(2000);
+  await tick(20000);
+  expect(seen).toContain("Checking GitHub");
+  expect(seen.at(-1)).toBe("Idle");
+
+  // retry sets nextRetry and notifies
+  run.mockResolvedValueOnce("retry");
+  scheduler.edit();
+  await tick(2000);
+  expect(seen).toContain("Waiting to retry");
+  expect(nextRetries.some(value => typeof value === "number")).toBe(true);
+
+  // network toggles notify
+  const beforeNetwork = seen.length;
+  scheduler.network(false);
+  expect(seen.slice(beforeNetwork)).toEqual(["Device reports offline"]);
+  scheduler.network(true);
+  expect(seen.at(-1)).toBe("Changes pending");
+  await tick(0);
+  expect(seen.at(-1)).toBe("Idle");
+
+  // manual start/finish notify with manualPending toggling
+  let finishManual!: (result: Result) => void;
+  manualPending.length = 0;
+  const manualRun = scheduler.manual(() => new Promise(resolve => { finishManual = resolve; }));
+  expect(manualPending[0]).toBe(true);
+  expect(seen.at(-1)).toBe("Manual sync queued");
+  await Promise.resolve();
+  expect(seen.at(-1)).toBe("Syncing");
+  finishManual("done");
+  await manualRun;
+  expect(manualPending.at(-1)).toBe(false);
+  expect(seen.at(-1)).toBe("Idle");
+
+  // stop notifies once
+  const beforeStop = seen.length;
+  scheduler.stop();
+  expect(seen.slice(beforeStop)).toEqual(["Stopped"]);
+  scheduler.stop();
+  expect(seen.slice(beforeStop)).toEqual(["Stopped"]);
+
+  // edit after stop does not notify
+  scheduler.edit();
+  expect(seen.slice(beforeStop)).toEqual(["Stopped"]);
+
+  // unsubscribed listener stops receiving notifications
+  const { scheduler: s2 } = fixture();
+  const a: string[] = [];
+  const b: string[] = [];
+  const offA = s2.subscribe(() => a.push(s2.snapshot().state));
+  s2.subscribe(() => b.push(s2.snapshot().state));
+  s2.network(false);
+  offA();
+  s2.network(true);
+  expect(a).toHaveLength(1);
+  expect(b).toHaveLength(2);
+  unsubscribe();
+});
+
+test("subscribe handles listener errors, re-entrant unsubscribe, and re-entrant edit on timer fire", async () => {
+  const { scheduler, run } = fixture();
+  const calls: string[] = [];
+  let offSibling: () => void = () => {};
+  const offSelf = scheduler.subscribe(() => {
+    calls.push("self");
+    offSelf();
+    offSibling();
+  });
+  offSibling = scheduler.subscribe(() => {
+    calls.push("sibling");
+  });
+  scheduler.subscribe(() => {
+    calls.push("throws");
+    throw new Error("listener boom");
+  });
+  scheduler.subscribe(() => {
+    calls.push("after");
+  });
+
+  scheduler.network(false);
+  expect(calls).toEqual(["self", "throws", "after"]);
+
+  calls.length = 0;
+  scheduler.network(true);
+  expect(calls).toEqual(["throws", "after"]);
+
+  // re-entrant edit synchronously during execute start must not cause a concurrent run
+  let finish!: (result: Result) => void;
+  run.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  let editedDuringStart = false;
+  const offEdit = scheduler.subscribe(() => {
+    if (!editedDuringStart && scheduler.snapshot().state === "Syncing") {
+      editedDuringStart = true;
+      scheduler.edit();
+    }
+  });
+  scheduler.enable(true);
+  await tick(0);
+  expect(editedDuringStart).toBe(true);
+  expect(run).toHaveBeenCalledTimes(1);
+  // keep the first run pending past the 2s edit debounce to catch missing running guard
+  await tick(5000);
+  expect(run).toHaveBeenCalledTimes(1);
+  finish("done");
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(2);
+  offEdit();
+
+  // re-entrant manual() synchronously during execute start must wait for the active run
+  let finishSecond!: (result: Result) => void;
+  run.mockImplementationOnce(() => new Promise(resolve => { finishSecond = resolve; }));
+  const manualTask = vi.fn(async (): Promise<Result> => "done");
+  let manualTriggered = false;
+  let manualPromise: Promise<void> | undefined;
+  const offManual = scheduler.subscribe(() => {
+    if (!manualTriggered && scheduler.snapshot().state === "Syncing") {
+      manualTriggered = true;
+      manualPromise = scheduler.manual(manualTask);
+    }
+  });
+  scheduler.edit();
+  await tick(2000);
+  expect(manualTriggered).toBe(true);
+  expect(manualPromise).toBeDefined();
+  expect(run).toHaveBeenCalledTimes(3);
+  await tick(5000);
+  expect(manualTask).not.toHaveBeenCalled();
+  finishSecond("done");
+  await manualPromise;
+  expect(manualTask).toHaveBeenCalledOnce();
+  offManual();
+});

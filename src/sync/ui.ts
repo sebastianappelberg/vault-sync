@@ -1,5 +1,5 @@
 declare function require(module: "fs"): { promises: NonNullable<ConstructorParameters<typeof Notes>[1]> };
-import { Modal, Notice, Platform, Setting } from "obsidian";
+import { Modal, Notice, Platform, Setting, type TextComponent } from "obsidian";
 import { parseRepository } from "../github/http";
 import { syncKeyUrl } from "../github/keyTemplate";
 import { replaceSyncKey } from "./connectionKey";
@@ -282,44 +282,46 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
       }
       window.open(syncKeyUrl(repo.owner, repo.repo, plugin.settings.deviceName || "Device"), "_blank", "noopener,noreferrer");
     }));
+  let keyInput: TextComponent | undefined;
   new Setting(container).setName(existing ? "Renew sync key" : "Separate sync key")
     .setDesc(plugin.hasSecretStorage() ? "Paste the key here. Saved in Obsidian secret storage after verification." : "Held in memory only. Re-enter after restarting.")
     .addText(t => {
+      keyInput = t;
       t.inputEl.type = "password";
       t.inputEl.autocomplete = "off";
       t.onChange(v => { key = v.trim(); });
-      new Setting(container).setName("Verify access")
-        .setDesc("Checks access with an empty Git blob without uploading vault files. New connections start with automatic sync off. Changing repositories starts with no shared history.")
-        .addButton(b => b.setButtonText("Verify and connect").onClick(async () => {
-          const token = key, repo = name;
-          const cancelled = new Error("Cancelled");
-          try {
-            const connect = (generation?: string) => plugin.manual.exclusive(async () => {
-              if (connection(plugin.app)?.generation !== existing?.generation)
-                throw new SyncError("Connection changed. Reopen settings before continuing.");
-              await plugin.manual.setup(repo, token, () => replaceSyncKey(plugin, token), generation, async () => {
-                if (!await confirmReset(plugin, repo, true)) throw cancelled;
-              });
-            });
-            try { await connect(); }
-            catch (error) {
-              if (!(error instanceof MissingJournal)) throw error;
-              if (!await confirmReset(plugin, repo)) return;
-              await connect(error.generation);
-            }
-            plugin.refreshAuto();
-            key = "";
-            t.setValue("");
-            container.empty();
-            setup(container, plugin);
-            new Notice(plugin.autoEnabled() ? "Connected. Automatic sync enabled." : "Connected. Run Sync now when ready.");
-          } catch (error) {
-            if (error === cancelled) return;
-            new Notice(error instanceof SyncError ? error.message :
-              "Could not finish connecting. Check network and storage, then reopen settings to verify the connection.", 10000);
-          }
-        }));
     });
+  new Setting(container).setName("Verify access")
+    .setDesc("Checks access with an empty Git blob without uploading vault files. New connections start with automatic sync off. Changing repositories starts with no shared history.")
+    .addButton(b => b.setButtonText("Verify and connect").onClick(async () => {
+      const token = key, repo = name;
+      const cancelled = new Error("Cancelled");
+      try {
+        const connect = (generation?: string) => plugin.manual.exclusive(async () => {
+          if (connection(plugin.app)?.generation !== existing?.generation)
+            throw new SyncError("Connection changed. Reopen settings before continuing.");
+          await plugin.manual.setup(repo, token, () => replaceSyncKey(plugin, token), generation, async () => {
+            if (!await confirmReset(plugin, repo, true)) throw cancelled;
+          });
+        });
+        try { await connect(); }
+        catch (error) {
+          if (!(error instanceof MissingJournal)) throw error;
+          if (!await confirmReset(plugin, repo)) return;
+          await connect(error.generation);
+        }
+        plugin.refreshAuto();
+        key = "";
+        keyInput?.setValue("");
+        container.empty();
+        setup(container, plugin);
+        new Notice(plugin.autoEnabled() ? "Connected. Automatic sync enabled." : "Connected. Run Sync now when ready.");
+      } catch (error) {
+        if (error === cancelled) return;
+        new Notice(error instanceof SyncError ? error.message :
+          "Could not finish connecting. Check network and storage, then reopen settings to verify the connection.", 10000);
+      }
+    }));
   if (existing) {
     if (Platform.isDesktopApp || Platform.isAndroidApp) {
       new Setting(container).setName("Automatic note sync on this device")
@@ -390,8 +392,8 @@ export function showSyncStatus(plugin: VaultSyncPlugin) {
       (status.lastSuccess === undefined ? "None yet" : new Date(status.lastSuccess).toLocaleString()));
     button.disabled = status.manualPending;
   }
-  const timer = window.setInterval(refresh, 500);
-  modal.onClose = () => window.clearInterval(timer);
+  const unsubscribe = plugin.scheduler.subscribe(refresh);
+  modal.onClose = unsubscribe;
   modal.open();
   refresh();
 }
