@@ -4,6 +4,36 @@ import { note, parents, Slots, type PathRules } from "./paths";
 import { plan } from "./plan";
 import type { Approval, Backup, Conflict, Git, LocalAction, LocalEntry, Options, Outcome, Ports, Publication, ReplaceOutcome, Rescue, SHA, State, Tracked, Tree } from "./types";
 
+export const MAX_BLOB_CONCURRENCY = 5;
+
+export async function runBounded<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  let hasError = false;
+  let firstError: unknown;
+  const worker = async () => {
+    while (!hasError && next < items.length) {
+      const item = items[next++]!;
+      try {
+        await fn(item);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+  const workers = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: workers }, worker));
+  if (hasError) throw firstError;
+}
+
 function didLand(outcome: ReplaceOutcome): boolean {
   return typeof outcome === "boolean" ? outcome : outcome.landed;
 }
@@ -370,20 +400,20 @@ async function verified(git: Git, remote: Tree, local: LocalEntry[], state: Stat
     hashes.set(entry.path, sha);
     blobs.set(sha, entry.bytes);
   }
-  async function fetch(sha: SHA) {
-    if (blobs.has(sha)) return;
-    const bytes = await git.blob(sha);
-    if (await blobSha(bytes) !== sha) throw new Error("Git blob SHA mismatch");
-    blobs.set(sha, bytes);
-  }
+  const needed = new Set<SHA>();
   for (const entry of remote.entries) {
     if (entry.kind !== "file" || !note(entry.path, options)) continue;
     const base = bases.get(entry.path);
     const here = hashes.get(entry.path);
     if (base === entry.sha || here === entry.sha) continue;
-    await fetch(entry.sha);
-    if (base && here && base !== here) await fetch(base);
+    if (!blobs.has(entry.sha)) needed.add(entry.sha);
+    if (base && here && base !== here && !blobs.has(base)) needed.add(base);
   }
+  await runBounded([...needed], MAX_BLOB_CONCURRENCY, async sha => {
+    const bytes = await git.blob(sha);
+    if (await blobSha(bytes) !== sha) throw new Error("Git blob SHA mismatch");
+    blobs.set(sha, bytes);
+  });
   return { blobs, hashes };
 }
 

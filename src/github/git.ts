@@ -1,4 +1,5 @@
 import { blobSha, type Git, type Change, type Tree, type RemoteEntry } from "../engine";
+import { MAX_BLOB_CONCURRENCY, runBounded } from "../engine/reconcile";
 import { API, apiHeaders, header, parseRepository, type Http } from "./http";
 import { SyncError } from "../sync/error";
 
@@ -127,9 +128,10 @@ export class GitHub implements Git {
     return bytes; // reconcile checks the Git hash
   }
 
-  private async upload(bytes: Uint8Array) {
+  private async upload(bytes: Uint8Array, expectedSha?: string) {
+    const expected = expectedSha ?? await blobSha(bytes);
     const result = await this.request("/git/blobs", "POST", { encoding: "base64", content: encode(bytes) });
-    check(result.sha === await blobSha(bytes));
+    check(result.sha === expected);
     return result.sha as string;
   }
 
@@ -137,16 +139,30 @@ export class GitHub implements Git {
     await this.identity();
     const base = this.snapshot;
     check(base?.head === parent);
+    const existingBlobs = new Set<string>();
+    for (const value of base.leaves.values()) {
+      if (value.startsWith("100644") || value.startsWith("100755"))
+        existingBlobs.add(value.slice(6));
+    }
     const expected = new Map(base.leaves);
-    const tree = [];
+    const tree: { path: string; mode: string; type: "blob"; sha: string | null }[] = [];
+    const uploads = new Map<string, Uint8Array>();
     for (const { path, bytes } of changes) {
       const mode = expected.get(path)?.slice(0, 6) ?? "100644";
       check(mode === "100644" || mode === "100755");
-      const hash = bytes ? await this.upload(bytes) : null;
-      if (hash) expected.set(path, mode + hash);
-      else check(expected.delete(path));
-      tree.push({ path, mode, type: "blob", sha: hash });
+      if (bytes) {
+        const hash = await blobSha(bytes);
+        if (!existingBlobs.has(hash) && !uploads.has(hash)) uploads.set(hash, bytes);
+        expected.set(path, mode + hash);
+        tree.push({ path, mode, type: "blob", sha: hash });
+      } else {
+        check(expected.delete(path));
+        tree.push({ path, mode, type: "blob", sha: null });
+      }
     }
+    await runBounded([...uploads], MAX_BLOB_CONCURRENCY, async ([hash, bytes]) => {
+      await this.upload(bytes, hash);
+    });
     const root = sha((await this.request("/git/trees", "POST", { base_tree: base.root, tree })).sha);
     const result = await this.request("/git/commits", "POST", { message, tree: root, parents: [parent] });
     check(result.parents.length === 1 && result.parents[0].sha === parent);

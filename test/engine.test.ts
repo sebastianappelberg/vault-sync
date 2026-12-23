@@ -6,7 +6,7 @@ import { Notes } from "../src/sync/vault";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { blobSha, plan } from "../src/engine";
-import { sameTracked } from "../src/engine/reconcile";
+import { runBounded, sameTracked } from "../src/engine/reconcile";
 import { note } from "../src/engine/paths";
 import type { Snapshot } from "../src/engine";
 import { bytes, copy, file, Fixture, options } from "./engineFixture";
@@ -1428,4 +1428,259 @@ describe("engine performance and correctness helpers", () => {
       }
     },
   );
+});
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+describe("bounded parallel blob downloads", () => {
+  it("fetches distinct remote blobs with max 5 in flight and writes all files accurately", async () => {
+    const f = new Fixture();
+    const total = 12;
+    const expected = new Map<string, string>();
+    for (let i = 0; i < total; i++) {
+      const path = `note-${i.toString().padStart(2, "0")}.md`;
+      const content = `remote-content-${i}`;
+      await f.setRemote(path, content);
+      expected.set(path, content);
+    }
+
+    const origBlob = f.ports.git.blob;
+    const fetched: string[] = [];
+    const waiting: ReturnType<typeof deferred>[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let started = 0;
+
+    f.ports.git.blob = async sha => {
+      fetched.push(sha);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      started++;
+      const gate = deferred();
+      waiting.push(gate);
+      if (waiting.length === 5 || started === total) {
+        const batch = waiting.splice(0);
+        for (const item of batch.reverse()) item.resolve();
+      }
+      try {
+        await gate.promise;
+        return await origBlob(sha);
+      } finally {
+        inFlight--;
+      }
+    };
+
+    try {
+      expect((await f.run()).status).toBe("synced");
+    } finally {
+      for (const item of waiting.splice(0)) item.resolve();
+    }
+
+    expect(maxInFlight).toBe(5);
+    expect(fetched).toHaveLength(total);
+    expect(new Set(fetched).size).toBe(total);
+    for (const [path, content] of expected) {
+      expect(f.local).toContainEqual(file(path, content));
+    }
+  });
+
+  it("deduplicates remote, locally present, and shared merge-base blob fetches", async () => {
+    const f = new Fixture();
+    const sharedBase = "line-a\nline-b\nline-c";
+    const baseSha = await blobSha(bytes(sharedBase));
+    const sharedRemote = "shared remote body";
+    const sharedRemoteSha = await blobSha(bytes(sharedRemote));
+    const localContent = "already on device";
+    const localSha = await blobSha(bytes(localContent));
+
+    f.blobs.set(baseSha, bytes(sharedBase));
+    f.state = {
+      tracked: [
+        { path: "m1.md", base: baseSha },
+        { path: "m2.md", base: baseSha },
+      ],
+    };
+    f.local = [
+      file("local-only.md", localContent),
+      file("m1.md", "local-1\nline-b\nline-c"),
+      file("m2.md", "local-2\nline-b\nline-c"),
+    ];
+    await f.setRemote("dup1.md", sharedRemote);
+    await f.setRemote("dup2.md", sharedRemote);
+    await f.setRemote("copy-of-local.md", localContent);
+    await f.setRemote("m1.md", "line-a\nline-b\nremote-1");
+    await f.setRemote("m2.md", "line-a\nline-b\nremote-2");
+
+    const fetched: string[] = [];
+    const origBlob = f.ports.git.blob;
+    f.ports.git.blob = async sha => {
+      fetched.push(sha);
+      return origBlob(sha);
+    };
+
+    expect((await f.run()).status).toBe("synced");
+
+    const expectedRemote1 = await blobSha(bytes("line-a\nline-b\nremote-1"));
+    const expectedRemote2 = await blobSha(bytes("line-a\nline-b\nremote-2"));
+    expect(new Set(fetched).size).toBe(fetched.length);
+    expect(fetched).not.toContain(localSha);
+    expect(fetched.filter(s => s === sharedRemoteSha)).toHaveLength(1);
+    expect(fetched.filter(s => s === baseSha)).toHaveLength(1);
+    expect(fetched.sort()).toEqual([sharedRemoteSha, baseSha, expectedRemote1, expectedRemote2].sort());
+    expect(f.local).toContainEqual(file("m1.md", "local-1\nline-b\nremote-1"));
+    expect(f.local).toContainEqual(file("m2.md", "local-2\nline-b\nremote-2"));
+  });
+
+  it("rejects on SHA mismatch after in-flight siblings settle, without writing or exceeding retry concurrency", async () => {
+    const f = new Fixture();
+    const total = 10;
+    for (let i = 0; i < total; i++) {
+      await f.setRemote(`p-${i}.md`, `payload-${i}`);
+    }
+    const corruptSha = await blobSha(bytes("payload-0"));
+    f.blobs.set(corruptSha, bytes("tampered"));
+
+    const origBlob = f.ports.git.blob;
+    const firstBatch = new Map<string, ReturnType<typeof deferred>>();
+    const retryWaiting: ReturnType<typeof deferred>[] = [];
+    const batchFull = deferred();
+    let mode: "fail" | "retry" = "fail";
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let started = 0;
+    let retryStarted = 0;
+
+    f.ports.git.blob = async sha => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const gate = deferred();
+      if (mode === "fail") {
+        started++;
+        firstBatch.set(sha, gate);
+        if (firstBatch.size === 5) batchFull.resolve();
+      } else {
+        retryStarted++;
+        retryWaiting.push(gate);
+        if (retryWaiting.length === 5 || retryStarted === total) {
+          const batch = retryWaiting.splice(0);
+          for (const item of batch.reverse()) item.resolve();
+        }
+      }
+      try {
+        await gate.promise;
+        return await origBlob(sha);
+      } finally {
+        inFlight--;
+      }
+    };
+
+    let settled = false;
+    let inFlightAtReject = -1;
+    const attempt = f.run().then(
+      () => {
+        settled = true;
+        return null;
+      },
+      err => {
+        settled = true;
+        inFlightAtReject = inFlight;
+        return err as unknown;
+      },
+    );
+
+    try {
+      await batchFull.promise;
+      expect(inFlight).toBe(5);
+      // Release only the corrupt blob; the 4 siblings stay in flight.
+      const corruptGate = firstBatch.get(corruptSha);
+      expect(corruptGate).toBeDefined();
+      corruptGate!.resolve();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(settled).toBe(false);
+      expect(inFlight).toBe(4);
+
+      for (const [sha, gate] of firstBatch) {
+        if (sha !== corruptSha) gate.resolve();
+      }
+      const error = await attempt;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain("Git blob SHA mismatch");
+      expect(inFlightAtReject).toBe(0);
+      expect(inFlight).toBe(0);
+      expect(started).toBe(5);
+      expect(f.writes).toBe(0);
+
+      // Immediate retry after repairing the blob must stay bounded to 5 in flight.
+      f.blobs.set(corruptSha, bytes("payload-0"));
+      mode = "retry";
+      expect((await f.run()).status).toBe("synced");
+      expect(maxInFlight).toBe(5);
+      for (let i = 0; i < total; i++) {
+        expect(f.local).toContainEqual(file(`p-${i}.md`, `payload-${i}`));
+      }
+    } finally {
+      for (const gate of firstBatch.values()) gate.resolve();
+      for (const item of retryWaiting.splice(0)) item.resolve();
+    }
+  });
+
+  it("runBounded waits for all in-flight failures to settle and rethrows the first error", async () => {
+    const items = [0, 1, 2, 3, 4, 5, 6];
+    const gates = items.map(() => deferred());
+    const started: number[] = [];
+    const batchFull = deferred();
+    const firstErr = new Error("first failure");
+    const secondErr = new Error("second failure");
+    let inFlight = 0;
+    let settled = false;
+    let inFlightAtReject = -1;
+
+    const task = runBounded(items, 3, async item => {
+      started.push(item);
+      inFlight++;
+      if (started.length === 3) batchFull.resolve();
+      try {
+        await gates[item]!.promise;
+        if (item === 0) throw firstErr;
+        if (item === 1) throw secondErr;
+      } finally {
+        inFlight--;
+      }
+    }).then(
+      () => {
+        settled = true;
+        return null;
+      },
+      err => {
+        settled = true;
+        inFlightAtReject = inFlight;
+        return err as unknown;
+      },
+    );
+
+    try {
+      await batchFull.promise;
+      gates[0]!.resolve();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(settled).toBe(false);
+      expect(inFlight).toBe(2);
+
+      gates[1]!.resolve();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(settled).toBe(false);
+      expect(inFlight).toBe(1);
+
+      gates[2]!.resolve();
+      const error = await task;
+      expect(error).toBe(firstErr);
+      expect(inFlightAtReject).toBe(0);
+      expect(started).toEqual([0, 1, 2]);
+    } finally {
+      for (const gate of gates) gate.resolve();
+    }
+  });
 });
