@@ -9,7 +9,7 @@ import { Manual } from "../src/sync/manual";
 import { syncResult } from "../src/sync/scheduler";
 import { connection, Journal } from "../src/sync/store";
 import { Notes } from "../src/sync/vault";
-import { bytes, decode, device, libraryDevice, libraryServer, reviewDevice } from "./manualHarness";
+import { cached, bytes, decode, device, libraryDevice, libraryServer, reviewDevice } from "./manualHarness";
 
 test("library opt-in, offline retry, duplicate books, move and reviewed removal after lost replies", async () => {
   const { s, count, index } = await libraryServer();
@@ -514,6 +514,20 @@ test.each(["unchanged", "advanced"])("F10 crash before PATCH never confirms an u
   expect(index()["book.pdf"].sha256).toBe(digest(bytes("new")));
   expect(count()).toBe(1);
   expect((await new Journal(connection(d.app)!).load()).libraryPushes).toBeUndefined();
+});
+
+test.each([true, false])("cached answers never hide an uploaded book or its index (ETag %s)", async tagged => {
+  const { s, count, index } = await libraryServer();
+  cached(s, tagged);
+  const d = await libraryDevice(s);
+  for (const name of ["One.pdf", "Two.pdf"]) {
+    d.files.set(name, bytes(name));
+    await d.sync();
+    expect(index()[name].sha256).toBe(digest(bytes(name)));
+    expect(syncResult(await d.run())).toBe("done");
+  }
+  expect(count()).toBe(2);
+  expect(s.pushes).toBe(2);
 });
 
 test("a confirmed library push protects the next run from its stale parent without skipping note checks", async () => {

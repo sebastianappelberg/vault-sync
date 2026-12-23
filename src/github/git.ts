@@ -1,6 +1,6 @@
 import { blobSha, type Git, type Change, type Tree, type RemoteEntry } from "../engine";
 import { MAX_BLOB_CONCURRENCY, runBounded } from "../engine/reconcile";
-import { API, apiHeaders, header, parseRepository, type Http } from "./http";
+import { API, apiHeaders, freshHeaders, header, parseRepository, type Http } from "./http";
 import { SyncError } from "../sync/error";
 
 function check(valid: unknown): asserts valid {
@@ -20,7 +20,7 @@ function encode(bytes: Uint8Array): string {
 export interface MainRef { head: string; etag?: string }
 
 async function readMain(http: Http, name: string, token: string, previous?: MainRef): Promise<MainRef> {
-  const headers = apiHeaders(token);
+  const headers = freshHeaders(token);
   if (previous?.etag) headers["If-None-Match"] = previous.etag;
   const response = await http({ url: API + "/repos/" + name + "/git/ref/heads/main", method: "GET", headers });
   if (response.status === 304 && previous?.etag) return previous;
@@ -35,7 +35,7 @@ interface Listing extends Tree {
   leaves: Map<string, string>;
 }
 
-/** One client per run. Only immutable objects are cached. */
+/** One client per run. Only immutable objects are cached. The head is always revalidated. */
 export class GitHub implements Git {
   private snapshot?: Listing;
   private constructor(private http: Http, readonly name: string, private token: string, private id?: number) {}
@@ -56,7 +56,9 @@ export class GitHub implements Git {
 
   private async request(path: string, method = "GET", data?: unknown) {
     const response = await this.http({
-      url: API + "/repos/" + this.name + path, method, headers: apiHeaders(this.token),
+      url: API + "/repos/" + this.name + path, method,
+      // Only the repository itself can change here. The rest is addressed by SHA.
+      headers: path ? apiHeaders(this.token) : freshHeaders(this.token),
       ...(data ? { body: JSON.stringify(data), contentType: "application/json" } : {}),
     });
     if (method === "PATCH" && [409, 422].includes(response.status)) return null;
@@ -114,7 +116,8 @@ export class GitHub implements Git {
   }
 
   async tree() {
-    this.main = await readMain(this.http, this.name, this.token);
+    // The ETag keeps repeated checks off the rate limit: GitHub doesn't count a 304.
+    this.main = await readMain(this.http, this.name, this.token, this.main);
     const { head } = this.main;
     if (this.snapshot?.head !== head) this.snapshot = await this.listing(head);
     return this.snapshot;

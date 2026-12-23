@@ -66,6 +66,16 @@ export function apiHeaders(token: string, accept = "application/vnd.github+json"
   return { Authorization: `Bearer ${token}`, Accept: accept, "X-GitHub-Api-Version": "2022-11-28" };
 }
 
+/**
+ * For anything on GitHub that can change. GitHub lets answers be reused for 60 seconds, and
+ * Electron's network layer (under desktop Obsidian) does so: without this, a read just after a push can still name the old head.
+ * `no-store` doesn't help, as an answer that's already cached is still used.
+ * Not for `fetch` to api.github.com, whose CORS rules refuse this header.
+ */
+export function freshHeaders(token: string): Record<string, string> {
+  return { ...apiHeaders(token), "Cache-Control": "no-cache" };
+}
+
 /** Parses `owner/name`, a GitHub URL, or `git@github.com:owner/name.git`. */
 export function parseRepository(input: string): { owner: string; repo: string } | null {
   const m = input

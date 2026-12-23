@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect, vi } from "vitest";
 import type { Vault } from "obsidian";
 import { blobSha, type Outcome } from "../src/engine";
-import type { Http } from "../src/github/http";
+import type { Http, HttpResponse } from "../src/github/http";
 import { digest } from "../src/library/assets";
 import type { LibraryReview, Selection } from "../src/library/sync";
 import { Manual } from "../src/sync/manual";
@@ -141,6 +141,29 @@ export async function server() {
   const s = new Server();
   await s.put("README.md", "initial", "100755");
   return s;
+}
+
+// Electron's network layer reuses a GET answer for GitHub's 60 seconds.
+// Measured in Electron: no-cache and an explicit If-None-Match reach the
+// server, no-store doesn't. Only a tagged server can answer 304.
+export function cached(s: Server, tagged: boolean) {
+  const http = s.http, saved = new Map<string, HttpResponse>();
+  let reused = 0, unchanged = 0;
+  s.http = async req => {
+    if ((req.method ?? "GET") !== "GET" || req.headers?.Range) return http(req);
+    const known = req.headers?.["If-None-Match"];
+    const hit = saved.get(req.url);
+    if (hit && !known && req.headers?.["Cache-Control"] !== "no-cache") { reused++; return hit; }
+    let response = await http(req);
+    if (tagged && response.status === 200 && req.url.endsWith("/git/ref/heads/main")) {
+      const etag = '"' + JSON.parse(response.text).object.sha + '"';
+      if (known === etag) { unchanged++; return respond(304); }
+      response = { ...response, headers: { ...response.headers, ETag: etag } };
+    }
+    saved.set(req.url, response);
+    return response;
+  };
+  return { reused: () => reused, unchanged: () => unchanged };
 }
 
 export async function staleAfterUpload(s: Server, root: string, run: () => Promise<Outcome>) {

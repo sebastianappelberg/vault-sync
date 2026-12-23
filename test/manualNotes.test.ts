@@ -10,7 +10,7 @@ import { Notes } from "../src/sync/vault";
 import { AndroidHost } from "./androidHost";
 import { respond } from "./fakeHttp";
 import { macHost } from "./macHost";
-import { bytes, decode, device, server, staleAfterUpload } from "./manualHarness";
+import { bytes, cached, decode, device, server, staleAfterUpload } from "./manualHarness";
 
 test.skipIf(process.platform === "win32")("Mac keeps a new note across stale main reads after upload", async () => {
   const s = await server(), d = await device(s), mac = await macHost();
@@ -406,6 +406,24 @@ test("idle main checks use the reconciled ETag, bypass unchanged main for recove
   expect(await d.manual.unchanged("fake")).toBe(false);
   expect((await d.run()).status).toBe("synced");
   expect(decode(d.files.get("new.md"))).toBe("incoming");
+});
+
+test.each([true, false])("a cached answer for main never hides an upload or a remote edit (ETag %s)", async tagged => {
+  const s = await server(), cache = cached(s, tagged);
+  const d = await device(s);
+  for (const text of ["first", "second"]) {
+    d.files.set(text + ".md", bytes(text));
+    expect((await d.run()).status).toBe("synced");
+    expect(s.read(text + ".md")).toBe(text);
+  }
+  expect(s.pushes).toBe(2);
+  await s.put("remote.md", "incoming");
+  expect((await d.run()).status).toBe("synced");
+  expect(decode(d.files.get("remote.md"))).toBe("incoming");
+  expect(cache.unchanged() > 0).toBe(tagged);
+  // An older main than the recorded one still stops the sync.
+  s.staleHead = [...s.parents].find(([head]) => head === s.head)![1];
+  expect(await d.run()).toMatchObject({ status: "retry", retryReason: "history" });
 });
 
 test("missing recovery flag prevents idle skips and stops sync without backfill", async () => {

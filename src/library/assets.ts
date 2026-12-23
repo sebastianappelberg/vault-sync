@@ -1,7 +1,7 @@
 import type { Chunks } from "./chunks";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { API, UPLOADS, apiHeaders, header, type Http } from "../github/http";
+import { API, UPLOADS, apiHeaders, freshHeaders, header, type Http } from "../github/http";
 import { SyncError } from "../sync/error";
 import { sha256Hex } from "../sync/hash";
 import { check, filename, type RecordEntry } from "./index";
@@ -22,7 +22,7 @@ export class Assets {
     const rows: T[] = [], seen = new Set<number>();
     for (let page = 1; ; page++) {
       const result = await this.http({ url: API + "/repos/" + this.repo + path + "?per_page=100&page=" + page,
-        headers: apiHeaders(this.token) });
+        headers: freshHeaders(this.token) });
       check(result.status === 200);
       const items = JSON.parse(result.text);
       check(Array.isArray(items));

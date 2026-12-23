@@ -4,7 +4,7 @@ Use only synthetic files, three disposable vaults and one dedicated private GitH
 
 ## Round 1 — Everyday sync
 
-Use current Obsidian with default vault settings on a Mac (local APFS on the home volume), Windows (local NTFS subfolder) and Android (internal shared storage under `/storage/emulated/0/`). Install [Forge Vault Sync 0.3.12](#installation-and-status) on all three devices for both rounds. Initialize `main` with a README.
+Use current Obsidian with default vault settings on a Mac (local APFS on the home volume), Windows (local NTFS subfolder) and Android (internal shared storage under `/storage/emulated/0/`). Install [Forge Vault Sync 0.3.13](#installation-and-status) on all three devices for both rounds. Initialize `main` with a README.
 
 1. **Connect the desktops independently.** On the Mac, enter `owner/repository` under **Private repository** in Forge Vault Sync settings. Choose **Create key** (366 days). On GitHub manually choose **Only select repositories**, select just the test repository and check Contents read and write access. Enter the key under **Separate sync key**, name the device and choose **Verify and connect**. Connect Windows to the same repository with its own key and a distinct name.
 2. **Add Android from the Mac.** In the connected Mac vault, choose **Settings → Forge Vault Sync → Add a device** or run **Add a device** from the command palette. **Create setup link** displays an encrypted link and QR code. Use the tablet’s camera to scan the QR code. If it can’t scan or the link won’t open, go to **Settings → Forge Vault Sync → Add a device** in the disconnected Android vault and paste the encrypted link. On the Mac, choose **Show separate code**. Keep the two parts private and separate. Enter the code on the tablet and choose **Review setup**. Confirm the repository and a distinct device name, then **Verify and connect**. Automatic sync should still be off and no notes should have moved.
@@ -28,7 +28,7 @@ Record OS, Obsidian and plugin versions, unexpected behavior and sanitized messa
 
 ### Installation and status
 
-Use [BRAT](../README.md#install-with-brat) only after the 0.3.12 release is published. For a local 0.3.12 build copy `main.js`, `manifest.json` and `styles.css` to `.obsidian/plugins/forge-vault-sync/` in each vault and enable the plugin. Verification checks write access with an unreferenced empty Git blob. Without secret storage, re-enter the key for the same repository after restarting. Keep diagnostics on a separate test repository and key.
+Use [BRAT](../README.md#install-with-brat) only after the 0.3.13 release is published. For a local 0.3.13 build copy `main.js`, `manifest.json` and `styles.css` to `.obsidian/plugins/forge-vault-sync/` in each vault and enable the plugin. Verification checks write access with an unreferenced empty Git blob. Without secret storage, re-enter the key for the same repository after restarting. Keep diagnostics on a separate test repository and key.
 
 For independent revocation, create a separate key on each device. If GitHub reports an expiry date, the plugin warns when 14 days or fewer remain. Use **Renew sync key** and **Verify and connect** for the same repository to preserve sync history. Replace a shared key on every device using it before revoking the old one.
 
@@ -36,15 +36,15 @@ Automatic note sync starts off for new connections. Enabling it starts a run. St
 
 Reviews and manual pulls pause automatic runs. **Paths skipped** allows other notes to continue. Use **Sync now** for details, approvals and library transfers. Conflict and recovery notices can still appear. Turning off scheduling lets the current run finish.
 
-### Upgrading to 0.3.12
+### Upgrading to 0.3.12 or later
 
 A vault first synced with 0.3.10 or earlier can stop with **Unsupported journal**, even if it has since run 0.3.11. Nothing is reset or deleted, but **Verify and connect** cannot continue in that vault. Back up the old vault and GitHub separately, connect a new empty vault to the same repository and choose **Sync now**. Then compare it with the old vault and copy over anything that never reached GitHub. Keep the old vault until you have checked everything.
 
-After a downgrade to 0.3.11, recovery versions saved by 0.3.12 stay on the device but are not shown. Install 0.3.12 again to see them.
+After a downgrade to 0.3.11, recovery versions saved by 0.3.12 or later stay on the device but are not shown. Install the newer version again to see them.
 
 ### Bulk review and history
 
-A history warning means the plugin could not verify that `main` includes the recorded commit. Check the branch history before retrying. Keep the journal intact.
+A history warning means the plugin could not verify that `main` includes the recorded commit. On computers, versions before 0.3.13 could show it by mistake right after an upload. If it persists in 0.3.13 or later, check the branch history before retrying. Keep the journal intact.
 
 With at least five files on the affected side, changes to more than a fifth trigger review for incoming replacements and removals or outgoing deletions. Matching additions can offset deletions for moves. Renames sync as removal plus addition. An edit beats a deletion, so a remote edit can restore the old name.
 
