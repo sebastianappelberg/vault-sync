@@ -25,6 +25,7 @@ export interface ChildCommitOptions {
   header?: Uint8Array;
   stream?: VerifiedStream;
   casMissExitCode?: number;
+  caseInsensitiveHash?: boolean;
 }
 
 export async function runVerifiedChild(
@@ -35,7 +36,7 @@ export async function runVerifiedChild(
   // Wait for the exclusive stage (when streaming) before sending bytes and for
   // flushed readback / locked verification (ack 2) before journaling. A pipe
   // write callback only confirms acceptance by Node.
-  const { header, stream, casMissExitCode } = options;
+  const { header, stream, casMissExitCode, caseInsensitiveHash = false } = options;
   const protocolFailed = Symbol("protocolFailed");
   let ready!: () => void, verified!: () => void;
   const opened = new Promise<void>(resolve => { ready = resolve; });
@@ -115,7 +116,8 @@ export async function runVerifiedChild(
         digest.update(bytes);
         await writeChunk(bytes);
       });
-      if (total !== size || bytesToHex(digest.digest()) !== hash.toLowerCase()) {
+      const expectedHash = caseInsensitiveHash ? hash.toLowerCase() : hash;
+      if (total !== size || bytesToHex(digest.digest()) !== expectedHash) {
         clientError = true;
         throw new Error();
       }

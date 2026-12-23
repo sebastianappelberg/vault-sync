@@ -1,10 +1,7 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Connection } from "../sync/store";
 import { SyncError } from "../sync/error";
+import { sha256Hex } from "../sync/hash";
 import type { RecordEntry } from "./index";
-
-const digest = (data: ArrayBuffer) => bytesToHex(sha256(new Uint8Array(data)));
 
 // Keep binary data out of the note journal. Each strict transaction clones at
 // most one range. Its key, bytes and checksum are committed together.
@@ -37,12 +34,12 @@ export class Chunks {
   async read(start: number, length: number): Promise<ArrayBuffer | undefined> {
     const row = await this.transaction(false, store => store.get([this.slot, start]));
     if (row?.binding === this.binding && row.data instanceof ArrayBuffer &&
-        row.data.byteLength === length && digest(row.data) === row.hash) return row.data;
+        row.data.byteLength === length && sha256Hex(row.data) === row.hash) return row.data;
     return undefined;
   }
 
   async save(start: number, data: ArrayBuffer) {
-    const row = { binding: this.binding, data, hash: digest(data) };
+    const row = { binding: this.binding, data, hash: sha256Hex(data) };
     await this.transaction(true, store => store.put(row, [this.slot, start]));
   }
 

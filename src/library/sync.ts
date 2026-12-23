@@ -313,16 +313,15 @@ async function reconcileExistingFile(
 
 async function processRemovals(ctx: AttemptContext) {
   const { session, index, bases, writes, removals, excludedSizes, after, blockers } = ctx;
-  const { pending, remove } = session.ui;
   if (!removals.length) return;
   for (const path of removals) {
     const excluded = excludedSizes.get(index.get(path)!.size);
     if (excluded) {
       for (const name of excluded) blockers.add(name);
-      pending("Possible move outside selected folders. Check " + excluded.join(", ") + " before removing " + path);
+      session.ui.pending("Possible move outside selected folders. Check " + excluded.join(", ") + " before removing " + path);
     }
   }
-  if (!blockers.size && await remove(removals)) {
+  if (!blockers.size && await session.ui.remove(removals)) {
     for (const path of removals) {
       writes.delete(path);
       index.delete(path);
@@ -331,8 +330,8 @@ async function processRemovals(ctx: AttemptContext) {
     }
     ctx.changed = true;
   } else {
-    for (const path of removals) pending("Index removal deferred: " + path);
-    if (blockers.size) pending("Index removals are waiting for review of " + [...blockers].join(" • "));
+    for (const path of removals) session.ui.pending("Index removal deferred: " + path);
+    if (blockers.size) session.ui.pending("Index removals are waiting for review of " + [...blockers].join(" • "));
   }
 }
 

@@ -423,7 +423,11 @@ function spawnPowerShell(psScript: string, env: Record<string, string>, stdio: s
 
 export function sendWindowsCas(child: Child, size: number, hash: string, transfer: Transfer,
   prepare: () => Promise<void>): Promise<boolean> {
-  return runVerifiedChild(child, prepare, { stream: { size, hash, transfer }, casMissExitCode: 2 });
+  return runVerifiedChild(child, prepare, {
+    stream: { size, hash, transfer },
+    casMissExitCode: 2,
+    caseInsensitiveHash: true,
+  });
 }
 
 export function runWindowsDelete(child: Child, prepare: () => Promise<void> = async () => {}): Promise<boolean> {

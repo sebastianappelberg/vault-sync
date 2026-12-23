@@ -1,6 +1,5 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { SyncError } from "./error";
+import { sha256Utf8 } from "./hash";
 
 declare function require(module: "child_process"): {
   execFile(command: string, args: string[], options: { env: object; timeout: number },
@@ -70,7 +69,7 @@ export async function macBase() {
 /** Names carry a hash of the vault's path. Vaults share the base, and each
  * cleans up only after itself because it cannot see another one's journal. */
 export const macFolderPrefix = (root: string) =>
-  "forge-sync-" + bytesToHex(sha256(utf8ToBytes(root.replace(/\/+$/, "")))).slice(0, 16) + "-";
+  "forge-sync-" + sha256Utf8(root.replace(/\/+$/, "")).slice(0, 16) + "-";
 export const isMacFolder = (base: string, path: string) =>
   path.startsWith(base + "/") && folder.test(path.slice(base.length + 1));
 

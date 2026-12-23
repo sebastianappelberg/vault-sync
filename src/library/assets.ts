@@ -3,10 +3,11 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { API, UPLOADS, apiHeaders, header, type Http } from "../github/http";
 import { SyncError } from "../sync/error";
+import { sha256Hex } from "../sync/hash";
 import { check, filename, type RecordEntry } from "./index";
 
 export const CHUNK = 5 * 1024 * 1024;
-export const digest = (data: Uint8Array) => bytesToHex(sha256(data));
+export const digest = sha256Hex;
 type Asset = { id: number; name: string; state: string; size: number; digest: string };
 type Release = { id: number; tag_name: string; draft: boolean; assets: Asset[] };
 

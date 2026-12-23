@@ -881,6 +881,52 @@ test("sendWindowsCas compares SHA-256 hex case-insensitively", async () => {
   await expect(runCase("0".repeat(64).toUpperCase())).rejects.toThrow();
 });
 
+test("sendVerified rejects uppercase SHA-256 while sendWindowsCas accepts it", async () => {
+  expect(hash).toMatch(/[a-f]/);
+  const makeChild = () => {
+    const events = new EventEmitter();
+    const stdout = new EventEmitter();
+    const output: number[] = [];
+    const end = vi.fn(() => events.emit("close", 0));
+    const child = Object.assign(events, {
+      stdout,
+      stdin: Object.assign(new EventEmitter(), {
+        write(bytes: Uint8Array, callback: (error?: Error) => void) {
+          output.push(...bytes);
+          callback();
+          if (output.length === data.length) stdout.emit("data", Uint8Array.of(2));
+        },
+        end,
+      }),
+    });
+    return { child, stdout, end };
+  };
+
+  {
+    const { child, stdout, end } = makeChild();
+    const prepare = vi.fn(async () => {});
+    const run = sendVerified(child, data.length, hash.toUpperCase(), async append => {
+      await append(data.slice().buffer);
+    }, prepare);
+    stdout.emit("data", Uint8Array.of(1));
+    await expect(run).rejects.toThrow();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(end).toHaveBeenCalledWith();
+  }
+
+  {
+    const { child, stdout, end } = makeChild();
+    const prepare = vi.fn(async () => {});
+    const run = sendWindowsCas(child, data.length, hash.toUpperCase(), async append => {
+      await append(data.slice().buffer);
+    }, prepare);
+    stdout.emit("data", Uint8Array.of(1));
+    expect(await run).toBe(true);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(end).toHaveBeenCalledWith(Uint8Array.of(1));
+  }
+});
+
 test.each(["stdin", "stdout"] as const)(
   "sendWindowsCas handles %s error followed by close(2)",
   async stream => {

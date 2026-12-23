@@ -353,3 +353,65 @@ test("selected EPUB resumes a saved final range and waits for verified manual pl
       `bytes=${i * CHUNK}-${Math.min(size, (i + 1) * CHUNK) - 1}`));
   } finally { vi.unstubAllGlobals(); }
 }, 15000);
+
+test("processRemovals preserves ui receiver binding for ui.remove", async () => {
+  const path = "Books/old.pdf";
+  const entry = { sha256: hash, size: 2, asset: "library-0001/" + hash + ".pdf" };
+  const indexBytes = new TextEncoder().encode(JSON.stringify({ [path]: entry }));
+  const indexSha = await blobSha(indexBytes);
+  let publishedIndex: Uint8Array | undefined;
+  const git = {
+    tree: async () => ({ head: "h1", entries: [{ path: INDEX, kind: "file", sha: indexSha }] }),
+    blob: async () => indexBytes,
+    prepare: async (_head: string, changes: { path: string; bytes: Uint8Array }[]) => {
+      publishedIndex = changes[0]?.bytes;
+      return "h2";
+    },
+    publish: async () => true,
+  } as unknown as Git;
+  const assets = new Assets(
+    async req => respond(200, req.url.includes("/assets") ? [metadata] : [release]),
+    "me/test",
+    "",
+    async () => {},
+    () => {},
+  );
+  const vault = new Notes({
+    adapter: { getFullPath: () => "/storage/emulated/0/vault" },
+    configDir: ".obsidian",
+  } as unknown as Vault, null);
+  vault.inventory = async () => [];
+  vault.absent = async () => true;
+
+  let observedSelection: unknown;
+  let removedPaths: string[] = [];
+  const ui = {
+    vault,
+    selection: { mode: "chosen" as const, folders: ["Books"] },
+    progress() {},
+    pending() {},
+    async remove(paths: string[]) {
+      observedSelection = this.selection;
+      removedPaths = paths;
+      return this.selection.mode === "chosen" && paths.every(p => p.startsWith(this.selection.folders[0] + "/"));
+    },
+  };
+
+  let state: State = { noteHead: "h1", tracked: [], library: [[path, hash]] };
+  await syncLibrary(
+    git,
+    assets,
+    structuredClone(state),
+    async next => { state = structuredClone(next); },
+    "laptop",
+    ui,
+    { id: 1, generation: "laptop", name: "me/test" },
+  );
+
+  expect(observedSelection).toBe(ui.selection);
+  expect(removedPaths).toEqual([path]);
+  expect(publishedIndex).toBeDefined();
+  expect(JSON.parse(new TextDecoder().decode(publishedIndex!))).toEqual({});
+  expect(state.library).toEqual([]);
+  expect(state.noteHead).toBe("h2");
+});
