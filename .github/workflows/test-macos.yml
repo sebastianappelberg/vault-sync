@@ -1,0 +1,44 @@
+# The macOS part of the Test workflow, which waits for it in its macOS job. It is a workflow
+# of its own because GitHub can leave it queued for a Mac for long, and only a whole run can be
+# left behind. See scripts/macos-result.mjs. A late result still shows up on the commit.
+name: Test macOS
+# Tells pull requests that share a commit apart. The macOS job in test.yml looks for this exact title.
+run-name: Test macOS ${{ github.event_name == 'pull_request' && format('for pull request {0} into {1}', github.event.pull_request.number, github.event.pull_request.base.sha) || 'on main' }}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Commits on main don't wait for each other: a run stuck in the queue must not hold up the next.
+concurrency:
+  group: test-macos-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Run typecheck and tests
+        run: npm test -- --reporter=default --reporter=github-actions --reporter=json "--outputFile=${{ runner.temp }}/vitest-report.json"
+
+      - name: Verify required native tests executed
+        env:
+          VITEST_REPORT: ${{ runner.temp }}/vitest-report.json
+        run: node scripts/verify-native-tests.mjs
+
+      - run: npm run build

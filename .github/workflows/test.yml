@@ -1,15 +1,19 @@
 # Runs typecheck, unit tests, native filesystem tests and probes, and the
-# production bundle across Linux, macOS and Windows on free GitHub-hosted runners.
+# production bundle on Linux and Windows on free GitHub-hosted runners, and waits for the
+# same on macOS (test-macos.yml). macOS tests that no Mac starts within 5 minutes count as
+# passing, with a warning. When this passes on main, release.yml publishes a new version.
+# Both workflows must have the same triggers, so that each run here has its own macOS run. That
+# rules out starting this one by hand: re-run an earlier run instead.
 name: Test
 
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: test-${{ github.event.pull_request.number || github.ref }}
@@ -23,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -43,3 +47,18 @@ jobs:
         run: node scripts/verify-native-tests.mjs
 
       - run: npm run build
+
+  macos:
+    name: macOS
+    runs-on: ubuntu-latest
+    # 5 minutes for a Mac to start, 15 for its tests (their own limit), and some slack.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wait for the macOS tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_TITLE: Test macOS ${{ github.event_name == 'pull_request' && format('for pull request {0} into {1}', github.event.pull_request.number, github.event.pull_request.base.sha) || 'on main' }}
+        run: node scripts/macos-result.mjs

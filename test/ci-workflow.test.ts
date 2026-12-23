@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 const repoRoot = join(import.meta.dirname, "..");
 const testWorkflowPath = join(repoRoot, ".github/workflows/test.yml");
+const macosWorkflowPath = join(repoRoot, ".github/workflows/test-macos.yml");
 const releaseWorkflowPath = join(repoRoot, ".github/workflows/release.yml");
 const verifyScriptPath = join(repoRoot, "scripts/verify-native-tests.mjs");
 
@@ -69,32 +70,47 @@ function runVerifier(args: string[], report?: object): { ok: boolean; stdout: st
 
 describe("CI workflow configuration", () => {
   const testYaml = readNormalized(testWorkflowPath);
+  const macosYaml = readNormalized(macosWorkflowPath);
   const releaseYaml = readNormalized(releaseWorkflowPath);
 
-  it("configures read-only triggers, concurrency, timeouts and cross-platform matrix without secrets", () => {
-    expect(testYaml).toMatch(/^on:\n[\s\S]*?\bpush:\n\s+branches:\s*\[main\]/m);
-    expect(testYaml).toMatch(/^on:\n[\s\S]*?\bpull_request:/m);
-    expect(testYaml).toMatch(/^on:\n[\s\S]*?\bworkflow_dispatch:/m);
-    expect(testYaml).toContain("permissions:\n  contents: read");
-    expect(testYaml).not.toMatch(/\bwrite\b/);
-    expect(testYaml).not.toContain("${{ secrets.");
-    expect(testYaml).toMatch(/\bconcurrency:\n[\s\S]*?\bcancel-in-progress:/);
-    expect(testYaml).toMatch(/\btimeout-minutes:\s*\d+/);
-    expect(testYaml).toMatch(/\bfail-fast:\s*false\b/);
-    expect(testYaml).toContain("os: [ubuntu-latest, macos-latest, windows-latest]");
+  it.each([["test.yml", testYaml], ["test-macos.yml", macosYaml]])("configures read-only triggers, concurrency and timeouts without secrets in %s", (_, yaml) => {
+    expect(yaml).toMatch(/^on:\n[\s\S]*?\bpush:\n\s+branches:\s*\[main\]/m);
+    expect(yaml).toMatch(/^on:\n[\s\S]*?\bpull_request:/m);
+    expect(yaml).toContain("permissions:\n  contents: read");
+    expect(yaml).not.toMatch(/\bwrite\b/);
+    expect(yaml).not.toContain("${{ secrets.");
+    expect(yaml).toMatch(/\bconcurrency:\n[\s\S]*?\bcancel-in-progress:/);
+    expect(yaml).toMatch(/\btimeout-minutes:\s*\d+/);
   });
 
-  it("matches release workflow Node setup and runs ci, tests, native verifier and build", () => {
-    const releaseNode = releaseYaml.match(/uses:\s*(actions\/setup-node@\S+)\n\s+with:\n\s+node-version:\s*(\S+)\n\s+cache:\s*(\S+)/);
+  it("tests on Linux and Windows, and waits for the macOS workflow", () => {
+    expect(testYaml).toMatch(/\bfail-fast:\s*false\b/);
+    expect(testYaml).toContain("os: [ubuntu-latest, windows-latest]");
+    expect(testYaml).toContain("run: node scripts/macos-result.mjs\n");
+    expect(testYaml).toContain("actions: read");
+    expect(macosYaml).toContain("runs-on: macos-latest");
+  });
+
+  it("gives every Test run a macOS run of its own, found by the same title", () => {
+    const triggers = (yaml: string) => yaml.match(/^on:\n(?: .*\n)+/m)?.[0];
+    expect(triggers(testYaml)).toBe("on:\n  push:\n    branches: [main]\n  pull_request:\n");
+    expect(triggers(macosYaml)).toBe(triggers(testYaml));
+    const title = macosYaml.match(/^run-name: (.+)$/m)?.[1];
+    expect(title).toContain("github.event.pull_request.number");
+    expect(testYaml).toContain(`          RUN_TITLE: ${title}\n`);
+  });
+
+  it.each([["test.yml", testYaml], ["test-macos.yml", macosYaml]])("matches release workflow Node setup and runs ci, tests, native verifier and build in %s", (_, yaml) => {
+    const releaseNode = releaseYaml.match(/uses:\s*(actions\/setup-node@\S+)\n(?:\s+if:.*\n)?\s+with:\n\s+node-version:\s*(\S+)\n\s+cache:\s*(\S+)/);
     expect(releaseNode).not.toBeNull();
-    expect(testYaml).toContain("uses: actions/checkout@v4");
-    expect(testYaml).toContain(`uses: ${releaseNode![1]}`);
-    expect(testYaml).toContain(`node-version: ${releaseNode![2]}`);
-    expect(testYaml).toContain(`cache: ${releaseNode![3]}`);
-    expect(testYaml).toContain("run: npm ci");
-    expect(testYaml).toContain("npm test -- --reporter=default --reporter=github-actions --reporter=json ");
-    expect(testYaml).toContain("node scripts/verify-native-tests.mjs");
-    expect(testYaml).toContain("run: npm run build");
+    expect(yaml).toContain("uses: actions/checkout@v4");
+    expect(yaml).toContain(`uses: ${releaseNode![1]}`);
+    expect(yaml).toContain(`node-version: ${releaseNode![2]}`);
+    expect(yaml).toContain(`cache: ${releaseNode![3]}`);
+    expect(yaml).toContain("run: npm ci");
+    expect(yaml).toContain("npm test -- --reporter=default --reporter=github-actions --reporter=json ");
+    expect(yaml).toContain("node scripts/verify-native-tests.mjs");
+    expect(yaml).toContain("run: npm run build");
   });
 });
 

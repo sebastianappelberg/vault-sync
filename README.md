@@ -49,12 +49,21 @@ npm run dev     # rebuild on change
 
 - `src/github/`: the HTTP adapter over Obsidian's `requestUrl`, redaction, and the URL for the pre-filled key page.
 - `src/diagnostics/`: the on-device checks.
-- `test/`: tests against in-memory files and a fake GitHub, plus the release workflow's publish step run against stand-ins for `gh` and `curl`.
+- `test/`: tests against in-memory files and a fake GitHub, plus the release workflow's steps run against stand-ins for `gh` and `curl`.
 - `src/engine/` and `src/sync/`: reconciliation, device storage, vault access and sync scheduling.
 
 ## Releasing
 
-For the prepared 0.3.15 test build, wait until the **Test** workflow passes on Linux, macOS and Windows for the version bump on `main`, then run the **Release** workflow there. Release itself tests only on Linux. For a future release, use `npm version <new-version>` and push the resulting tag with `git push --follow-tags`. The tag must match the manifest version without a `v` prefix. A version that already has a release is refused, so published files never change; bump the version instead. Either way, the workflow builds the plugin and publishes `main.js`, `manifest.json` and `styles.css` as a release named after the manifest version, which is what BRAT installs. It uploads the files to a draft and publishes that draft in a separate step, only once every upload answered 201 Created. If an upload fails, the run stops with an incomplete draft: delete it on the Releases page and run the workflow again for the same version (a version left as a draft is refused until then). If only publishing can't be confirmed, the files are all there: publish the draft on the Releases page.
+Merge a version bump to `main`; the rest runs by itself. To bump, run `npm version <new-version> --no-git-tag-version`, which updates `package.json`, `package-lock.json`, `manifest.json` and `versions.json`, and commit the result. Don't push a tag: the release creates it.
+
+1. The **Test** workflow runs on Linux and Windows and waits for **Test macOS**. If no Mac runner starts those tests within 5 minutes, they count as passing, with a warning. If a Mac starts them in time, they must pass. To try the Mac again, re-run **Test macOS** first, then **Test**.
+2. When **Test** passes on `main` and the manifest version has no release yet, the **Release** workflow builds the tested commit and publishes `main.js`, `manifest.json` and `styles.css` as a release named after that version, which is what BRAT installs. The release notes say so if the version wasn't tested on macOS. For other merges it does nothing.
+
+If the macOS tests turn out to fail only after the release, fix the problem in a new version. Published files never change: a version that already has a release is not published again.
+
+You can also run **Release** by hand, for a pre-release or to publish without waiting for **Test**. It then tests only on Linux.
+
+The files are uploaded to a draft, which is published in a separate step, only once every upload answered 201 Created. If an upload fails, the run stops with an incomplete draft: delete it on the Releases page and re-run the failed job (a version left as a draft is refused until then). If only publishing can't be confirmed, the files are all there: publish the draft on the Releases page.
 
 ## License
 
