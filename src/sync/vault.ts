@@ -9,6 +9,8 @@ import type { Held, LocalAction, LocalEntry, ReplaceOutcome, Rescue, State, Trac
 import { blobSha, same } from "../engine/content";
 import { note, parents } from "../engine/paths";
 import { deleteWindows, publishWindows, removeEmptyFolderWindows, replaceWindows, windowsPath } from "./windows";
+import { sha256Hex } from "./hash";
+import { isSafePath } from "./pathSafety";
 import { SyncError } from "./error";
 
 export { linkHelpers, linkUnnamed } from "./linux";
@@ -37,7 +39,7 @@ interface Disk {
 interface Item { path: string; kind: "file" | "folder" | "symlink"; size: number }
 
 export function safe(path: string) {
-  return path.split("/").every(p => p && p.trim() === p && !/[.]$|[<>:"\\|?*\x00-\x1f\uFFFD]|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p));
+  return isSafePath(path);
 }
 function text(bytes: Uint8Array) {
   try {
@@ -289,7 +291,7 @@ export class Notes implements Vault {
   }
 
   canPublish(path: string) {
-    return !!this.disk && safe(path) && !path.split("/").some(p => p.startsWith(".")) &&
+    return !!this.disk && isSafePath(path, { rejectDotPrefix: true }) &&
       (this.platform === "linux" && !path.includes("/") ||
        this.platform === "darwin" && !!this.producer ||
        this.platform === "win32" && windowsPath(this.root, path));
@@ -613,15 +615,15 @@ export class Notes implements Vault {
     }
     if (!next) {
       if (!expected || !this.canAutoReplace(path)) throw incomplete();
-      const removed = await deleteWindows(this.root, path, expected.length, bytesToHex(sha256(expected)));
+      const removed = await deleteWindows(this.root, path, expected.length, sha256Hex(expected));
       if (!removed) return false;
       await this.verifyDesktopDeletion(path);
       return true;
     }
     this.desktopGuard(path, expected, next);
     if (expected && this.canWindowsReplace(path)) {
-      const replaced = await replaceWindows(this.root, path, expected.length, bytesToHex(sha256(expected)),
-        next.length, bytesToHex(sha256(next)), append => append(next.slice().buffer));
+      const replaced = await replaceWindows(this.root, path, expected.length, sha256Hex(expected),
+        next.length, sha256Hex(next), append => append(next.slice().buffer));
       if (!replaced) return false;
       if (!same(await this.read(path), next)) throw incomplete();
       return true;
@@ -645,7 +647,7 @@ export class Notes implements Vault {
     if (this.disk && this.producer) {
       if (!await this.absent(path)) return false;
       try {
-        await this.producer(this.root, path, next.length, bytesToHex(sha256(next)),
+        await this.producer(this.root, path, next.length, sha256Hex(next),
           next.length ? append => append(next.slice().buffer) : async () => {}, async () => {
             if (!await this.absent(path))
               throw this.platform === "darwin" ? new MacOccupiedError("Mac destination occupied.") : incomplete();

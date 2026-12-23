@@ -191,10 +191,11 @@ describe("GitHub.prepare", () => {
     const fileBytes = enc("movable note");
     const execBytes = enc("script body");
     const symlinkTarget = enc("target-note.md");
+    const submoduleContent = enc("submodule-commit-content");
     const fileSha = await blobSha(fileBytes);
     const execSha = await blobSha(execBytes);
     const symlinkSha = await blobSha(symlinkTarget);
-    const submoduleSha = "f".repeat(40);
+    const submoduleSha = await blobSha(submoduleContent);
 
     const server = fakeGitHub(
       [
@@ -232,6 +233,14 @@ describe("GitHub.prepare", () => {
     expect(server.uploadCalls).toBe(1);
     expect(server.submittedTrees[1]).toEqual([
       { path: "from-link.md", mode: "100644", type: "blob", sha: symlinkSha },
+    ]);
+
+    // Content matching a 160000 submodule leaf SHA must still be uploaded as a blob.
+    server.resetUploads();
+    await git.prepare(server.head, [{ path: "from-sub.md", bytes: submoduleContent }], "upload submodule content");
+    expect(server.uploadCalls).toBe(1);
+    expect(server.submittedTrees[2]).toEqual([
+      { path: "from-sub.md", mode: "100644", type: "blob", sha: submoduleSha },
     ]);
   });
 

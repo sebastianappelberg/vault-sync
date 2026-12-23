@@ -2,8 +2,8 @@ import { checkDirectory, isJournaledMacFolder, isMacFolder, macBase, macFolderPr
 import { runUnlinkDir } from "./linux";
 import { sendVerified, type Child, type Transfer } from "./publication";
 import { SyncError } from "./error";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
+import { sha256Hex } from "./hash";
+import { isSafePath } from "./pathSafety";
 import { same } from "../engine/content";
 
 declare function require(module: "process"): { platform: string };
@@ -746,8 +746,7 @@ class MacFailure extends SyncError {}
 export class MacOccupiedError extends MacFailure {}
 
 export function validMacPath(path: string) {
-  return !!path && path.split("/").every(p => p && !p.startsWith(".") && p.trim() === p &&
-    !/[.]$|[<>:"\\|?*\x00-\x1f\uFFFD]|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p));
+  return isSafePath(path, { rejectDotPrefix: true });
 }
 
 export async function produce(dir: Omit<Directory, "sync">, temp: Omit<Directory, "sync">, confirm: () => Promise<void>,
@@ -1065,7 +1064,7 @@ export async function replaceMac(root: string, quarantine: string, path: string,
     if (!validMacPath(path) || !isMacFolder(await macBase(), quarantine)) throw new MacFailure("Unsupported Mac path.");
     return await withPinnedMacDirs(root, quarantine, async ({ dir, temp, vaultPhysical, tempPhysical, confirm }) => {
       const header = new TextEncoder().encode(JSON.stringify([
-        expected.length, bytesToHex(sha256(expected)), next && next.length, next && bytesToHex(sha256(next)),
+        expected.length, sha256Hex(expected), next && next.length, next && sha256Hex(next),
         encodeURIComponent(path), encodeURIComponent(vaultPhysical), encodeURIComponent(tempPhysical),
       ]) + "\n");
       const input = new Uint8Array(header.length + (next?.length ?? 0));

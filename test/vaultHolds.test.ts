@@ -12,9 +12,11 @@ import {
   publishLinux,
   removeEmptyFolderLinux,
 } from "../src/sync/linux";
-import { noFollowAny, removeEmptyFolderMac, RMDIR_MAC_SCRIPT as macRmdirScript } from "../src/sync/mac";
+import { validPath } from "../src/library/index";
+import { noFollowAny, removeEmptyFolderMac, RMDIR_MAC_SCRIPT as macRmdirScript, validMacPath } from "../src/sync/mac";
 import { SyncError } from "../src/sync/error";
-import { linkHelpers, linkUnnamed, Notes, RMDIR_MAC_SCRIPT } from "../src/sync/vault";
+import { linkHelpers, linkUnnamed, Notes, RMDIR_MAC_SCRIPT, safe } from "../src/sync/vault";
+import { windowsPath } from "../src/sync/windows";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
 
@@ -409,3 +411,68 @@ test.each([".hidden", "../escape", "Dir/.hidden", "Dir//Sub"])(
     expect(fsOps).toEqual([]);
   },
 );
+
+test("path safety helpers preserve exact platform-specific semantics", () => {
+  const unsafeChars = ["<", ">", ":", "\"", "\\", "|", "?", "*", "\x00", "\x1f", "\uFFFD"];
+  const standardReserved = [
+    "CON", "con.md", "PRN.txt", "aux", "nul.a.b", "com1", "COM9.md", "lpt1", "LPT9.md", "Dir/nul.md",
+  ];
+  const windowsOnlyReserved = [
+    "conin$", "CONIN$.txt", "conout$", "com0", "com0.md", "lpt0.md",
+    "com¹", "com².md", "com³.md", "lpt¹.md", "lpt²", "lpt³.txt",
+    "con .md", "nul   .txt", "conin$ .md",
+  ];
+
+  // safe(): allows dot-prefixed segments, Windows-only reserved names, and lone surrogates.
+  for (const ok of ["Note.md", "Dir/Sub/Note.md", ".obsidian/app.json", "Dir/.hidden", "bad\uD800.md",
+    "conin$.md", "conout$.md", "com0.md", "lpt0.md", "com¹.md", "con .md"]) {
+    expect(safe(ok), `safe(${JSON.stringify(ok)})`).toBe(true);
+  }
+  for (const bad of ["", "/a", "a/", "a//b", ".", "..", "note.", " a.md", "a.md ", "\u00a0a.md", "a.md\u00a0",
+    ...unsafeChars.map(c => `a${c}b.md`), ...standardReserved]) {
+    expect(safe(bad), `!safe(${JSON.stringify(bad)})`).toBe(false);
+  }
+
+  // validMacPath(): rejects dot-prefixed segments, preserves trim + standard reserved rules.
+  for (const ok of ["Note.md", "Dir/Sub/Note.md", "conin$", "com0.md", "com¹.md", "con .md"]) {
+    expect(validMacPath(ok), `validMacPath(${JSON.stringify(ok)})`).toBe(true);
+  }
+  for (const bad of ["", "/a", "a/", "a//b", ".", "..", ".hidden", ".obsidian/app.json", "Dir/.hidden.md",
+    "note.", " a.md", "a.md ", "\u00a0a.md", "a.md\u00a0",
+    ...unsafeChars.map(c => `a${c}b.md`), ...standardReserved]) {
+    expect(validMacPath(bad), `!validMacPath(${JSON.stringify(bad)})`).toBe(false);
+  }
+
+  // windowsPath(): checks platform === "win32", windowsRoot, dot-prefix, trailing [ .], and extended reserved names.
+  const origPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    expect(windowsPath("C:\\Vault", "Note.md")).toBe(false);
+
+    Object.defineProperty(process, "platform", { value: "win32" });
+    for (const badRoot of ["C:\\", "\\\\server\\share", "/tmp/vault", "C:\\Vault\\..", "C:\\Vault\\."]) {
+      expect(windowsPath(badRoot, "Note.md"), `bad root ${badRoot}`).toBe(false);
+    }
+    expect(windowsPath("C:\\Vault", "Note.md")).toBe(true);
+    expect(windowsPath("C:/Vault", "Dir/Note.md")).toBe(true);
+    // Original windowsPath only checks trailing [. ], not leading space or NBSP.
+    expect(windowsPath("C:\\Vault", " lead.md")).toBe(true);
+    expect(windowsPath("C:\\Vault", "note\u00a0")).toBe(true);
+    for (const bad of ["", "/a", "a/", "a//b", ".", "..", ".hidden", "Dir/.hidden.md", "note.md ", "note.",
+      ...unsafeChars.map(c => `a${c}b.md`), ...standardReserved, ...windowsOnlyReserved]) {
+      expect(windowsPath("C:\\Vault", bad), `!windowsPath(${JSON.stringify(bad)})`).toBe(false);
+    }
+  } finally {
+    Object.defineProperty(process, "platform", origPlatform);
+  }
+
+  // validPath(): rejects dot-prefixed segments and lone UTF-16 surrogates, allows valid surrogate pairs.
+  for (const ok of ["Book.pdf", "Dir/😀.epub", "conin$.pdf", "com0.pdf", "com¹.pdf", "con .pdf"]) {
+    expect(validPath(ok), `validPath(${JSON.stringify(ok)})`).toBe(true);
+  }
+  for (const bad of ["", "/a", "a/", "a//b", ".", "..", ".library/index.json", "Dir/.hidden.pdf",
+    "note.", " a.pdf", "a.pdf ", "\u00a0a.pdf", "a.pdf\u00a0",
+    "bad\uD800.pdf", "Dir/\uDC00.epub", ...unsafeChars.map(c => `a${c}b.pdf`), "CON.pdf", "lpt9.epub"]) {
+    expect(validPath(bad), `!validPath(${JSON.stringify(bad)})`).toBe(false);
+  }
+});

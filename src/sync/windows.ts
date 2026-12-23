@@ -1,4 +1,5 @@
 import { runVerifiedChild, sendVerified, type Child, type Transfer } from "./publication";
+import { isSafePath } from "./pathSafety";
 import { SyncError } from "./error";
 
 declare function require(module: "child_process"): {
@@ -19,8 +20,7 @@ export function windowsRoot(root: string) {
 
 export function windowsPath(root: string, path: string) {
   return require("process").platform === "win32" && windowsRoot(root) &&
-    !path.split("/").some(part => !part || part.startsWith(".") || /[. ]$|[<>:"\\|?*\x00-\x1f\uFFFD]/u.test(part) ||
-      /^(?:conin\$|conout\$|com[¹²³\d]|lpt[¹²³\d]|con|prn|aux|nul) *(?:\.|$)/i.test(part));
+    isSafePath(path, { rejectDotPrefix: true, edgeRule: "windows", reserved: "windows" });
 }
 
 interface WindowsScriptOptions {
