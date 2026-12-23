@@ -1,7 +1,8 @@
 import "fake-indexeddb/auto";
 import { expect, test, vi } from "vitest";
-import type { Backup, State } from "../src/engine";
-import { Journal, MissingJournal } from "../src/sync/store";
+import { reconcile, type Backup, type State } from "../src/engine";
+import { Journal, MissingJournal, type JournalState } from "../src/sync/store";
+import { Fixture, file } from "./engineFixture";
 
 const enc = new TextEncoder();
 const bytes = (s: string) => enc.encode(s);
@@ -206,14 +207,19 @@ test("legacy inline backups appear in listBackups, migrate on save and preserve 
   await rawPut([...key, "backupSeq"], 2);
 
   const journal = new Journal(t);
-  expect(await journal.listBackups()).toEqual([legacy1, legacy2, sep]);
+  const expectedBeforeAndAfter = [{ ...legacy2, source: "Pre-swap edit" }, sep, legacy1];
+  expect(await journal.listBackups()).toEqual(expectedBeforeAndAfter);
+
+  // An unrelated save migrates legacy inline backups without changing order or metadata.
+  await journal.save({ tracked: [] });
+  const rawMain = await rawGet(key) as Record<string, unknown>;
+  expect("backups" in rawMain).toBe(false);
+  expect(await journal.listBackups()).toEqual(expectedBeforeAndAfter);
+  expect(await rawGet([...key, "backup", "old-z.md", "l1"])).toMatchObject({ path: "old-z.md", sha: "l1" });
 
   const next = backup("after.md", "n1", "after", "Before write");
   await journal.save({ tracked: [], backups: [next] });
-  const rawMain = await rawGet(key) as Record<string, unknown>;
-  expect("backups" in rawMain).toBe(false);
-  expect(await journal.listBackups()).toEqual([{ ...legacy2, source: "Pre-swap edit" }, sep, legacy1, next]);
-  expect(await rawGet([...key, "backup", "old-z.md", "l1"])).toMatchObject({ path: "old-z.md", sha: "l1" });
+  expect(await journal.listBackups()).toEqual([...expectedBeforeAndAfter, next]);
 
   // Verify load() validations remain intact.
   await expect(new Journal(target()).load()).rejects.toBeInstanceOf(MissingJournal);
@@ -243,7 +249,8 @@ test("backups are isolated by repository id and generation", async () => {
   const j1a = new Journal({ id: 1, generation: genA, name: "owner/one" });
   const j1b = new Journal({ id: 1, generation: genB, name: "owner/one" });
   const j2a = new Journal({ id: 2, generation: genA, name: "owner/two" });
-  const unused = new Journal({ id: 9, generation: crypto.randomUUID(), name: "owner/none" });
+  const empty = new Journal({ id: 9, generation: crypto.randomUUID(), name: "owner/empty" });
+  const unused = new Journal({ id: 10, generation: crypto.randomUUID(), name: "owner/none" });
 
   const b1a = backup("one-a.md", "a1", "1a");
   const b1b = backup("one-b.md", "b1", "1b");
@@ -252,9 +259,93 @@ test("backups are isolated by repository id and generation", async () => {
   await j1a.save({ tracked: [], backups: [b1a] });
   await j1b.save({ tracked: [], backups: [b1b] });
   await j2a.save({ tracked: [], backups: [b2a] });
+  await empty.save({ tracked: [] });
 
   expect(await j1a.listBackups()).toEqual([b1a]);
   expect(await j1b.listBackups()).toEqual([b1b]);
   expect(await j2a.listBackups()).toEqual([b2a]);
-  expect(await unused.listBackups()).toEqual([]);
+  expect(await empty.listBackups()).toEqual([]);
+  await expect(unused.listBackups()).rejects.toBeInstanceOf(MissingJournal);
+});
+
+test("listBackups rejects missing, invalid, and unsupported journals", async () => {
+  // Missing main record, including when orphaned separate backup keys exist.
+  const orphan = target();
+  await rawPut([orphan.id, orphan.generation, "backup", "a.md", "s1"], { ...backup("a.md", "s1", "x"), seq: 0 });
+  await expect(new Journal(orphan).listBackups()).rejects.toBeInstanceOf(MissingJournal);
+
+  // Invalid main records.
+  const badTracked = target();
+  await rawPut([badTracked.id, badTracked.generation], { tracked: "nope" });
+  await rawPut([badTracked.id, badTracked.generation, "recovery"], false);
+  await expect(new Journal(badTracked).listBackups()).rejects.toThrow("Invalid journal");
+
+  const nullMain = target();
+  await rawPut([nullMain.id, nullMain.generation], null);
+  await rawPut([nullMain.id, nullMain.generation, "recovery"], false);
+  await expect(new Journal(nullMain).listBackups()).rejects.toThrow("Invalid journal");
+
+  // Unsupported journals: missing/non-boolean recovery flag, legacyBases, missing noteHead with state.
+  const missingFlag = target();
+  await rawPut([missingFlag.id, missingFlag.generation], { tracked: [] });
+  await expect(new Journal(missingFlag).listBackups()).rejects.toThrow("Unsupported journal");
+
+  const badFlag = target();
+  await rawPut([badFlag.id, badFlag.generation], { tracked: [] });
+  await rawPut([badFlag.id, badFlag.generation, "recovery"], "false");
+  await expect(new Journal(badFlag).listBackups()).rejects.toThrow("Unsupported journal");
+
+  const legacyBases = target();
+  await rawPut([legacyBases.id, legacyBases.generation], { tracked: [], noteHead: head, legacyBases: ["a.md"] });
+  await rawPut([legacyBases.id, legacyBases.generation, "recovery"], false);
+  await expect(new Journal(legacyBases).listBackups()).rejects.toThrow("Unsupported journal");
+
+  const missingHeadCases: Partial<JournalState>[] = [
+    { tracked: [{ path: "a.md", base: "b" }] },
+    { tracked: [], library: [["book.pdf", "c".repeat(64)]] },
+    { tracked: [], watch: { parent: head, commit: head, after: [] } },
+    {
+      tracked: [],
+      pending: {
+        kind: "local",
+        beforeHash: null,
+        afterHash: null,
+        action: { kind: "replace", path: "a.md", expected: null, bytes: null, after: [] },
+      },
+    },
+  ];
+  for (const state of missingHeadCases) {
+    const t = target();
+    await rawPut([t.id, t.generation], state);
+    await rawPut([t.id, t.generation, "recovery"], false);
+    await expect(new Journal(t).listBackups()).rejects.toThrow("Unsupported journal");
+  }
+});
+
+test("reconcile preserves library fields on JournalState through Journal load and save", async () => {
+  const fixture = new Fixture();
+  const journal = new Journal(target());
+  const libraryFields = {
+    library: [["Books/a.pdf", "1".repeat(64)]] as [string, string][],
+    libraryWrites: [["Books/b.pdf", "2".repeat(64)]] as [string, string][],
+    libraryProtected: [["Books/c.pdf", "3".repeat(64)]] as [string, string][],
+    libraryPlacements: [["Books/d.pdf", "4".repeat(64)]] as [string, string][],
+    stages: [["binding-1", ".stage-1.part"]] as [string, string][],
+    libraryPushes: [{ parent: head, commit: "b".repeat(40), after: [["Books/e.pdf", "5".repeat(64)] as [string, string | null]] }],
+  };
+  await journal.save({ noteHead: fixture.remote.head, tracked: [], ...libraryFields });
+
+  fixture.local.push(file("note.md", "hello"));
+  const outcome = await reconcile({ ...fixture.ports, store: journal }, { device: "Laptop", date: "2026-12-23" });
+  expect(outcome.status).toBe("synced");
+
+  const after = await journal.load();
+  expect(after.noteHead).toBe(fixture.remote.head);
+  expect(after.tracked.map(entry => entry.path)).toEqual(["note.md"]);
+  expect(after.library).toEqual(libraryFields.library);
+  expect(after.libraryWrites).toEqual(libraryFields.libraryWrites);
+  expect(after.libraryProtected).toEqual(libraryFields.libraryProtected);
+  expect(after.libraryPlacements).toEqual(libraryFields.libraryPlacements);
+  expect(after.stages).toEqual(libraryFields.stages);
+  expect(after.libraryPushes).toEqual(libraryFields.libraryPushes);
 });

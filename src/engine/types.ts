@@ -90,14 +90,6 @@ export interface State {
   noteHead?: SHA;
   /** Multiple verified versions can await manual placement at one path. */
   notePlacements?: [string, SHA | null, SHA | null][]; // path, offered bytes, upstream blob
-  libraryPlacements?: [string, string][];
-  /** Last buffered write per path, retained even after successful readback. */
-  libraryProtected?: [string, string][];
-  libraryWrites?: [string, string][];
-  stages?: [string, string][];
-  library?: [string, string][];
-  /** Index commits that may still land from the same main head. */
-  libraryPushes?: { parent: SHA; commit: SHA; after: [string, string | null][] }[];
   tracked: Tracked[];
   reports?: Conflict[];
   /** Notes whose edit during an interrupted write may be gone, until reported. */

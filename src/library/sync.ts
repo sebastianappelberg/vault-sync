@@ -1,7 +1,7 @@
 import { verifiedTree } from "../engine/history";
 import { Chunks } from "./chunks";
-import type { Connection } from "../sync/store";
-import type { Git, State, Tree } from "../engine";
+import type { Connection, JournalState } from "../sync/store";
+import type { Git, Tree } from "../engine";
 import { parents, Slots } from "../engine/paths";
 import { SyncError } from "../sync/error";
 import type { Notes } from "../sync/vault";
@@ -31,7 +31,7 @@ export interface Library {
 }
 
 type InventoryItem = Awaited<ReturnType<Library["vault"]["inventory"]>>[number];
-type SaveState = (state: State) => Promise<void>;
+type SaveState = (state: JournalState) => Promise<void>;
 type Transfer = (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>;
 
 interface SyncSession {
@@ -41,7 +41,7 @@ interface SyncSession {
   device: string;
   ui: Library;
   target: Connection;
-  state: State;
+  state: JournalState;
   placements: [string, string][];
   protectedWrites: Map<string, string>;
   stages: Map<string, string>;
@@ -122,7 +122,7 @@ async function reviewProtectedWrite(
 // A lost response can precede a late fast-forward. While main still
 // names the parent, keep watching without replaying stale approvals.
 // Once main moves, only a commit in its history can have landed.
-async function settlePendingPushes(git: Git, state: State, head: string, save: SaveState) {
+async function settlePendingPushes(git: Git, state: JournalState, head: string, save: SaveState) {
   if (!state.libraryPushes?.length || state.libraryPushes[0]!.parent === head) return state;
   const confirmed = new Map(state.library);
   const writes = new Map(state.libraryWrites);
@@ -142,7 +142,7 @@ async function settlePendingPushes(git: Git, state: State, head: string, save: S
 
 async function stageRemoteFile(ctx: AttemptContext, path: string, remote: RecordEntry, cache: Chunks, transfer: Transfer) {
   const { session } = ctx;
-  const { vault, pending, progress } = session.ui;
+  const { vault } = session.ui;
   let temp = session.stages.get(cache.binding);
   const verify = async (file: string) => {
     try { return await vault.localHash(file, remote.size) === remote.sha256; }
@@ -150,8 +150,10 @@ async function stageRemoteFile(ctx: AttemptContext, path: string, remote: Record
   };
   let verified = temp && await vault.staged(temp, remote.size) ? await verify(temp) : false;
   if (!temp || verified === false) {
-    if (temp) pending("Changed or missing staging file " + temp + ". Check any remaining copy separately.");
-    temp = vault.mobile ? await vault.stage(remote.size, transfer, progress) : await vault.stageDesktop(transfer);
+    if (temp) session.ui.pending("Changed or missing staging file " + temp + ". Check any remaining copy separately.");
+    temp = vault.mobile
+      ? await vault.stage(remote.size, transfer, message => session.ui.progress(message))
+      : await vault.stageDesktop(transfer);
     session.stages.set(cache.binding, temp);
     session.state = { ...session.state, stages: [...session.stages] };
     await session.save(session.state);
@@ -171,7 +173,7 @@ async function stageRemoteFile(ctx: AttemptContext, path: string, remote: Record
   await cache.clear();
   // A verified remote download at a confirmed empty destination
   // cannot be the unuploaded local side of a move.
-  pending("Verified " + temp + " (SHA-256 " + remote.sha256 + "). Move manually to an empty destination only: " + path);
+  session.ui.pending("Verified " + temp + " (SHA-256 " + remote.sha256 + "). Move manually to an empty destination only: " + path);
 }
 
 async function reconcileMissingFile(
@@ -181,14 +183,14 @@ async function reconcileMissingFile(
   base: string | undefined,
 ): Promise<"continue" | "retry"> {
   const { session, tree, bases, writes, removals } = ctx;
-  const { vault, progress } = session.ui;
+  const { vault } = session.ui;
   if (!await vault.absent(path)) { skipPath(ctx, path, "Uncertain absence: " + path); return "continue"; }
   if (!remote) { bases.delete(path); writes.delete(path); return "continue"; }
   if (remote.sha256 === base) {
     if (await reviewProtectedWrite(ctx, path, undefined, remote, base, null)) removals.push(path);
     return "continue";
   }
-  progress("Downloading " + path);
+  session.ui.progress("Downloading " + path);
   const cache = new Chunks(session.target, vault.root, path, remote, await session.assets.verify(remote));
   const transfer: Transfer = append => session.assets.download(remote, true, append, cache);
   if (book.test(path) && vault.canPublish(path)) {
@@ -378,7 +380,7 @@ async function publishIndex(ctx: AttemptContext): Promise<"published" | "retry">
 
 async function runLibraryAttempt(session: SyncSession, tree: Tree): Promise<"done" | "retry"> {
   const { git, assets, ui, tracked } = session;
-  const { selection, vault, pending, progress } = ui;
+  const { selection, vault } = ui;
   const index = await readIndex(git, tree);
   for (const entry of index.values()) await assets.verify(entry);
   const files = await vault.inventory();
@@ -406,7 +408,7 @@ async function runLibraryAttempt(session: SyncSession, tree: Tree): Promise<"don
   };
   for (const path of paths) {
     if (!selected(selection, path)) {
-      pending("Outside library selection: " + path);
+      session.ui.pending("Outside library selection: " + path);
       // A missing selected path may have moved here. Hold its removal
       // until the new bytes are safely indexed or the owner moves them out.
       const excluded = local.get(path);
@@ -414,7 +416,7 @@ async function runLibraryAttempt(session: SyncSession, tree: Tree): Promise<"don
         ctx.excludedSizes.set(excluded.size, [...ctx.excludedSizes.get(excluded.size) ?? [], path]);
       continue;
     }
-    progress("Checking " + path);
+    session.ui.progress("Checking " + path);
     const item = local.get(path), remote = index.get(path), base = bases.get(path);
     if (isObstructedPath(ctx, path, item)) {
       skipPath(ctx, path, "Obstructed library path: " + path);
@@ -433,7 +435,7 @@ async function runLibraryAttempt(session: SyncSession, tree: Tree): Promise<"don
   return "done";
 }
 
-export async function syncLibrary(git: Git, assets: Assets, state: State, save: (state: State) => Promise<void>,
+export async function syncLibrary(git: Git, assets: Assets, state: JournalState, save: (state: JournalState) => Promise<void>,
   device: string, ui: Library, target: Connection, previous = state.noteHead) {
   if (ui.selection.mode === "none") return;
   const protectedWrites = new Map(state.libraryProtected);

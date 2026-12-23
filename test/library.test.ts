@@ -4,9 +4,10 @@ import { expect, test, vi } from "vitest";
 import { createHash } from "node:crypto";
 import type { Vault } from "obsidian";
 import { Assets, CHUNK, digest } from "../src/library/assets";
-import { filename, INDEX, readIndex, validate } from "../src/library/index";
+import { filename, INDEX, LIMIT, readIndex, validate } from "../src/library/index";
 import { selected, syncLibrary } from "../src/library/sync";
-import { blobSha, type Git, type State } from "../src/engine";
+import type { JournalState } from "../src/sync/store";
+import { blobSha, type Git } from "../src/engine";
 import { Notes } from "../src/sync/vault";
 import { respond } from "./fakeHttp";
 
@@ -269,7 +270,7 @@ test("selected EPUB resumes a saved final range and waits for verified manual pl
   } as unknown as Git;
   const target = { id: 17, generation: "tablet", name: "me/test" };
   const ranges: string[] = [], pending: string[] = [];
-  let state: State = { tracked: [] };
+  let state: JournalState = { tracked: [] };
   // Keep the actual appends as separate buffers so readback detects wrong order or bytes.
   const files = new Map<string, ArrayBuffer[]>();
   let interrupt = true;
@@ -397,7 +398,7 @@ test("processRemovals preserves ui receiver binding for ui.remove", async () => 
     },
   };
 
-  let state: State = { noteHead: "h1", tracked: [], library: [[path, hash]] };
+  let state: JournalState = { noteHead: "h1", tracked: [], library: [[path, hash]] };
   await syncLibrary(
     git,
     assets,
@@ -414,4 +415,85 @@ test("processRemovals preserves ui receiver binding for ui.remove", async () => 
   expect(JSON.parse(new TextDecoder().decode(publishedIndex!))).toEqual({});
   expect(state.library).toEqual([]);
   expect(state.noteHead).toBe("h2");
+});
+
+test("syncLibrary preserves ui receiver binding for progress and pending", async () => {
+  const path = "Books/remote.pdf";
+  const skippedPath = "Other/unselected.pdf";
+  const size = LIMIT + 1;
+  const sha256 = hash;
+  const name = sha256 + ".pdf";
+  const entry = { sha256, size, asset: "library-0001/" + name };
+  const indexBytes = new TextEncoder().encode(JSON.stringify({ [path]: entry, [skippedPath]: entry }));
+  const indexSha = await blobSha(indexBytes);
+  const target = { id: 23, generation: "tablet-ui", name: "me/test" };
+  const git = {
+    tree: async () => ({ head: "h1", entries: [{ path: INDEX, kind: "file", sha: indexSha }] }),
+    blob: async () => indexBytes,
+  } as unknown as Git;
+  const assets = new Assets(
+    async req => respond(200, req.url.includes("/assets")
+      ? [{ ...metadata, name, size, digest: "sha256:" + sha256 }]
+      : [release]),
+    target.name,
+    "",
+    async () => {},
+    () => {},
+  );
+  const stageFile = ".forge-vault-sync-new.part";
+  const vault = new Notes({
+    adapter: { getFullPath: () => "/storage/emulated/0/vault" },
+    configDir: ".obsidian",
+  } as unknown as Vault, null);
+  vault.inventory = async () => [];
+  vault.absent = async () => true;
+  vault.canPublish = () => false;
+  vault.staged = async () => false;
+  vault.localHash = async file => file === stageFile ? sha256 : "0".repeat(64);
+  vault.stage = async (_size, _transfer, progress) => {
+    progress("Staging chunk");
+    return stageFile;
+  };
+
+  const progressCalls: [unknown, string][] = [];
+  const pendingCalls: [unknown, string][] = [];
+  const ui = {
+    vault,
+    selection: { mode: "chosen" as const, folders: ["Books"] },
+    progress(message: string) {
+      expect(this.selection).toBe(ui.selection);
+      progressCalls.push([this.selection, message]);
+    },
+    pending(message: string) {
+      expect(this.selection).toBe(ui.selection);
+      pendingCalls.push([this.selection, message]);
+    },
+    remove: async () => true,
+  };
+
+  const cache = new Chunks(target, vault.root, path, entry, metadata.id);
+  let state: JournalState = { noteHead: "h1", tracked: [], stages: [[cache.binding, ".stale.part"]] };
+  await syncLibrary(
+    git,
+    assets,
+    structuredClone(state),
+    async next => { state = structuredClone(next); },
+    "tablet",
+    ui,
+    target,
+  );
+
+  expect(progressCalls.map(([, m]) => m)).toEqual([
+    "Checking " + path,
+    "Downloading " + path,
+    "Staging chunk",
+  ]);
+  expect(pendingCalls.map(([, m]) => m)).toEqual([
+    "Changed or missing staging file .stale.part. Check any remaining copy separately.",
+    "Verified " + stageFile + " (SHA-256 " + sha256 + "). Move manually to an empty destination only: " + path,
+    "Outside library selection: " + skippedPath,
+  ]);
+  for (const [selection] of [...progressCalls, ...pendingCalls]) {
+    expect(selection).toBe(ui.selection);
+  }
 });

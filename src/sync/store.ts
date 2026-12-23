@@ -1,5 +1,5 @@
 import type { App } from "obsidian";
-import type { Backup, Conflict, State, Store } from "../engine";
+import type { Backup, Conflict, SHA, State, Store } from "../engine";
 import { SyncError } from "./error";
 
 interface ConflictReport extends Conflict { id: string }
@@ -41,6 +41,28 @@ export async function activate(app: Local, name: string, id: number, saveKey?: (
     if (connection(app)?.generation === next.generation) app.saveLocalStorage(slot, previous);
     throw error;
   }
+}
+
+export interface JournalState extends State {
+  libraryPlacements?: [string, string][];
+  /** Last buffered write per path, retained even after successful readback. */
+  libraryProtected?: [string, string][];
+  libraryWrites?: [string, string][];
+  stages?: [string, string][];
+  library?: [string, string][];
+  /** Index commits that may still land from the same main head. */
+  libraryPushes?: { parent: SHA; commit: SHA; after: [string, string | null][] }[];
+}
+
+function validateJournal(generation: string, result: unknown, flag?: { result: unknown }): JournalState {
+  if (result === undefined) throw new MissingJournal(generation);
+  const state = result as JournalState | null;
+  if (!state || typeof state !== "object" || !Array.isArray(state.tracked))
+    throw new SyncError("Invalid journal. Preserve device storage for recovery.");
+  if (flag && (typeof flag.result !== "boolean" || "legacyBases" in state ||
+      !state.noteHead && (state.tracked.length || state.library?.length || state.pending || state.watch)))
+    throw new SyncError("Unsupported journal. Preserve device storage and back up the vault before recovery.");
+  return state;
 }
 
 function needsRecovery(state: State) {
@@ -139,9 +161,17 @@ export class Journal implements Store {
         const tx = db.transaction("journal", "readonly");
         const records = tx.objectStore("journal");
         const main = records.get(key);
+        const flag = records.get([...key, "recovery"]);
         const stored = records.getAll(IDBKeyRange.bound(prefix, [...prefix, []]));
         tx.onabort = () => reject(tx.error ?? new SyncError("Journal transaction aborted."));
         tx.oncomplete = () => {
+          let mainState: JournalState;
+          try {
+            mainState = validateJournal(this.target.generation, main.result, flag);
+          } catch (error) {
+            reject(error);
+            return;
+          }
           const seen = new Set<string>();
           const result: Backup[] = [];
           const add = (entry: unknown) => {
@@ -151,9 +181,9 @@ export class Journal implements Store {
             seen.add(id);
             result.push(toBackup(entry));
           };
-          if (Array.isArray(main.result?.backups)) {
-            for (const entry of main.result.backups) add(entry);
-          }
+          // Match first-save migration order and duplicate precedence:
+          // separate entries sorted by seq keep their original metadata,
+          // followed by inline-only legacy entries.
           if (Array.isArray(stored.result)) {
             const seqOf = (v: unknown) =>
               typeof (v as StoredBackup | undefined)?.seq === "number"
@@ -162,16 +192,19 @@ export class Journal implements Store {
             const sorted = [...stored.result].sort((a, b) => seqOf(a) - seqOf(b));
             for (const entry of sorted) add(entry);
           }
+          if (Array.isArray(mainState.backups)) {
+            for (const entry of mainState.backups) add(entry);
+          }
           resolve(result);
         };
       });
     } finally { db.close(); }
   }
 
-  private async transaction(state?: State): Promise<State> {
+  private async transaction(state?: JournalState): Promise<JournalState> {
     const db = await this.open();
     try {
-      return await new Promise<State>((resolve, reject) => {
+      return await new Promise<JournalState>((resolve, reject) => {
         const key = [this.target.id, this.target.generation];
         const tx = db.transaction("journal", state ? "readwrite" : "readonly", { durability: "strict" });
         if (state && tx.durability !== "strict") throw new SyncError("Strict IndexedDB durability required.");
@@ -246,26 +279,25 @@ export class Journal implements Store {
 
         tx.onabort = () => reject(tx.error ?? new SyncError("Journal transaction aborted."));
         tx.oncomplete = () => {
-          const result = state ?? request?.result;
-          if (result === undefined) reject(new MissingJournal(this.target.generation));
-          else if (!Array.isArray(result?.tracked)) reject(new SyncError("Invalid journal. Preserve device storage for recovery."));
-          else if (flag && (typeof flag.result !== "boolean" || "legacyBases" in result ||
-              !result.noteHead && (result.tracked.length || result.library?.length || result.pending || result.watch)))
-            reject(new SyncError("Unsupported journal. Preserve device storage and back up the vault before recovery."));
-          else {
-            if (state) {
-              this.legacyChecked = true;
-              for (const id of committedIds) this.persistedBackups.add(id);
-            } else if (!Array.isArray(result.backups) || !result.backups.length) {
-              this.legacyChecked = true;
-            }
-            resolve(result);
+          let result: JournalState;
+          try {
+            result = validateJournal(this.target.generation, state ?? request?.result, flag);
+          } catch (error) {
+            reject(error);
+            return;
           }
+          if (state) {
+            this.legacyChecked = true;
+            for (const id of committedIds) this.persistedBackups.add(id);
+          } else if (!Array.isArray(result.backups) || !result.backups.length) {
+            this.legacyChecked = true;
+          }
+          resolve(result);
         };
       });
     } finally { db.close(); }
   }
 
-  load() { return this.transaction(); }
-  async save(state: State) { await this.transaction(state); }
+  load(): Promise<JournalState> { return this.transaction(); }
+  async save(state: JournalState): Promise<void> { await this.transaction(state); }
 }

@@ -5,7 +5,7 @@ import { reconcile, type Approval, type Outcome, type Vault } from "../engine";
 import { GitHub, type MainRef } from "../github/git";
 import type { Http } from "../github/http";
 import { SyncError } from "./error";
-import { activate, connection, Journal, MissingJournal } from "./store";
+import { activate, connection, Journal, MissingJournal, type JournalState } from "./store";
 import type { App } from "obsidian";
 
 export class Manual {
@@ -93,8 +93,8 @@ export class Manual {
       report(result);
       try {
         if (result.status === "synced" && library && library.selection.mode !== "none") {
-          const assets = new Assets(this.http, git.name, key, () => git.identity(), library.progress);
-          await syncLibrary(git, assets, await store.load(), next => store.save(next), device, library, target, verified?.head);
+          const assets = new Assets(this.http, git.name, key, () => git.identity(), message => library.progress(message));
+          await syncLibrary(git, assets, await store.load(), (next: JournalState) => store.save(next), device, library, target, verified?.head);
         }
       } finally {
         if (result.status !== "approval") await vault.tidy?.(() => store.load());
