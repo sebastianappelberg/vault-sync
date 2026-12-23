@@ -1,4 +1,5 @@
 import { checkDirectory, isJournaledMacFolder, isMacFolder, macBase, macFolderPrefix, macPlace, macStorageError, makeMacDirectory, uuid } from "./macDirectory";
+import { runUnlinkDir } from "./linux";
 import { sendVerified, type Child, type Transfer } from "./publication";
 import { SyncError } from "./error";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -24,7 +25,7 @@ interface MacFileHandle {
   sync(): Promise<void>;
   close(): Promise<void>;
 }
-type Directory = Parameters<typeof checkDirectory>[1] & { fd: number; close(): Promise<void> };
+type Directory = Parameters<typeof checkDirectory>[1] & { fd: number; sync(): Promise<void>; close(): Promise<void> };
 
 declare function require(module: "fs"): {
   constants: { O_RDONLY: number; O_RDWR: number; O_DIRECTORY: number; O_NONBLOCK: number };
@@ -68,33 +69,75 @@ export function createStderrPhaseTracker(onPhase: (phase: string) => void) {
   };
 }
 
-// Shared by every Mac helper, so each descriptor, protection, casing and hash
-// check has one definition. A writer deliberately retained by bypassing the
-// private ACL could race the last hash and clone. All file data goes through
-// the original descriptor. fd 3 is the vault root, fd 4 the private directory.
-const macLibrary = String.raw`
-var errno, plain, acl, pathBuf, attrs, result, buf, ctx, digest;
-var stage, dest, parts, vaultPhysical, tempPhysical;
-var fd = -1, clone = -1, slot = null, openedDirs = [], block = 65536;
-function phase(label) { console.log("forge-" + label); }
+// Base JXA helpers shared by macLibrary and RMDIR_MAC_SCRIPT.
+const macCommon = String.raw`
+var errno, plain, pathBuf;
+var F_GETPATH = 50, O_DIR_NOFOLLOW = 0x20100000;
 function check(ok) { if (!ok) throw Error("Mac helper stopped"); }
-function checkContent(size, hash) {
-  check(size >= 0 && size < 2147483648 && size === Math.floor(size));
-  check(/^[0-9a-f]{64}$/.test(hash));
+function bind(name, result, args) { ObjC.bindFunction(name, [result, args]); }
+function bindBase() {
+  var ptr = "void *", str = "char *", int = "int", word = "unsigned long";
+  bind("__error", "int *", []);
+  bind("calloc", ptr, [word, word]);
+  bind("fchdir", int, [int]);
+  bind("filesec_init", ptr, []);
+  bind("openx_np", int, [str, int, ptr]);
+  bind("__fcntl", int, [int, int, ptr]);
+  bind("close", int, [int]);
 }
 function checkPhysical(path) {
   check(typeof path === "string" && path.length > 1 && path[0] === "/" && path.slice(-1) !== "/");
 }
+function checkSegments(rel) {
+  check(typeof rel === "string" && rel.length > 0);
+  var segs = rel.split("/");
+  for (var i = 0; i < segs.length; ++i) {
+    var seg = segs[i];
+    check(seg && seg[0] !== "." && !/[\/\\:\x00-\x1f]/.test(seg));
+  }
+  return segs;
+}
+function readHeader(fields) {
+  var header = $.calloc(1, 1), line = "";
+  check(header);
+  for (;;) {
+    check(line.length < 16384 && Number($.read(0, header, 1)) === 1);
+    if (header[0] === 10) break;
+    line += String.fromCharCode(header[0]);
+  }
+  var meta = JSON.parse(line);
+  check(meta.length === fields);
+  return meta;
+}
 function getPath(handle) {
   pathBuf[0] = 0;
   errno[0] = 0;
-  if ($.__fcntl(handle, 50, pathBuf) !== 0) return null; // F_GETPATH = 50
+  if ($.__fcntl(handle, F_GETPATH, pathBuf) !== 0) return null;
   var encoded = "";
   for (var i = 0; i < 1024 && pathBuf[i] !== 0; ++i) {
     encoded += "%" + ("0" + (pathBuf[i] & 255).toString(16)).slice(-2);
   }
   if (i === 0 || i >= 1024) return null;
   try { return decodeURIComponent(encoded); } catch (_) { return null; }
+}
+function openDir(name) {
+  errno[0] = 0;
+  return $.openx_np(name, O_DIR_NOFOLLOW, plain);
+}
+`;
+
+// Shared by every Mac helper, so each descriptor, protection, casing and hash
+// check has one definition. A writer deliberately retained by bypassing the
+// private ACL could race the last hash and clone. All file data goes through
+// the original descriptor. fd 3 is the vault root, fd 4 the private directory.
+const macLibrary = macCommon + String.raw`
+var acl, attrs, result, buf, ctx, digest;
+var stage, dest, parts, vaultPhysical, tempPhysical;
+var fd = -1, clone = -1, slot = null, openedDirs = [], block = 65536;
+function phase(label) { console.log("forge-" + label); }
+function checkContent(size, hash) {
+  check(size >= 0 && size < 2147483648 && size === Math.floor(size));
+  check(/^[0-9a-f]{64}$/.test(hash));
 }
 function checkRoots() { check(getPath(3) === vaultPhysical && getPath(4) === tempPhysical); }
 function deny(rights) {
@@ -119,45 +162,30 @@ function checkTemp() { checkACL(4, deny("delete")); }
 // The header's last three fields are always the note, vault and private paths.
 function start(args, fields) {
   phase("bindings");
-  function bind(name, result, args) { ObjC.bindFunction(name, [result, args]); }
   var ptr = "void *", str = "char *", int = "int", word = "unsigned long";
-  bind("__error", "int *", []);
+  bindBase();
   bind("access", int, [str, int]);
-  bind("fchdir", int, [int]);
   bind("acl_from_text", ptr, [str]);
   bind("fgetattrlist", int, [int, ptr, ptr, word, word]);
   bind("fchflags", int, [int, "unsigned int"]);
   bind("ftruncate", int, [int, "long"]);
   bind("mkdirat", int, [int, str, "unsigned short"]);
   bind("renameatx_np", int, [int, str, int, str, "unsigned int"]);
-  bind("__fcntl", int, [int, int, ptr]);
   bind("acl_get_fd", ptr, [int]);
   bind("acl_copy_ext", "long", [ptr, ptr, "long"]);
-  bind("filesec_init", ptr, []);
   bind("filesec_set_property", int, [ptr, int, ptr]);
   bind("filesec_get_property", int, [ptr, int, ptr]);
-  bind("calloc", ptr, [word, word]);
-  bind("openx_np", int, [str, int, ptr]);
   bind("write", "long", [int, ptr, word]);
   bind("read", "long", [int, ptr, word]);
   bind("pread", "long", [int, ptr, word, "long"]);
   bind("fsync", int, [int]);
-  bind("close", int, [int]);
   bind("fclonefileat", int, [int, int, str, "unsigned int"]);
   bind("CC_SHA256_Init", int, [ptr]);
   bind("CC_SHA256_Update", int, [ptr, ptr, "unsigned int"]);
   bind("CC_SHA256_Final", int, [ptr, ptr]);
 
   // Keep paths and digests out of process listings.
-  var header = $.calloc(1, 1), line = "";
-  check(header);
-  for (;;) {
-    check(line.length < 16384 && Number($.read(0, header, 1)) === 1);
-    if (header[0] === 10) break;
-    line += String.fromCharCode(header[0]);
-  }
-  var meta = JSON.parse(line);
-  check(meta.length === fields);
+  var meta = readHeader(fields);
   dest = decodeURIComponent(meta[fields - 3]);
   vaultPhysical = decodeURIComponent(meta[fields - 2]);
   tempPhysical = decodeURIComponent(meta[fields - 1]);
@@ -166,12 +194,7 @@ function start(args, fields) {
   check(/^\.forge-[a-f0-9-]+\.part$/.test(stage));
   checkPhysical(vaultPhysical);
   checkPhysical(tempPhysical);
-  check(typeof dest === "string" && dest.length > 0);
-  parts = dest.split("/");
-  for (var pi = 0; pi < parts.length; ++pi) {
-    var seg = parts[pi];
-    check(seg && seg[0] !== "." && !/[\/\\:\x00-\x1f]/.test(seg));
-  }
+  parts = checkSegments(dest);
   errno = $.__error();
   pathBuf = $.calloc(1024, 1);
   attrs = $.calloc(24, 1);
@@ -301,8 +324,7 @@ function openParent(create) {
   var cur = 3, path = vaultPhysical;
   for (var di = 0; di < parts.length - 1; ++di) {
     check(getPath(cur) === path && $.fchdir(cur) === 0);
-    errno[0] = 0;
-    var sub = $.openx_np(parts[di], 0x20100000, plain); // O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY
+    var sub = openDir(parts[di]); // O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY
     if (sub < 0) {
       if (!create) {
         check(errno[0] === 2 || errno[0] === 20); // ENOENT, ENOTDIR
@@ -314,7 +336,7 @@ function openParent(create) {
       if ($.mkdirat(cur, parts[di], 448) !== 0) check(errno[0] === 17);
       else check($.fsync(cur) === 0);
       check(getPath(cur) === path && $.fchdir(cur) === 0);
-      sub = $.openx_np(parts[di], 0x20100000, plain);
+      sub = openDir(parts[di]);
       check(sub >= 0);
     }
     openedDirs.push(sub);
@@ -534,14 +556,8 @@ function run(args) {
 // leaves only empty files for the next pass.
 const macTidyScript = macLibrary + String.raw`
 function run(args) {
-  function bind(name, result, args) { ObjC.bindFunction(name, [result, args]); }
   var ptr = "void *", str = "char *", int = "int", word = "unsigned long";
-  bind("__error", "int *", []);
-  bind("__fcntl", int, [int, int, ptr]);
-  bind("calloc", ptr, [word, word]);
-  bind("fchdir", int, [int]);
-  bind("filesec_init", ptr, []);
-  bind("openx_np", int, [str, int, ptr]);
+  bindBase();
   bind("fgetattrlist", int, [int, ptr, ptr, word, word]);
   bind("pread", "long", [int, ptr, word, "long"]);
   bind("fchflags", int, [int, "unsigned int"]);
@@ -549,7 +565,6 @@ function run(args) {
   bind("acl_init", ptr, [int]);
   bind("acl_set_fd", int, [int, ptr]);
   bind("unlinkat", int, [int, str, int]);
-  bind("close", int, [int]);
   errno = $.__error();
   pathBuf = $.calloc(1024, 1);
   attrs = $.calloc(24, 1);
@@ -627,6 +642,106 @@ function run(args) {
 }
 `;
 
+export const RMDIR_MAC_SCRIPT = macCommon + String.raw`
+function run() {
+  var int = "int", str = "char *", word = "unsigned long";
+  bindBase();
+  bind("read", "long", [int, "void *", word]);
+  bind("unlinkat", int, [int, str, int]);
+  bind("fsync", int, [int]);
+  var meta = readHeader(2);
+  var vaultPhysical = decodeURIComponent(meta[0]);
+  var relPath = decodeURIComponent(meta[1]);
+  checkPhysical(vaultPhysical);
+  var parts = checkSegments(relPath);
+  plain = $.filesec_init();
+  pathBuf = $.calloc(1024, 1);
+  errno = $.__error();
+  check(plain && pathBuf);
+  var opened = [];
+  try {
+    check(getPath(3) === vaultPhysical);
+    var cur = 3, prefix = "";
+    for (var di = 0; di < parts.length - 1; ++di) {
+      var dirSeg = parts[di];
+      var expectedCur = prefix ? vaultPhysical + "/" + prefix : vaultPhysical;
+      check(getPath(cur) === expectedCur && $.fchdir(cur) === 0);
+      var sub = openDir(dirSeg);
+      if (sub < 0) {
+        var se = errno[0];
+        if (se === 2 || se === 20 || se === 62) return "stale";
+        throw Error("openx_np parent failed: " + se);
+      }
+      opened.push(sub);
+      prefix = prefix ? prefix + "/" + dirSeg : dirSeg;
+      var subPath = getPath(sub);
+      check(subPath !== null);
+      if (subPath !== vaultPhysical + "/" + prefix) return "stale";
+      cur = sub;
+    }
+    var expectedParent = prefix ? vaultPhysical + "/" + prefix : vaultPhysical;
+    check(getPath(cur) === expectedParent && $.fchdir(cur) === 0);
+    var leaf = parts[parts.length - 1];
+    var target = openDir(leaf);
+    if (target < 0) {
+      var te = errno[0];
+      if (te === 2 || te === 20 || te === 62) return "stale";
+      throw Error("openx_np target failed: " + te);
+    }
+    opened.push(target);
+    var targetPath = getPath(target);
+    check(targetPath !== null);
+    // Exact-spelling check (F5/F20) works on both case-insensitive and case-sensitive APFS.
+    if (targetPath !== vaultPhysical + "/" + relPath) return "stale";
+    check(getPath(cur) === expectedParent);
+    if (getPath(target) !== vaultPhysical + "/" + relPath) return "stale";
+    errno[0] = 0;
+    if ($.unlinkat(cur, leaf, 0x80) !== 0) { // AT_REMOVEDIR
+      var e = errno[0];
+      if (e === 2 || e === 17 || e === 20 || e === 62 || e === 66) return "stale";
+      throw Error("unlinkat failed: " + e);
+    }
+    check($.fsync(cur) === 0);
+    return "ok";
+  } finally {
+    for (var ci = opened.length - 1; ci >= 0; --ci) {
+      try { $.close(opened[ci]); } catch (_) {}
+    }
+  }
+}
+`;
+
+export interface MacRmdirDisk {
+  realpath?(path: string): Promise<string>;
+  open(path: string, flags: number): Promise<{ fd: number; close(): Promise<void> }>;
+}
+
+export async function removeEmptyFolderMac(root: string, path: string, disk: MacRmdirDisk): Promise<boolean> {
+  const failure = `Desktop folder removal of ${path} could not be confirmed. Remove the empty folder manually and retry.`;
+  let outcome: "ok" | "stale" | "failed";
+  try {
+    const physical = await disk.realpath?.(root);
+    if (!physical || !root.startsWith("/") || physical !== root.replace(/\/+$/, ""))
+      throw new SyncError(failure);
+    const { O_RDONLY, O_DIRECTORY } = require("fs").constants;
+    const dir = await disk.open(root, O_RDONLY | O_DIRECTORY | noFollowAny);
+    try {
+      outcome = await runUnlinkDir(
+        "/usr/bin/osascript",
+        ["-l", "JavaScript", "-e", RMDIR_MAC_SCRIPT],
+        dir.fd,
+        new TextEncoder().encode(JSON.stringify([encodeURIComponent(physical), encodeURIComponent(path)]) + "\n"),
+      );
+    } finally { await dir.close(); }
+  } catch (error) {
+    if (error instanceof SyncError) throw error;
+    throw new SyncError(failure);
+  }
+  if (outcome === "ok") return true;
+  if (outcome === "stale") return false;
+  throw new SyncError(failure);
+}
+
 class MacFailure extends SyncError {}
 export class MacOccupiedError extends MacFailure {}
 
@@ -635,7 +750,7 @@ export function validMacPath(path: string) {
     !/[.]$|[<>:"\\|?*\x00-\x1f\uFFFD]|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p));
 }
 
-export async function produce(dir: Directory, temp: Directory, confirm: () => Promise<void>,
+export async function produce(dir: Omit<Directory, "sync">, temp: Omit<Directory, "sync">, confirm: () => Promise<void>,
   path: string, size: number, hash: string, transfer: Transfer, prepare: () => Promise<void>,
   vaultPhysical: string, tempPhysical: string) {
   if (require("process").platform !== "darwin" || !validMacPath(path) ||
@@ -793,13 +908,13 @@ export async function prepareMac(root: string): Promise<string> {
   try {
     return await withPinnedMacDirs(root, null, async ({ temp, tempPhysical: name, confirm }) => {
       await confirm();
-      await (temp as unknown as MacFileHandle).sync();
+      await temp.sync();
       // Flush the base's own entry every time. The sync that first created it
       // may have stopped before doing so.
       for (let path = name, i = 0; i < 2; i++) {
         path = path.slice(0, path.lastIndexOf("/"));
         const dir = await disk.open(path, constants.O_DIRECTORY | noFollowAny);
-        try { await (dir as unknown as MacFileHandle).sync(); } finally { await dir.close(); }
+        try { await dir.sync(); } finally { await dir.close(); }
       }
       return name;
     });

@@ -1,4 +1,5 @@
-import { MacOccupiedError, noFollowAny, prepareMac, publishMac, replaceMac, rescueMac, tidyMac, validMacPath } from "./mac";
+import { MacOccupiedError, noFollowAny, prepareMac, publishMac, removeEmptyFolderMac, replaceMac, rescueMac, tidyMac, validMacPath } from "./mac";
+import { publishLinux, removeEmptyFolderLinux } from "./linux";
 import { deleteAndroid, prepareAndroid, reclaimAndroid, rescueAndroid, type AndroidVault } from "./android";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -10,15 +11,10 @@ import { note, parents } from "../engine/paths";
 import { deleteWindows, publishWindows, removeEmptyFolderWindows, replaceWindows, windowsPath } from "./windows";
 import { SyncError } from "./error";
 
-declare function require(module: "child_process"): {
-  spawn(command: string, args: string[], options: { env: Record<string, string>; stdio: (number | "ignore" | "pipe")[]; timeout?: number }): {
-    stdin: { on(event: "error", callback: () => void): void; end(data: Uint8Array): void } | null;
-    stdout: { on(event: "data", callback: (data: Uint8Array) => void): void } | null;
-    once(event: "error", callback: (error: Error) => void): void;
-    once(event: "close", callback: (code: number | null) => void): void;
-  };
-};
-declare function require(module: "fs"): { constants: { O_RDONLY: number; O_WRONLY: number; O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number; O_NONBLOCK?: number } };
+export { linkHelpers, linkUnnamed } from "./linux";
+export { RMDIR_MAC_SCRIPT } from "./mac";
+
+declare function require(module: "fs"): { constants: { O_RDONLY: number; O_WRONLY: number; O_NONBLOCK?: number } };
 declare function require(module: "process"): { platform: string };
 
 type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "configDir" | "on" | "offref">;
@@ -51,220 +47,6 @@ function text(bytes: Uint8Array) {
   return null;
 }
 const incomplete = () => new SyncError("Incomplete vault scan or unsafe path. Check storage access and file names, then retry.");
-
-const LINK_SCRIPT =
-  'import os,sys\nd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\ntry: os.link("/proc/self/fd/3",sys.argv[2],dst_dir_fd=d,follow_symlinks=True)\nfinally: os.close(d)';
-
-const RMDIR_LINUX_SCRIPT = String.raw`
-import ctypes, errno, fcntl, os, struct, sys
-name = sys.argv[1]
-if not name or name[0] == "." or any(c in "/\\:" or ord(c) < 32 for c in name):
-  sys.exit(1)
-buf = ctypes.create_string_buffer(256)
-libc = ctypes.CDLL(None, use_errno=True)
-libc.fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
-libc.fstatfs.restype = ctypes.c_int
-if libc.fstatfs(3, buf) != 0:
-  sys.exit(1)
-fstype = struct.unpack_from("L", buf, 0)[0]
-# Allow only Linux filesystems whose case-sensitivity on fd 3 can be verified:
-# ext2/3/4 (0xef53), f2fs (0xf2f52010), btrfs (0x9123683e), tmpfs (0x01021994).
-if fstype not in (0xef53, 0xf2f52010, 0x9123683e, 0x01021994):
-  sys.exit(1)
-w = struct.calcsize("l")
-res = fcntl.ioctl(3, (2 << 30) | (w << 16) | (ord("f") << 8) | 1, bytes(w))
-if struct.unpack_from("I", res, 0)[0] & 0x40000000:
-  sys.exit(1)
-if fstype == 0x01021994:
-  with open("/proc/self/fdinfo/3") as f:
-    mnt = next((l.split(":", 1)[1].strip() for l in f if l.startswith("mnt_id:")), "")
-  with open("/proc/self/mountinfo") as f:
-    line = next((l.rstrip("\n") for l in f if l.split(" ", 1)[0] == mnt and " - " in l), "")
-  if not mnt or not line:
-    sys.exit(1)
-  pre, post = line.split(" - ", 1)
-  p, q = pre.split(" "), post.split(" ")
-  if len(p) < 6 or len(q) < 3 or q[0] != "tmpfs" or any(
-    o == "casefold" or o.startswith("casefold=") for o in (p[5] + "," + q[-1]).split(",")
-  ):
-    sys.exit(1)
-try:
-  os.rmdir(name, dir_fd=3)
-except OSError as e:
-  if e.errno in (errno.ENOENT, errno.ENOTEMPTY, errno.ENOTDIR, errno.EEXIST):
-    print("stale")
-    sys.exit(0)
-  raise
-os.fsync(3)
-print("ok")
-`;
-
-export const RMDIR_MAC_SCRIPT = String.raw`
-function run() {
-  function check(ok) { if (!ok) throw Error("Mac rmdir stopped"); }
-  var ptr = "void *", str = "char *", int = "int", word = "unsigned long";
-  ObjC.bindFunction("__error", ["int *", []]);
-  ObjC.bindFunction("calloc", [ptr, [word, word]]);
-  ObjC.bindFunction("read", ["long", [int, ptr, word]]);
-  ObjC.bindFunction("fchdir", [int, [int]]);
-  ObjC.bindFunction("filesec_init", [ptr, []]);
-  ObjC.bindFunction("openx_np", [int, [str, int, ptr]]);
-  ObjC.bindFunction("__fcntl", [int, [int, int, ptr]]);
-  ObjC.bindFunction("unlinkat", [int, [int, str, int]]);
-  ObjC.bindFunction("fsync", [int, [int]]);
-  ObjC.bindFunction("close", [int, [int]]);
-  var header = $.calloc(1, 1), line = "";
-  check(header);
-  for (;;) {
-    check(line.length < 16384 && Number($.read(0, header, 1)) === 1);
-    if (header[0] === 10) break;
-    line += String.fromCharCode(header[0]);
-  }
-  var meta = JSON.parse(line);
-  check(meta.length === 2);
-  var vaultPhysical = decodeURIComponent(meta[0]);
-  var relPath = decodeURIComponent(meta[1]);
-  check(typeof vaultPhysical === "string" && vaultPhysical.length > 1 && vaultPhysical[0] === "/" && vaultPhysical.slice(-1) !== "/");
-  check(typeof relPath === "string" && relPath.length > 0);
-  var parts = relPath.split("/");
-  for (var pi = 0; pi < parts.length; ++pi) {
-    var seg = parts[pi];
-    check(seg && seg[0] !== "." && !/[\/\\:\x00-\x1f]/.test(seg));
-  }
-  var plain = $.filesec_init();
-  var pathBuf = $.calloc(1024, 1);
-  var errno = $.__error();
-  check(plain && pathBuf);
-  function getPath(handle) {
-    pathBuf[0] = 0;
-    errno[0] = 0;
-    if ($.__fcntl(handle, 50, pathBuf) !== 0) return null; // F_GETPATH = 50
-    var encoded = "";
-    for (var i = 0; i < 1024 && pathBuf[i] !== 0; ++i) {
-      encoded += "%" + ("0" + (pathBuf[i] & 255).toString(16)).slice(-2);
-    }
-    if (i === 0 || i >= 1024) return null;
-    try { return decodeURIComponent(encoded); } catch (_) { return null; }
-  }
-  var opened = [];
-  try {
-    check(getPath(3) === vaultPhysical);
-    var cur = 3, prefix = "";
-    for (var di = 0; di < parts.length - 1; ++di) {
-      var dirSeg = parts[di];
-      var expectedCur = prefix ? vaultPhysical + "/" + prefix : vaultPhysical;
-      check(getPath(cur) === expectedCur && $.fchdir(cur) === 0);
-      errno[0] = 0;
-      var sub = $.openx_np(dirSeg, 0x20100000, plain); // O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY
-      if (sub < 0) {
-        var se = errno[0];
-        if (se === 2 || se === 20 || se === 62) return "stale";
-        throw Error("openx_np parent failed: " + se);
-      }
-      opened.push(sub);
-      prefix = prefix ? prefix + "/" + dirSeg : dirSeg;
-      var subPath = getPath(sub);
-      check(subPath !== null);
-      if (subPath !== vaultPhysical + "/" + prefix) return "stale";
-      cur = sub;
-    }
-    var expectedParent = prefix ? vaultPhysical + "/" + prefix : vaultPhysical;
-    check(getPath(cur) === expectedParent && $.fchdir(cur) === 0);
-    var leaf = parts[parts.length - 1];
-    errno[0] = 0;
-    var target = $.openx_np(leaf, 0x20100000, plain); // O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY
-    if (target < 0) {
-      var te = errno[0];
-      if (te === 2 || te === 20 || te === 62) return "stale";
-      throw Error("openx_np target failed: " + te);
-    }
-    opened.push(target);
-    var targetPath = getPath(target);
-    check(targetPath !== null);
-    // Exact-spelling check (F5/F20) works on both case-insensitive and case-sensitive APFS.
-    if (targetPath !== vaultPhysical + "/" + relPath) return "stale";
-    check(getPath(cur) === expectedParent);
-    if (getPath(target) !== vaultPhysical + "/" + relPath) return "stale";
-    errno[0] = 0;
-    if ($.unlinkat(cur, leaf, 0x80) !== 0) { // AT_REMOVEDIR
-      var e = errno[0];
-      if (e === 2 || e === 17 || e === 20 || e === 62 || e === 66) return "stale";
-      throw Error("unlinkat failed: " + e);
-    }
-    check($.fsync(cur) === 0);
-    return "ok";
-  } finally {
-    for (var ci = opened.length - 1; ci >= 0; --ci) {
-      try { $.close(opened[ci]); } catch (_) {}
-    }
-  }
-}
-`;
-
-function runUnlinkDir(command: string, args: string[], fd: number, stdin?: Uint8Array): Promise<"ok" | "stale" | "failed"> {
-  return new Promise(resolve => {
-    const child = require("child_process").spawn(command, args, {
-      env: {}, stdio: [stdin ? "pipe" : "ignore", "pipe", "ignore", fd], timeout: 30000,
-    });
-    if (stdin && child.stdin) {
-      child.stdin.on("error", () => {});
-      child.stdin.end(stdin);
-    }
-    let out = "";
-    child.stdout?.on("data", data => {
-      if (out.length < 64) out += new TextDecoder().decode(data).slice(0, 64 - out.length);
-    });
-    let done = false;
-    const finish = (result: "ok" | "stale" | "failed") => {
-      if (done) return;
-      done = true;
-      resolve(result);
-    };
-    child.once("error", () => finish("failed"));
-    child.once("close", code => {
-      if (code !== 0) return finish("failed");
-      const trimmed = out.trim();
-      finish(trimmed === "ok" ? "ok" : trimmed === "stale" ? "stale" : "failed");
-    });
-  });
-}
-
-type LinkHelper = readonly [command: string, args: string[]];
-
-export function linkHelpers(root: string, path: string): LinkHelper[] {
-  const dest = root + "/" + path;
-  return [
-    ["/usr/bin/gnuln", ["-LT", "--", "/proc/self/fd/3", dest]],
-    ["/usr/bin/python3", ["-I", "-c", LINK_SCRIPT, root, path]],
-    ["/usr/bin/ln", ["-LT", "--", "/proc/self/fd/3", dest]],
-  ];
-}
-
-function runLink(command: string, args: string[], fd: number): Promise<"ok" | "missing" | "failed"> {
-  return new Promise(resolve => {
-    const child = require("child_process").spawn(command, args, { env: {}, stdio: ["ignore", "ignore", "ignore", fd] });
-    let done = false;
-    const finish = (result: "ok" | "missing" | "failed") => {
-      if (done) return;
-      done = true;
-      resolve(result);
-    };
-    child.once("error", error => {
-      const code = (error as { code?: string }).code;
-      finish(code === "ENOENT" || code === "EACCES" ? "missing" : "failed");
-    });
-    child.once("close", code => finish(code === 0 ? "ok" : "failed"));
-  });
-}
-
-export async function linkUnnamed(root: string, path: string, fd: number, helpers = linkHelpers(root, path)) {
-  for (const [command, args] of helpers) {
-    const outcome = await runLink(command, args, fd);
-    if (outcome === "ok") return;
-    if (outcome === "failed") throw new Error("Link failed");
-  }
-  throw new Error("No link helper available");
-}
 
 export class Notes implements Vault {
   readonly root: string;
@@ -430,7 +212,16 @@ export class Notes implements Vault {
     }
   }
 
-  private async unchanged(path: string, expected: Uint8Array): Promise<boolean> {
+  async holds(path: string, expected: Uint8Array): Promise<boolean> {
+    if (!safe(path) || !note(path, this)) return false;
+    return this.unchanged(path, expected, { checkAdapter: !this.disk, rejectSymlink: false });
+  }
+
+  private async unchanged(
+    path: string,
+    expected: Uint8Array,
+    { checkAdapter = true, rejectSymlink = true } = {},
+  ): Promise<boolean> {
     let dir = "";
     for (const part of [...parents(path), path]) {
       let items: Item[];
@@ -443,7 +234,10 @@ export class Notes implements Vault {
       const matches = items.filter(i => this.pathKey(i.path) === this.pathKey(part));
       if (matches.length !== 1 || matches[0]!.path !== part) return false;
       const item = matches[0]!;
-      if (item.kind === "symlink") throw incomplete();
+      if (item.kind === "symlink") {
+        if (rejectSymlink) throw incomplete();
+        return false;
+      }
       if (part === path) {
         if (item.kind !== "file" || item.size !== expected.length) return false;
       } else {
@@ -451,7 +245,7 @@ export class Notes implements Vault {
         dir = part;
       }
     }
-    if (typeof this.host.adapter.stat === "function") {
+    if (checkAdapter && typeof this.host.adapter.stat === "function") {
       const stat = await this.host.adapter.stat(path);
       if (!stat || stat.type !== "file" || stat.size !== expected.length) return false;
     }
@@ -666,7 +460,7 @@ export class Notes implements Vault {
         if (!await this.absent(path)) throw incomplete();
         await beforeLink();
       });
-    } else await this.publish(path, async file => {
+    } else await publishLinux(this.root, path, this.disk!, async file => {
       await transfer(chunk => file.writeFile(new Uint8Array(chunk)));
       if (await this.hashFile(file, size) !== hash || !await this.absent(path)) throw incomplete();
       await beforeLink();
@@ -796,33 +590,6 @@ export class Notes implements Vault {
     }
   }
 
-  // Even a private named stage can be replaced by the same user between
-  // lstat and link/unlink. An unnamed inode needs no pathname cleanup.
-  private async publish(path: string, write: (file: Awaited<ReturnType<Disk["open"]>>) => Promise<void>) {
-    const disk = this.disk!;
-    try {
-      const { O_DIRECTORY, O_RDWR, O_NOFOLLOW } = require("fs").constants;
-      // Linux O_TMPFILE includes O_DIRECTORY. Node omits the high bit.
-      const file = await disk.open(this.root, 0o20000000 | O_DIRECTORY | O_RDWR | O_NOFOLLOW, 0o600);
-      try {
-        const stat = await file.stat({ bigint: true });
-        if (!stat.isFile() || stat.nlink !== 0n) throw incomplete();
-        await write(file);
-        await file.sync();
-        // Node's link cannot dereference a proc fd. Pass the pinned inode
-        // as fd 3. Prefer GNU ln or python3 os.link(follow_symlinks=True)
-        // because Rust uutils ln canonicalizes -L sources and fails on O_TMPFILE.
-        // No shell, force, or further writes after publication.
-        await linkUnnamed(this.root, path, file.fd);
-      } finally { await file.close(); }
-      const dir = await disk.open(this.root, "r");
-      try { await dir.sync(); } finally { await dir.close(); }
-    } catch (error) {
-      if (error instanceof SyncError) throw error;
-      throw new SyncError(`Desktop creation of ${path} could not be confirmed. Check for an occupied name, Linux unnamed file and hard link support, /proc and /usr/bin/gnuln, /usr/bin/python3 or GNU /usr/bin/ln. Review both versions. For manual placement use Sync with manual pulls in settings.`);
-    }
-  }
-
   async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome> {
     if (!safe(path) || !note(path, this)) throw incomplete();
     if (expected && this.canMacReplace(path)) {
@@ -904,7 +671,7 @@ export class Notes implements Vault {
       dir = part;
     }
     if (this.disk) {
-      await this.publish(path, file => file.writeFile(next));
+      await publishLinux(this.root, path, this.disk, file => file.writeFile(next));
     } else if (!expected) {
       // Vault.createBinary rejects occupied slots, including conflict names.
       await this.host.createBinary(path, next.slice().buffer);
@@ -940,33 +707,8 @@ export class Notes implements Vault {
       if (matches.length !== 1 || matches[0]!.path !== part || matches[0]!.kind !== "folder") return false;
       dirName = part;
     }
-    const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = require("fs").constants;
-    const flags = this.platform === "darwin" ? O_RDONLY | O_DIRECTORY | 0x20000000 : O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
-    const failure = this.platform === "darwin"
-      ? `Desktop folder removal of ${path} could not be confirmed. Remove the empty folder manually and retry.`
-      : `Desktop folder removal of ${path} could not be confirmed. Verify a case-sensitive volume or remove the empty folder manually and retry.`;
-    let outcome: "ok" | "stale" | "failed";
-    try {
-      const physical = this.platform === "darwin" ? await this.disk!.realpath?.(this.root) : undefined;
-      if (this.platform === "darwin" && (!physical || !this.root.startsWith("/") || physical !== this.root.replace(/\/+$/, "")))
-        throw new SyncError(failure);
-      const dir = await this.disk!.open(this.root, flags);
-      try {
-        outcome = this.platform === "darwin"
-          ? await runUnlinkDir(
-            "/usr/bin/osascript",
-            ["-l", "JavaScript", "-e", RMDIR_MAC_SCRIPT],
-            dir.fd,
-            new TextEncoder().encode(JSON.stringify([encodeURIComponent(physical!), encodeURIComponent(path)]) + "\n"),
-          )
-          : await runUnlinkDir("/usr/bin/python3", ["-I", "-c", RMDIR_LINUX_SCRIPT, path], dir.fd);
-      } finally { await dir.close(); }
-    } catch (error) {
-      if (error instanceof SyncError) throw error;
-      throw new SyncError(failure);
-    }
-    if (outcome === "ok") return true;
-    if (outcome === "stale") return false;
-    throw new SyncError(failure);
+    return this.platform === "darwin"
+      ? removeEmptyFolderMac(this.root, path, this.disk!)
+      : removeEmptyFolderLinux(this.root, path, this.disk!);
   }
 }
