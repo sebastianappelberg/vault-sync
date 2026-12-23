@@ -1,6 +1,6 @@
 # Vault Sync: notes for agents
 
-The design is in the project document "Design: Vault Sync". This file records the failure model the note sync engine is built and reviewed against (decided by the owner on 2026-11-25). The engine was split out of this branch on 2026-12-08: its last version is at commit `53bb7fedfb3feecae7d74aa261061232be2aed6e` (see the design document's Progress section). The failure model and guarantees still apply when it comes back.
+The design is in the project document "Design: Vault Sync". This file records the failure model the note sync engine is built and reviewed against (decided by the owner on 2026-11-25). The rebuilt idempotent reconcile engine (`src/engine/`), library sync (`src/library/`), device setup (`src/device/`), scheduler (`src/sync/scheduler.ts`), and native platform handlers for macOS, Windows, Android, and Linux (`src/sync/`) are now implemented on `main`.
 
 ## Failure model
 
@@ -58,6 +58,4 @@ These are how the platforms meet the five rules today. Don't weaken them.
 
 ## Follow-ups
 
-- Rebuild the engine as one idempotent reconcile, with model-based and crash-point tests.
 - Rename tracking (a remote edit follows a note renamed here).
-- The open engine review findings (F5, F15, F18, F20): case-insensitive vaults (folder and conflict-name slots, parent folders stored under another spelling) and symlinks or submodules GitHub puts at or above a note's path. Details in the design document.
