@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 const repoRoot = join(import.meta.dirname, "..");
 const testWorkflowPath = join(repoRoot, ".github/workflows/test.yml");
 const macosWorkflowPath = join(repoRoot, ".github/workflows/test-macos.yml");
+const obsidianWorkflowPath = join(repoRoot, ".github/workflows/obsidian.yml");
 const releaseWorkflowPath = join(repoRoot, ".github/workflows/release.yml");
 const verifyScriptPath = join(repoRoot, "scripts/verify-native-tests.mjs");
 
@@ -71,9 +72,10 @@ function runVerifier(args: string[], report?: object): { ok: boolean; stdout: st
 describe("CI workflow configuration", () => {
   const testYaml = readNormalized(testWorkflowPath);
   const macosYaml = readNormalized(macosWorkflowPath);
+  const obsidianYaml = readNormalized(obsidianWorkflowPath);
   const releaseYaml = readNormalized(releaseWorkflowPath);
 
-  it.each([["test.yml", testYaml], ["test-macos.yml", macosYaml]])("configures read-only triggers, concurrency and timeouts without secrets in %s", (_, yaml) => {
+  it.each([["test.yml", testYaml], ["test-macos.yml", macosYaml], ["obsidian.yml", obsidianYaml]])("configures read-only triggers, concurrency and timeouts without secrets in %s", (_, yaml) => {
     expect(yaml).toMatch(/^on:\n[\s\S]*?\bpush:\n\s+branches:\s*\[main\]/m);
     expect(yaml).toMatch(/^on:\n[\s\S]*?\bpull_request:/m);
     expect(yaml).toContain("permissions:\n  contents: read");
@@ -89,6 +91,12 @@ describe("CI workflow configuration", () => {
     expect(testYaml).toContain("run: node scripts/macos-result.mjs\n");
     expect(testYaml).toContain("actions: read");
     expect(macosYaml).toContain("runs-on: macos-latest");
+  });
+
+  it("runs the plugin in Obsidian on every desktop system, without holding up a release", () => {
+    expect(obsidianYaml).toContain("os: [ubuntu-latest, windows-latest, macos-latest]");
+    expect(obsidianYaml).toContain("npm run test:obsidian");
+    expect(releaseYaml).toContain("workflows: [Test]\n");
   });
 
   it("gives every Test run a macOS run of its own, found by the same title", () => {

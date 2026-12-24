@@ -1,0 +1,214 @@
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import ObsidianLauncher from "obsidian-launcher";
+import { KEY, REPOSITORY, type FakeGitHub } from "./github";
+import { OBSIDIAN_VERSION } from "./version";
+
+const PLUGIN = "forge-vault-sync";
+const repoRoot = join(import.meta.dirname, "../..");
+export const RESULTS = join(repoRoot, "test-results/obsidian");
+
+const launcher = new ObsidianLauncher({ cacheDir: join(repoRoot, ".obsidian-cache") });
+export async function download() {
+  return { app: await launcher.downloadApp(OBSIDIAN_VERSION), binary: await launcher.downloadInstaller(OBSIDIAN_VERSION) };
+}
+
+/** Runs code in Obsidian's main window over the Chrome DevTools Protocol. */
+async function attach(port: number) {
+  let url: string | undefined;
+  for (const end = Date.now() + 60000; !url; await sleep(100)) {
+    if (Date.now() > end) throw new Error("Obsidian opened no window");
+    const targets = await fetch(`http://127.0.0.1:${port}/json`).then(r => r.json()).catch(() => []) as
+      { type: string; url: string; webSocketDebuggerUrl: string }[];
+    url = targets.find(t => t.type === "page" && t.url.startsWith("app://obsidian.md"))?.webSocketDebuggerUrl;
+  }
+  const socket = new WebSocket(url);
+  await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+  let id = 0;
+  const waiting = new Map<number, { resolve(value: any): void; reject(error: Error): void }>();
+  socket.onmessage = event => {
+    const message = JSON.parse(String(event.data));
+    const call = waiting.get(message.id);
+    waiting.delete(message.id);
+    if (message.error) call?.reject(new Error(message.error.message));
+    else call?.resolve(message.result);
+  };
+  socket.onclose = () => {
+    for (const call of waiting.values()) call.reject(new Error("Obsidian closed"));
+    waiting.clear();
+  };
+  return (method: string, params: object = {}) => new Promise<any>((resolve, reject) => {
+    if (socket.readyState !== WebSocket.OPEN) return reject(new Error("Obsidian closed"));
+    waiting.set(++id, { resolve, reject });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+/** One device: a real Obsidian with its own profile and vault, whose GitHub is the fake one. */
+export class Device {
+  // The real path: macOS and Windows have aliases for their temporary folder.
+  readonly vault = mkdtempSync(join(realpathSync.native(tmpdir()), "forge-vault-"));
+  private profile?: string;
+  private process?: ChildProcess;
+  private exited?: Promise<unknown>;
+  private call?: Awaited<ReturnType<typeof attach>>;
+
+  constructor(readonly name: string, private github: FakeGitHub) {
+    const plugin = join(this.vault, ".obsidian/plugins", PLUGIN);
+    mkdirSync(plugin, { recursive: true });
+    for (const file of ["main.js", "manifest.json", "styles.css"]) copyFileSync(join(repoRoot, file), join(plugin, file));
+    writeFileSync(join(this.vault, ".obsidian/community-plugins.json"), JSON.stringify([PLUGIN]));
+  }
+
+  async start() {
+    const { app, binary } = await download();
+    this.profile ??= await launcher.setupConfigDir({
+      appVersion: OBSIDIAN_VERSION, installerVersion: OBSIDIAN_VERSION, appPath: app, vault: this.vault,
+    });
+    const github = "127.0.0.1:" + this.github.port;
+    const child = spawn(binary, [
+      "--user-data-dir=" + this.profile,
+      "--remote-debugging-port=0",
+      // Nothing but the fake GitHub is reachable.
+      `--host-resolver-rules=MAP api.github.com ${github},MAP uploads.github.com ${github},MAP * ~NOTFOUND`,
+      // Ignoring every certificate error would also turn off the HTTP cache, which has caused real bugs.
+      "--ignore-certificate-errors-spki-list=" + this.github.certificate,
+      // The windows cover each other, and must not slow down for it.
+      "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
+      "--disable-gpu",
+      // Never ask for, or write to, the real user's keychain.
+      ...process.platform === "darwin" ? ["--use-mock-keychain"] : [],
+      ...process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage", "--password-store=basic"] : [],
+    ], {
+      detached: process.platform !== "win32", // its own process group, for kill()
+      env: process.platform === "linux" ? { ...process.env, HOME: this.profile } : process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    this.process = child;
+    this.exited = new Promise(resolve => child.once("exit", resolve));
+    mkdirSync(RESULTS, { recursive: true });
+    const port = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Obsidian did not start")), 60000);
+      let seen = "";
+      const read = (data: Buffer) => {
+        appendFileSync(join(RESULTS, this.name + ".log"), data);
+        const found = (seen = (seen + data).slice(-10000)).match(/DevTools listening on ws:\/\/[^:]+:(\d+)/);
+        if (found) { clearTimeout(timer); resolve(Number(found[1])); }
+      };
+      child.stdout!.on("data", read);
+      child.stderr!.on("data", read);
+      child.once("error", reject);
+      child.once("exit", code => reject(new Error("Obsidian exited with " + code)));
+    });
+    this.call = await attach(port);
+    await this.until("the plugin to load",
+      `return window.app?.workspace?.layoutReady && !!app.plugins.plugins["${PLUGIN}"]`, 60000);
+  }
+
+  /** Stops every process at once, as a crash or power cut would. */
+  async kill() {
+    const child = this.process;
+    if (!child) return;
+    this.process = undefined;
+    try {
+      if (process.platform === "win32") execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+      else process.kill(-child.pid!, "SIGKILL");
+    } catch { /* already gone */ }
+    await this.exited;
+  }
+
+  /** Quits normally. */
+  async quit() {
+    await this.run(`setTimeout(() => require("electron").remote.app.quit(), 0)`);
+    if (await Promise.race([this.exited!.then(() => true), sleep(20000, false)]) !== true) throw new Error("Obsidian did not quit");
+    this.process = undefined;
+  }
+
+  async dispose() {
+    await this.kill();
+    // Windows can hold on to files for a moment after a process ends.
+    for (const dir of [this.vault, this.profile])
+      if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+
+  /** The body of an async function, run in the app. */
+  async run<T = unknown>(code: string): Promise<T> {
+    const { result, exceptionDetails } = await this.call!("Runtime.evaluate",
+      { expression: `(async () => { ${code} })()`, awaitPromise: true, returnByValue: true });
+    if (exceptionDetails) throw new Error(`${this.name}: ${exceptionDetails.exception?.description ?? exceptionDetails.text}`);
+    return result.value;
+  }
+
+  async until(what: string, code: string, ms = 30000) {
+    let seen = "";
+    for (const end = Date.now() + ms;; await sleep(100)) {
+      // The page can still be loading, with nothing in it yet.
+      if (await this.run(code).catch(() => false)) return;
+      seen = await this.messages().catch(() => "") || seen; // notices disappear by themselves
+      if (Date.now() > end) throw new Error(`${this.name} waited too long for ${what}. Last message: ${seen || "none"}`);
+    }
+  }
+
+  /** Open notices and dialogs, in the main window and that of the settings. */
+  private messages() {
+    return this.run<string>(`
+      const windows = new Set([document, app.setting?.activeTab?.containerEl.ownerDocument ?? document]);
+      return [...windows].flatMap(d => [...d.querySelectorAll(".notice, .modal:not(.mod-settings)")]).map(e => e.innerText).join("\\n")`);
+  }
+
+  /** Connects through the plugin's settings. They open in a window of their own since Obsidian 1.16. */
+  async connect() {
+    const find = `const root = app.setting.activeTab.containerEl;
+      const item = name => [...root.querySelectorAll(".setting-item")]
+        .find(e => e.querySelector(".setting-item-name")?.textContent === name);`;
+    await this.run(`app.setting.open(); app.setting.openTabById("${PLUGIN}")`);
+    await this.until("the settings", find + `return !!item("Verify access")`);
+    await this.run(find + `
+      const type = (name, value) => {
+        const input = item(name).querySelector("input");
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      type("Private repository", "${REPOSITORY}");
+      type("Separate sync key", "${KEY}");
+      item("Verify access").querySelector("button").click();`);
+    await this.until("the connection", find + `return root.innerText.includes("Connected to ${REPOSITORY}")`);
+    await this.run(`app.setting.close()`);
+  }
+
+  async startSync() {
+    await this.run(`document.querySelectorAll(".notice").forEach(e => e.remove());
+      app.commands.executeCommandById("${PLUGIN}:sync-now")`);
+  }
+
+  /** Runs Sync now to its end. Returns what it tells the owner. */
+  async sync() {
+    await this.startSync();
+    await this.until("the sync to finish", `return !app.plugins.plugins["${PLUGIN}"].scheduler.snapshot().manualPending`, 60000);
+    return (await this.messages()).replace("Checking vault and GitHub…", "").trim();
+  }
+
+  read(path: string) {
+    const file = join(this.vault, path);
+    return existsSync(file) ? readFileSync(file, "utf8") : null;
+  }
+
+  /** Every visible file. */
+  files() {
+    return readdirSync(this.vault, { recursive: true, withFileTypes: true })
+      .filter(e => e.isFile())
+      .map(e => join(e.parentPath, e.name).slice(this.vault.length + 1).split(sep).join("/"))
+      .filter(path => !path.split("/").some(part => part.startsWith(".")))
+      .sort();
+  }
+
+  async screenshot(file: string) {
+    if (!this.process) return;
+    // A window that can't be drawn must not hide the real failure.
+    const shot = await Promise.race([this.call!("Page.captureScreenshot"), sleep(5000)]).catch(() => undefined);
+    if (shot) writeFileSync(join(RESULTS, file + ".png"), Buffer.from(shot.data, "base64"));
+  }
+}

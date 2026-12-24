@@ -10,6 +10,7 @@
     "build": "tsc --noEmit && node esbuild.config.mjs production",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "test": "npm run typecheck && vitest run",
+    "test:obsidian": "npm run build && vitest run --config vitest.obsidian.config.ts",
     "test:watch": "vitest",
     "version": "node version-bump.mjs && git add manifest.json versions.json"
   },
@@ -19,6 +20,8 @@
     "esbuild": "^0.28.2",
     "fake-indexeddb": "^6.2.9",
     "obsidian": "^1.14.4",
+    "obsidian-launcher": "^3.5.0",
+    "selfsigned": "^5.5.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.1"
   },

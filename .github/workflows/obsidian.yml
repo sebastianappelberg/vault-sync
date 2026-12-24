@@ -1,0 +1,51 @@
+# Runs the plugin in real, downloaded Obsidian apps against a fake GitHub, on every desktop system.
+# A workflow of its own, so it can't hold up a release while it proves itself: Release only follows
+# Test. A macOS job can stay queued here for as long as GitHub needs.
+name: Test in Obsidian
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-obsidian-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Obsidian on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - uses: actions/cache@v4
+        with:
+          path: .obsidian-cache
+          key: obsidian-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('test/obsidian/version.ts') }}
+
+      # Linux runners have no screen.
+      - run: ${{ runner.os == 'Linux' && 'xvfb-run --auto-servernum ' || '' }}npm run test:obsidian
+
+      # Screenshots, requests and Obsidian's own output. The vaults hold only made-up notes.
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: obsidian-${{ runner.os }}
+          path: test-results/obsidian
+          if-no-files-found: ignore

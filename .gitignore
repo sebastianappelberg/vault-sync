@@ -4,3 +4,5 @@ main.js
 data.json
 .DS_Store
 coverage/
+.obsidian-cache/
+test-results/
