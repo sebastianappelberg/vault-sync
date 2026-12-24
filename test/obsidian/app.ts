@@ -88,6 +88,7 @@ export class Device {
       stdio: ["ignore", "pipe", "pipe"],
     });
     this.process = child;
+    this.call = undefined;
     this.exited = new Promise(resolve => child.once("exit", resolve));
     mkdirSync(RESULTS, { recursive: true });
     const port = await new Promise<number>((resolve, reject) => {
@@ -191,6 +192,11 @@ export class Device {
     return (await this.messages()).replace("Checking vault and GitHub…", "").trim();
   }
 
+  /** Waits until Obsidian itself knows a note that a sync wrote to disk. */
+  knows(path: string) {
+    return this.until("Obsidian to list " + path, `return !!app.vault.getFileByPath(${JSON.stringify(path)})`);
+  }
+
   read(path: string) {
     const file = join(this.vault, path);
     return existsSync(file) ? readFileSync(file, "utf8") : null;
@@ -206,9 +212,9 @@ export class Device {
   }
 
   async screenshot(file: string) {
-    if (!this.process) return;
+    if (!this.process || !this.call) return; // stopped, or failed before its window could be reached
     // A window that can't be drawn must not hide the real failure.
-    const shot = await Promise.race([this.call!("Page.captureScreenshot"), sleep(5000)]).catch(() => undefined);
+    const shot = await Promise.race([this.call("Page.captureScreenshot"), sleep(5000)]).catch(() => undefined);
     if (shot) writeFileSync(join(RESULTS, file + ".png"), Buffer.from(shot.data, "base64"));
   }
 }

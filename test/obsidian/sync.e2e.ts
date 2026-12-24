@@ -29,14 +29,19 @@ beforeEach(async () => {
 });
 
 afterEach(async ({ task }) => {
-  if (task.result?.state === "fail") {
-    mkdirSync(RESULTS, { recursive: true });
-    const name = task.name.replace(/\W+/g, "-");
-    writeFileSync(join(RESULTS, name + ".txt"), [...github.requests, ...github.errors].join("\n"));
-    for (const d of devices) await d.screenshot(name + "-" + d.name);
+  try {
+    if (task.result?.state === "fail") {
+      mkdirSync(RESULTS, { recursive: true });
+      const name = task.name.replace(/\W+/g, "-");
+      writeFileSync(join(RESULTS, name + ".txt"), [...github.requests, ...github.errors].join("\n"));
+      for (const d of devices) await d.screenshot(name + "-" + d.name);
+    }
+  } finally {
+    // One device that can't be cleaned up must not leave the others running.
+    const results = await Promise.allSettled(devices.map(d => d.dispose()));
+    await github.close();
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
-  for (const d of devices) await d.dispose();
-  await github.close();
 });
 
 it("two devices connect in settings and sync notes both ways", async () => {
@@ -61,6 +66,8 @@ it("two devices connect in settings and sync notes both ways", async () => {
 
   await b.run(`await app.vault.create("From B.md", "two\\n")`);
   if (pullsEverything) {
+    await b.knows("Trips/2026/Nested.md");
+    await b.knows("From GitHub.md");
     await b.run(`await app.vault.modify(app.vault.getFileByPath("Trips/2026/Nested.md"), "edited on B\\n");
       await app.vault.delete(app.vault.getFileByPath("From GitHub.md"))`);
   }
@@ -77,6 +84,8 @@ it("two devices connect in settings and sync notes both ways", async () => {
 });
 
 it("a sync interrupted by a crash recovers after a restart", async () => {
+  // Counts refused attempts too.
+  const pushAttempts = () => github.requests.filter(r => r.startsWith("PATCH ")).length;
   const a = await device("A");
   await a.connect();
   expect(await a.sync()).toBe(SYNCED);
@@ -93,8 +102,9 @@ it("a sync interrupted by a crash recovers after a restart", async () => {
   expect(github.repo.read("Uploaded.md")).toBe("from A\n");
   await a.start();
   expect(await a.sync()).toBe(SYNCED);
-  expect(github.repo.pushes).toBe(1);
+  expect(pushAttempts()).toBe(1);
   expect(a.files()).toEqual(["README.md", "Uploaded.md"]);
+  expect(a.read("Uploaded.md")).toBe("from A\n");
 
   // Download: between two notes. The engine saves its intent for a note, then checks main
   // once more before it writes. So the first check after a note has landed is the next one's.
@@ -110,9 +120,11 @@ it("a sync interrupted by a crash recovers after a restart", async () => {
   expect(await a.sync()).toBe(SYNCED);
   for (const name of names) expect(a.read(name)).toBe(name + "\n");
 
-  // Nothing was lost, copied or sent twice.
+  // Nothing was lost, changed, copied or sent twice.
   expect(a.files()).toEqual(["One.md", "README.md", "Three.md", "Two.md", "Uploaded.md"]);
   expect(github.paths()).toEqual(a.files());
-  expect(github.repo.pushes).toBe(1);
+  for (const path of a.files()) expect(a.read(path)).toBe(github.repo.read(path));
+  expect(github.repo.read("Uploaded.md")).toBe("from A\n");
+  expect(pushAttempts()).toBe(1);
   expect(github.errors).toEqual([]);
 });
