@@ -9,8 +9,9 @@ import { SyncError } from "./error";
 import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
 import { same } from "../engine/content";
-import { historyMessage, onlyHeld, syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
+import { historyMessage, names, onlyHeld, syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
 import { conflictSetting } from "./conflicts";
+import { Editors } from "./editors";
 import { Notes } from "./vault";
 
 function versionView(modal: Modal, urls: string[], label: string, filename: string, bytes: Uint8Array) {
@@ -194,7 +195,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
         if (!plugin.autoEnabled()) { outcome = "cancelled"; return; }
       } else new Notice("Checking vault and GitHub…");
       if (!Platform.isDesktopApp && !Platform.isAndroidApp) throw new SyncError("Desktop and Android only.");
-      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null, manualPulls ? "manual" : undefined);
+      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null, manualPulls ? "manual" : undefined, new Editors(plugin.app));
 
       let notice: Notice | undefined;
       try {
@@ -229,6 +230,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
             : "Notes synced.";
           if (result.status === "retry") status = result.retryReason === "history"
             ? historyMessage + " Retry Sync now shortly. If this continues, check the history of main."
+            : result.open ? `The change from GitHub waits for ${names(result.open)}, which is open and still being edited or saved, or in a view that can't show it. Pause typing, click outside a canvas card or close the file. Everything else synced.`
             : "Sync incomplete. Check for changes or branch protection and retry.";
           reason = result.status === "retry" && !result.review ? status : undefined;
         }, (repo, changes) => automatic ? Promise.resolve(false) : confirmChanges(plugin, repo, changes), automatic ? undefined : {
@@ -254,7 +256,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
   // Assigned in callbacks, which the compiler does not follow.
   const schedule = outcome as Result;
   const report: RunResult = notes ? { notes, schedule }
-    : schedule === "retry" && reason ? { schedule, reason }
+    : (schedule === "retry" || schedule === "open") && reason ? { schedule, reason }
     : paths.length && !review ? { schedule, paths, partial } : schedule;
   if (automatic) return report;
   for (const path of paths) lines.add("Waiting for review: " + path);

@@ -12,14 +12,18 @@ import { deleteWindows, publishWindows, removeEmptyFolderWindows, replaceWindows
 import { sha256Hex } from "./hash";
 import { isSafePath } from "./pathSafety";
 import { SyncError } from "./error";
+import type { Editors } from "./editors";
 
 export { linkHelpers, linkUnnamed } from "./linux";
 export { RMDIR_MAC_SCRIPT } from "./mac";
 
-declare function require(module: "fs"): { constants: { O_RDONLY: number; O_WRONLY: number; O_NONBLOCK?: number } };
+declare function require(module: "fs"): {
+  constants: { O_RDONLY: number; O_WRONLY: number; O_RDWR: number; O_NONBLOCK?: number };
+  lstatSync(path: string): { isFile(): boolean; nlink: number; size: number; mtimeMs: number };
+};
 declare function require(module: "process"): { platform: string };
 
-type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "configDir" | "on" | "offref">;
+type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "getFileByPath" | "configDir" | "on" | "offref">;
 interface Identity { dev: bigint; ino: bigint; isFile(): boolean; isFIFO(): boolean; isSymbolicLink(): boolean; nlink: bigint }
 interface Disk {
   open(path: string, flags: string | number, mode?: number): Promise<{
@@ -55,7 +59,8 @@ export class Notes implements Vault {
   readonly buffered = true;
   readonly visibleOnly = true;
   constructor(private host: Files, private disk: Disk | null,
-    private platform = disk ? require("process").platform : "android") {
+    private platform = disk ? require("process").platform : "android",
+    private editors?: Editors) {
     this.root = (host.adapter as Files["adapter"] & { getFullPath(p: string): string }).getFullPath("");
     if (!this.root) throw incomplete();
     if (host.configDir !== ".obsidian") throw new SyncError("Use the default .obsidian configuration folder.");
@@ -70,23 +75,33 @@ export class Notes implements Vault {
   // Check an already-open handle before consuming any bytes. Check the
   // ancestors last, from leaf to root, so a link moved in before open is
   // visible. Later path swaps cannot redirect the handle.
-  private async read(path: string) {
+  private async read(path: string, flags = this.noFollow) {
     if (!this.disk) return new Uint8Array(await this.host.adapter.readBinary(path));
-    return this.withFile(path, async file => new Uint8Array(await file.readFile()));
+    return this.withFile(path, async file => new Uint8Array(await file.readFile()), flags);
   }
 
-  private async withFile<T>(path: string, use: (file: Awaited<ReturnType<Disk["open"]>>) => Promise<T>) {
-    if (!this.disk) throw incomplete();
+  // Refuses a link anywhere in the path. Without it, a vault opened through a link can
+  // still be scanned and pushed. Changes there are refused with a message of their own.
+  private get noFollow() { return this.platform === "darwin" ? noFollowAny : 0; }
+
+  // The check can be repeated, to see that the path still names this file.
+  private async withFile<T>(path: string, use: (file: Awaited<ReturnType<Disk["open"]>>, check: () => Promise<void>) => Promise<T>,
+    flags = 0) {
+    const disk = this.disk;
+    if (!disk) throw incomplete();
     // Don't wait for a writer if a FIFO took the name. Windows has no such flag.
     const { O_RDONLY, O_NONBLOCK = 0 } = require("fs").constants;
-    const file = await this.disk.open(this.absolute(path), O_RDONLY | O_NONBLOCK);
-    try {
+    const file = await disk.open(this.absolute(path), O_RDONLY | O_NONBLOCK | flags);
+    const check = async () => {
       const actual = await file.stat({ bigint: true });
-      const named = await this.disk.lstat(this.absolute(path), { bigint: true });
+      const named = await disk.lstat(this.absolute(path), { bigint: true });
       if (!actual.isFile() || actual.nlink !== 1n || !named.isFile() || named.isSymbolicLink() ||
           !actual.ino || actual.ino !== named.ino || actual.dev !== named.dev) throw incomplete();
       await this.checkParents(path);
-      return await use(file);
+    };
+    try {
+      await check();
+      return await use(file, check);
     } finally { await file.close(); }
   }
 
@@ -140,6 +155,8 @@ export class Notes implements Vault {
 
   async quarantine({ path, expected, bytes }: LocalAction) {
     if (expected && !bytes && this.canAndroidDelete(path)) return prepareAndroid(this.android);
+    // Nothing moves when an open note changes in its editor.
+    if (bytes && this.editors?.isOpen(path)) return undefined;
     return expected && this.canMacReplace(path) ? prepareMac(this.root) : undefined;
   }
 
@@ -164,9 +181,10 @@ export class Notes implements Vault {
   // Obsidian runs its file operations one at a time, and process is the public
   // way to join that queue. Its callback is synchronous, so a commit inside it
   // starts after any save already writing and finishes before the next begins.
+  // It gets the file as it is then.
   // Throwing from the callback makes process skip its own write.
   // Its read waits forever if a FIFO took the name, so watch until it returns.
-  private async exclusively(path: string, commit: () => void) {
+  private async exclusively(path: string, commit: (text: string) => void) {
     const done = new Error("Committed"), refused = new Error("Refused");
     let timer: ReturnType<typeof setTimeout> | undefined;
     let ran = false, fifo = false, over = false;
@@ -182,11 +200,11 @@ export class Notes implements Vault {
       next();
     });
     try {
-      await Promise.race([watch, this.host.adapter.process(path, () => {
+      await Promise.race([watch, this.host.adapter.process(path, text => {
         stop();
         if (fifo) throw refused;
         ran = true;
-        commit();
+        commit(text);
         throw done;
       })]);
     } catch (error) {
@@ -389,7 +407,7 @@ export class Notes implements Vault {
       const stat = await this.host.adapter.stat(path);
       if (!stat || stat.type !== "file" || stat.size !== size || size > 20 * 1024 * 1024) throw incomplete();
     }
-    const bytes = await this.read(path);
+    const bytes = await this.read(path, 0);
     if (bytes.length !== size) throw incomplete();
     return bytes;
   }
@@ -515,7 +533,7 @@ export class Notes implements Vault {
             large.push({ path, size, kind });
             continue;
           }
-          const bytes = await this.read(path);
+          const bytes = await this.read(path, 0);
           if (bytes.length !== size) throw incomplete();
           entries.push({ path, kind, bytes });
         }
@@ -535,7 +553,7 @@ export class Notes implements Vault {
       }
       const offered = placements.filter(([p, sha]) => p === path && sha);
       if (candidate || offered.length) {
-        const bytes = await this.read(path);
+        const bytes = await this.read(path, 0);
         if (bytes.length !== size) throw incomplete();
         const sha = candidate ? null : await blobSha(bytes);
         if (candidate || offered.some(([, hash]) => hash === sha)) {
@@ -599,14 +617,100 @@ export class Notes implements Vault {
     }
   }
 
+  // Nothing is written or saved here. Obsidian saves what was typed and brings its tabs in line itself.
+  async atRest({ path, expected, bytes, copy }: LocalAction) {
+    if (!expected || !bytes || !this.canAutoReplace(path) || !this.editors?.isOpen(path)) return undefined;
+    const before = text(expected), next = text(bytes);
+    // Each attempt at a conflict leaves a copy. So make one only if it can work.
+    if (before === null || next === null || copy && !this.editors.canShow(path, next)) return false;
+    try { return await this.withOpenNote(path, () => this.whileAtRest(path, before)); }
+    catch (error) {
+      if (error instanceof SyncError) throw error;
+      return false; // a link, or locked or read-only for now
+    }
+  }
+
+  // Obsidian reads the note by its name, so see first that it is one, with no link in its path. It
+  // must be writable, for the flush after an update.
+  private withOpenNote<T>(path: string, use: Parameters<typeof this.withFile<T>>[1]) {
+    return this.withFile(path, use, require("fs").constants.O_RDWR | this.noFollow);
+  }
+
+  // Whether an open note is at rest: the disk and every editor hold this text, Obsidian knows the
+  // file as it is on disk, and it last changed a while ago. Obsidian saves typing after two seconds,
+  // so then nothing was typed since either. Acts in the same synchronous step, in Obsidian's queue.
+  private async whileAtRest(path: string, before: string, act = () => {}) {
+    const known = () => this.host.getFileByPath(path)?.stat ?? { mtime: NaN, size: NaN };
+    // Known since before our turn: any reload begun earlier has read the file ahead of us, so
+    // none can put the old text back into the editor.
+    const { mtime, size } = known();
+    let rest = false;
+    await this.exclusively(path, now => {
+      const item = require("fs").lstatSync(this.absolute(path)), stat = known(), age = Date.now() - mtime;
+      rest = now === before && item.isFile() && item.nlink === 1 && item.size === size && stat.size === size &&
+        Math.round(item.mtimeMs) === mtime && stat.mtime === mtime && !(age >= 0 && age < 1000) && this.editors!.agree(path, before);
+      if (rest) act();
+    });
+    return rest;
+  }
+
+  // Change an open note in its editor and let Obsidian save it. The checks of the
+  // file and the editors and the change are one synchronous step.
+  private async updateOpen(path: string, expected: Uint8Array, next: Uint8Array) {
+    const before = text(expected), after = text(next);
+    if (before === null || after === null) return false;
+    let edit: ReturnType<Editors["update"]> = null;
+    let found: string | undefined;
+    const look = () => this.exclusively(path, now => { found = now; });
+    try {
+      // Open the file before the change, and see after it that it is still the note.
+      return await this.withOpenNote(path, async (file, check) => {
+        if (!await this.unchanged(path, expected)) return false;
+        let looked: Promise<boolean> | undefined;
+        await this.whileAtRest(path, before, () => {
+          edit = this.editors!.update(path, before, after);
+          // Joins the queue in this same step, right behind the editor's save and before any later one.
+          if (edit) looked = look();
+        });
+        if (!edit) return false;
+        await looked;
+        const { text: shown, saved } = edit;
+        // A failed save can have left anything. Look again once none is under way.
+        if (found !== shown) { await saved; await look(); }
+        // Obsidian refused to save, so nothing was made. The text stays in the editor.
+        if (found === before && found !== shown) return false;
+        await file.sync();
+        await check();
+        if (found !== shown)
+          throw new SyncError(`${path} changed as Obsidian saved its update from GitHub. Sync will check it again.`);
+        return true;
+      });
+    } catch (error) {
+      if (edit || error instanceof SyncError) throw error;
+      return false; // nothing was made
+    }
+  }
+
   async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome> {
     if (!safe(path) || !note(path, this)) throw incomplete();
+    if (expected && next && this.canAutoReplace(path) && this.editors?.isOpen(path))
+      return !quarantine && this.updateOpen(path, expected, next);
+    // The native change needs a note that stays closed until it is made.
+    const opened = () => !!next && !!this.editors?.isOpen(path);
     if (expected && this.canMacReplace(path)) {
-      // Only a journaled location may receive the displaced note.
+      // Only a journaled location may receive the displaced note. Without one,
+      // the note was open a moment ago.
+      if (!quarantine && next && this.editors) return false;
       if (!quarantine) throw incomplete();
       if (!await this.unchanged(path, expected)) return false;
-      const result = await this.macReplacer!(this.root, quarantine, path, expected, next,
-        commit => this.exclusively(path, commit));
+      const result = await this.macReplacer!(this.root, quarantine, path, expected, next, async commit => {
+        let refused = false;
+        const ran = await this.exclusively(path, () => {
+          if (opened()) refused = true;
+          else commit();
+        });
+        return ran && !refused;
+      });
       if (result.landed) {
         if (!next) await this.verifyDesktopDeletion(path);
         else if (!same(await this.read(path), next)) throw incomplete();
@@ -629,9 +733,17 @@ export class Notes implements Vault {
     }
     this.desktopGuard(path, expected, next);
     if (expected && this.canWindowsReplace(path)) {
-      const replaced = await replaceWindows(this.root, path, expected.length, sha256Hex(expected),
-        next.length, sha256Hex(next), append => append(next.slice().buffer));
-      if (!replaced) return false;
+      let refused = false;
+      try {
+        const replaced = await replaceWindows(this.root, path, expected.length, sha256Hex(expected),
+          next.length, sha256Hex(next), append => append(next.slice().buffer), async () => {
+            if (refused = opened()) throw incomplete();
+          });
+        if (!replaced) return false;
+      } catch (error) {
+        if (refused) return false;
+        throw error;
+      }
       if (!same(await this.read(path), next)) throw incomplete();
       return true;
     }

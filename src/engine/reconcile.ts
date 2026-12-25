@@ -420,8 +420,9 @@ async function verified(git: Git, remote: Tree, local: LocalEntry[], state: Stat
   return { blobs, hashes };
 }
 
-/** Check the complete observation, including the absence of paths about to be deleted on Git. */
-function current(before: LocalEntry[], actions: LocalAction[], actual: LocalEntry[]): boolean {
+/** Check the complete observation, including the absence of paths about to be deleted on Git.
+ * The text of a loose file may differ. */
+function current(before: LocalEntry[], actions: LocalAction[], actual: LocalEntry[], loose?: Set<string>): boolean {
   const expected = new Map(before.map(e => [e.path, e]));
   for (const { path, bytes } of actions) {
     if (!bytes) expected.delete(path);
@@ -433,7 +434,7 @@ function current(before: LocalEntry[], actions: LocalAction[], actual: LocalEntr
   if (actual.length !== expected.size) return false;
   return actual.every(e => {
     const old = expected.get(e.path);
-    return old?.kind === e.kind && (e.kind !== "file" || old.kind === "file" && same(old.bytes, e.bytes));
+    return old?.kind === e.kind && (e.kind !== "file" || loose?.has(e.path) || old.kind === "file" && same(old.bytes, e.bytes));
   });
 }
 
@@ -456,12 +457,16 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     },
   };
   const ports = { vault, git, store };
+  // Open files that are not at rest. Like files under review, they wait alone.
+  const open = new Set<string>();
   const finish = async (approvals: Approval[] = []): Promise<Outcome> => {
     if (state.noteHead !== durableHead) {
       const skipped = new Set(outcome.skipped);
       if (approvals.length || state.tracked.some(t => !skipped.has(t.path))) await store.save(state);
     }
-    return { ...outcome, status: approvals.length ? "approval" : "synced", approvals };
+    if (!open.size) return { ...outcome, status: approvals.length ? "approval" : "synced", approvals };
+    const waiting = { ...outcome, approvals, open: [...open] };
+    return approvals.length ? { ...waiting, status: "approval", partial: true } : { ...waiting, status: "retry", retryReason: "open" };
   };
   if (state.effects?.some(e => e.missingOnly)) state = { ...state, effects: state.effects.filter(e => !e.missingOnly) };
   const tracked = state.tracked.filter(t => note(t.path, rules));
@@ -493,8 +498,17 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       state = await deliver(ports, rules, outcome, state);
     }
     const { blobs, hashes } = await verified(git, remote, local, state, rules);
-    const work = await plan({ ...rules, local, remote, blobs, localHashes: hashes, tracked: state.tracked,
-      review: new Set(waiting.flatMap(a => a.paths)) });
+    const replan = () => plan({ ...rules, local, remote, blobs, localHashes: hashes, tracked: state.tracked,
+      review: new Set([...waiting.flatMap(a => a.paths), ...open]) });
+    let work = await replan();
+    const resting = new Set<string>();
+    if (!work.approvals.length) {
+      for (const action of work.local) {
+        const rest = await vault.atRest?.(action);
+        if (rest !== undefined) (rest ? resting : open).add(action.path);
+      }
+      if (work.local.some(a => open.has(a.path))) work = await replan();
+    }
     outcome.skipped = work.skipped;
     const manual = !work.approvals.length && vault.manualPull
       ? work.local.filter(action => vault.manualPull!(action)) : [];
@@ -588,7 +602,13 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
         ? await vault.replace(path, expected, bytes, pending.quarantine)
         : await vault.removeEmptyFolder(path);
       if (!didLand(result)) {
+        // The copy made for it stays, so the owner must hear of it.
+        if (resting.has(path)) {
+          if (copy) state = enqueue(state, { path, copy });
+          open.add(path);
+        }
         await store.save(state);
+        state = await deliver(ports, rules, outcome, state);
         continue passes;
       }
       // Consume the whole result in one save, even if the copy is in doubt. It
@@ -617,10 +637,18 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
     }
     if (!work.remote.length) {
       if (work.local.length || (await git.tree()).head !== remote.head ||
-          !current(local, [], await scan())) continue;
+          !current(local, [], await scan(), open)) continue;
       return finish(waiting);
     }
-    const fresh = async () => current(local, work.local, await scan()) && (await git.tree()).head === remote.head;
+    // A waiting note may be saved at any moment, which must not hold up others. But it may now hold
+    // all the text of a note about to be deleted, and a move waits until both can be published.
+    const deleted = new Set(work.remote.filter(c => !c.bytes).map(c => c.path));
+    const gone = new Set(remote.entries.flatMap(e => e.kind === "file" && deleted.has(e.path) ? [e.sha] : []));
+    const fresh = async () => {
+      const now = await scan();
+      for (const e of now) if (open.has(e.path) && e.kind === "file" && gone.has(await blobSha(e.bytes))) return false;
+      return current(local, work.local, now, open) && (await git.tree()).head === remote.head;
+    };
     if (!await fresh()) continue;
     const existing = new Set(remote.entries.filter(e => e.kind === "file").map(e => e.path));
     const removed = work.remote.filter(c => !c.bytes).length;

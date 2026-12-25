@@ -2,6 +2,7 @@ import { createHash, X509Certificate } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { generate } from "selfsigned";
 import { server, type Entry } from "../manualHarness";
 import { respond } from "../fakeHttp";
@@ -54,6 +55,7 @@ export async function startGitHub() {
     req.on("data", chunk => chunks.push(chunk));
     req.on("end", async () => {
       requests.push(req.method + " " + req.url);
+      await sleep(fake.delay);
       const held = hold && hold.method === req.method && hold.path.test(req.url!) && hold.when() ? hold : undefined;
       if (held) {
         hold = undefined;
@@ -71,8 +73,10 @@ export async function startGitHub() {
   });
   await new Promise<void>(resolve => https.listen(0, "127.0.0.1", resolve));
 
-  return {
+  const fake = {
     repo, requests, errors,
+    /** How long every answer takes, in milliseconds. */
+    delay: 0,
     /** The one certificate Obsidian has to accept, as Chromium names it. */
     certificate: createHash("sha256").update(new X509Certificate(pem.cert).publicKey.export({ type: "spki", format: "der" })).digest("base64"),
     port: (https.address() as AddressInfo).port,
@@ -85,6 +89,7 @@ export async function startGitHub() {
       new Promise<void>(reached => { hold = { method, path, answered, when, reached }; }),
     close: () => new Promise<void>(resolve => { https.close(() => resolve()); https.closeAllConnections(); }),
   };
+  return fake;
 }
 
 export type FakeGitHub = Awaited<ReturnType<typeof startGitHub>>;

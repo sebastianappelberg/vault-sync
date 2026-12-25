@@ -31,8 +31,12 @@ export interface Vault {
   scan(tracked?: Tracked[], placements?: State["notePlacements"]): Promise<LocalEntry[]>;
   /** Return true only if the exact stored path currently holds a regular file with those exact bytes. */
   holds?(path: string, expected: Uint8Array): Promise<boolean>;
+  /** Whether a file about to change that is open in an editor may change now: nobody is typing,
+   * and every editor holds just what is on disk. Undefined if no editor has it open. */
+  atRest?(action: LocalAction): Promise<boolean | undefined>;
   /** Atomic, durable, exact spelling including parents. Create missing parents.
-   * False means stale (including wrong spelling or occupied slot), no change. */
+   * False means stale (including wrong spelling or occupied slot), no change. An open
+   * note may show the change even so, if it could not be saved. */
   replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome>;
   /** Durably create a fresh place for whatever this replace may displace. The
    * intent names it next, so a place that is gone later was cleared, not unused.
@@ -157,7 +161,9 @@ export interface PullReview {
   actions: (LocalAction & { incoming?: Uint8Array })[];
 }
 export interface Outcome {
-  retryReason?: "history";
+  retryReason?: "history" | "open";
+  /** Open files that wait until they are at rest. Everything else is settled unless partial. */
+  open?: string[];
   review?: PullReview;
   status: "synced" | "approval" | "retry";
   conflicts: Conflict[];

@@ -174,6 +174,11 @@ export class Device {
     return result.value;
   }
 
+  /** Types at the cursor of whatever has the focus, as real input from the keyboard. */
+  async type(text: string) {
+    await this.call!("Input.insertText", { text });
+  }
+
   /** Runs code until it returns something truthy. Returns that. */
   async until<T = unknown>(what: string, code: string, ms = 30000): Promise<T> {
     let seen = "";

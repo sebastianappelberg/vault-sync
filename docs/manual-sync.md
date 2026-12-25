@@ -32,7 +32,7 @@ Use [BRAT](../README.md#install-with-brat) only after the 0.3.15 release is publ
 
 For independent revocation, create a separate key on each device. If GitHub reports an expiry date, the plugin warns when 14 days or fewer remain. Use **Renew sync key** and **Verify and connect** for the same repository to preserve sync history. Replace a shared key on every device using it before revoking the old one.
 
-Automatic note sync starts off for new connections. Enabling it starts a run. Startup, foreground return, reconnect and edits settling for about two seconds trigger sync. Active polling is about every 20 seconds. Retries back off from five seconds to five minutes. **Show sync status** in settings or the command palette shows session history. A successful full note pass updates the success time. Unchanged polls and skipped paths do not. The last retry reason stays after recovery, marked as resolved.
+Automatic note sync starts off for new connections. Enabling it starts a run. Startup, foreground return, reconnect and edits settling for about two seconds trigger sync. Active polling is about every 20 seconds. Retries back off from five seconds to five minutes. A file that waits because it is open is looked at after each edit, and at least every 20 seconds. **Show sync status** in settings or the command palette shows session history. A successful full note pass updates the success time. Unchanged polls and skipped paths do not. The last retry reason stays after recovery, marked as resolved.
 
 Bulk reviews and manual pulls pause automatic runs. A missing file, an uncertain edit or an older download holds back only itself: the status names it, other notes keep syncing, and **Sync now** asks about it. **Paths skipped** also allows other notes to continue. Use **Sync now** for details, approvals and library transfers. Conflict and recovery notices can still appear. Turning off scheduling lets the current run finish.
 
@@ -106,6 +106,10 @@ An empty root note is complete the instant exclusive creation succeeds. The plug
 ### macOS updates and deletions
 
 An update swaps the note with a verified copy, and a deletion moves it out. Either way the previous note lands in a fresh folder inside the [private folder](#macos-private-folder), which is created and flushed before the journal names it and before anything moves. The previous note stays there whole until the journal has saved the result. Only then does the plugin empty it. If another app edited the note just before the move, even by emptying it, the edit returns as a reported conflict copy, also after an interrupted sync. Anything that is not a regular note, such as a folder moved into its place, is put straight back.
+
+A note that is open in Obsidian is updated in its editor instead, on Windows too, once you pause typing and Obsidian has saved your text. Obsidian then saves the update. Nothing is moved then, so another app's edit in the instant before that save is overwritten.
+
+Until then only that file waits, also if Obsidian can't save it or the file is open where the update can't be shown. **Show sync status** then names it. Pause typing, click outside a canvas card or close the file.
 
 Obsidian's own saves wait while a note changes, so Obsidian can pause briefly for each updated or deleted note. Avoid editing the same file in another app during a sync.
 

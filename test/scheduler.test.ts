@@ -434,3 +434,19 @@ test("subscribe handles listener errors, re-entrant unsubscribe, and re-entrant 
   expect(manualTask).toHaveBeenCalledOnce();
   offManual();
 });
+
+test("an open note that waits is looked at after the next edit, or as often as GitHub, and says why", async () => {
+  const { scheduler, run } = fixture();
+  run.mockResolvedValue({ schedule: "open", reason: "Waits for a.md" });
+  scheduler.enable(true);
+  await tick(0);
+  await tick(20000 * 3);
+  expect(run).toHaveBeenCalledTimes(4);
+  expect(run).toHaveBeenLastCalledWith(false); // a poll would see only GitHub
+  expect(scheduler.snapshot()).toMatchObject({ state: "Changes pending", attention: "", lastRetry: { reason: "Waits for a.md" } });
+  run.mockResolvedValue("done");
+  scheduler.edit();
+  await tick(2000);
+  expect(run).toHaveBeenCalledTimes(5);
+  expect(scheduler.snapshot()).toMatchObject({ state: "Idle", lastRetry: { resolved: true } });
+});

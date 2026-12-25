@@ -3,7 +3,7 @@ import type { Outcome } from "../engine";
 export const historyMessage = "Could not verify that main includes the last recorded commit. GitHub may have returned an older or divergent history.";
 const skippedMessage = "Paths skipped · Sync now for details";
 const pauses = {
-  done: "", cancelled: "", unchanged: "", retry: "", history: "", skipped: "",
+  done: "", cancelled: "", unchanged: "", retry: "", history: "", open: "", skipped: "",
   approval: "Review bulk changes · Sync now",
   rollback: "Check local changes · Sync now",
   missing: "Check missing files · Sync now",
@@ -28,7 +28,7 @@ export function onlyHeld(result: Outcome) {
   return result.status === "approval" && held.has(syncResult(result));
 }
 
-function names(paths: string[] = []) {
+export function names(paths: string[] = []) {
   const shown = paths.slice(0, 3).join(", ");
   return paths.length > 3 ? `${shown} and ${paths.length - 3} more` : shown;
 }
@@ -222,7 +222,7 @@ export class Scheduler {
         typeof run === "string" ? "" : names(run.paths),
         typeof run !== "string" && run.partial ? "Other changes blocked" : "", result === "skipped" ? skippedMessage : ""]
         .filter(Boolean).join(" · ");
-      if (result === "retry" || result === "history") {
+      if (result === "retry" || result === "history" || result === "open") {
         this.lastRetry = {
           at: finished,
           reason: result === "history"
@@ -239,7 +239,12 @@ export class Scheduler {
         this.delay = Math.min(300000, this.delay * 2 || 5000);
         this.retryAt = finished + this.delay;
         this.due ||= this.retryAt;
-      } else this.retryAt = this.delay = 0;
+      } else {
+        this.retryAt = this.delay = 0;
+        // An open note waits for a pause in typing. The sync after the last edit brings it. Look
+        // again without an edit too, since a poll sees only GitHub.
+        if (schedule === "open") this.due ||= finished + 20000;
+      }
     } finally {
       this.notify();
     }
