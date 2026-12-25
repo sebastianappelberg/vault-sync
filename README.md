@@ -58,7 +58,9 @@ npm run dev     # rebuild on change
 
 `npm run test:obsidian` builds the plugin and runs it in real Obsidian apps, one per device, each with its own vault and profile. They reach only a fake GitHub on this computer, so no account or key is needed. The first run downloads Obsidian into `.obsidian-cache`. The version is set in `test/obsidian/version.ts`: raise it on purpose, as a new Obsidian can change what the tests click on.
 
-- **Covered:** connecting in settings, syncing notes both ways between two devices, and recovery after a crash during an upload and a download. On Linux, pulled updates, deletions and subfolder notes are left out, because the plugin leaves those to you there.
+The files (`*.e2e.ts`) run one after another. To add a scenario, give it a file of its own that takes `github` and `device()` from `test/obsidian/scenario.ts`, which also cleans up after each test. What a test can do in the app is in `Device` in `test/obsidian/app.ts`.
+
+- **Covered:** what the names of the tests say, such as syncing notes both ways between two devices. On Linux, pulled updates, deletions and subfolder notes are left out, because the plugin leaves those to you there.
 - **On GitHub:** the **Test in Obsidian** workflow runs them on Linux, Windows and macOS. A failure doesn't stop a release yet. It keeps screenshots, requests and Obsidian's output as an artifact of the run.
 - **On your own computer:** windows open and close by themselves. On a Mac, the plugin uses its usual [private folder](docs/manual-sync.md#macos-private-folder). Linux without a screen needs `xvfb-run`.
 

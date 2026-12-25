@@ -1,48 +1,9 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, expect, it } from "vitest";
-import { Device, download, RESULTS } from "./app";
-import { startGitHub, type FakeGitHub } from "./github";
+import { expect, it } from "vitest";
+import { device, github } from "./scenario";
 
 // Linux leaves pulled updates, deletions and nested notes to the owner.
 const pullsEverything = process.platform !== "linux";
 const SYNCED = "Notes synced.";
-
-let github: FakeGitHub;
-let devices: Device[];
-
-async function device(name: string) {
-  const d = new Device(name, github);
-  devices.push(d);
-  await d.start();
-  return d;
-}
-
-beforeAll(async () => {
-  rmSync(RESULTS, { recursive: true, force: true });
-  await download();
-}, 600000);
-
-beforeEach(async () => {
-  devices = [];
-  github = await startGitHub();
-});
-
-afterEach(async ({ task }) => {
-  try {
-    if (task.result?.state === "fail") {
-      mkdirSync(RESULTS, { recursive: true });
-      const name = task.name.replace(/\W+/g, "-");
-      writeFileSync(join(RESULTS, name + ".txt"), [...github.requests, ...github.errors].join("\n"));
-      for (const d of devices) await d.screenshot(name + "-" + d.name);
-    }
-  } finally {
-    // One device that can't be cleaned up must not leave the others running.
-    const results = await Promise.allSettled(devices.map(d => d.dispose()));
-    await github.close();
-    for (const result of results) if (result.status === "rejected") throw result.reason;
-  }
-});
 
 it("two devices connect in settings and sync notes both ways", async () => {
   await github.repo.put("From GitHub.md", "remote\n");

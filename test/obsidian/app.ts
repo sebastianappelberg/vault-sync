@@ -47,6 +47,24 @@ async function attach(port: number) {
   });
 }
 
+/**
+ * Finds things in the app, for code given to run(). Settings open in a window of their own since
+ * Obsidian 1.16, and so do the dialogs opened from there.
+ */
+const FIND = `
+  const all = selector => [...new Set([document, app.setting?.activeTab?.containerEl.ownerDocument ?? document])]
+    .flatMap(d => [...d.querySelectorAll(selector)]);
+  const dialog = title => all(".modal:not(.mod-settings)")
+    .findLast(e => e.querySelector(".modal-title")?.textContent === title)?.querySelector(".modal-content");
+  const setting = name => [...app.setting.activeTab.containerEl.querySelectorAll(".setting-item")]
+    .find(e => e.querySelector(".setting-item-name")?.textContent === name);
+  const click = (parent, label) => {
+    const button = [...parent?.querySelectorAll("button") ?? []].find(e => e.textContent === label && !e.disabled);
+    button?.click();
+    return !!button;
+  };
+`;
+
 /** One device: a real Obsidian with its own profile and vault, whose GitHub is the fake one. */
 export class Device {
   // The real path: macOS and Windows have aliases for their temporary folder.
@@ -156,41 +174,78 @@ export class Device {
     return result.value;
   }
 
-  async until(what: string, code: string, ms = 30000) {
+  /** Runs code until it returns something truthy. Returns that. */
+  async until<T = unknown>(what: string, code: string, ms = 30000): Promise<T> {
     let seen = "";
     for (const end = Date.now() + ms;; await sleep(100)) {
       // The page can still be loading, with nothing in it yet.
-      if (await this.run(code).catch(() => false)) return;
+      const value = await this.run<T>(code).catch(() => undefined);
+      if (value) return value;
       seen = await this.messages().catch(() => "") || seen; // notices disappear by themselves
       if (Date.now() > end) throw new Error(`${this.name} waited too long for ${what}. Last message: ${seen || "none"}`);
     }
   }
 
-  /** Open notices and dialogs, in the main window and that of the settings. */
+  /** Open notices and dialogs. */
   private messages() {
-    return this.run<string>(`
-      const windows = new Set([document, app.setting?.activeTab?.containerEl.ownerDocument ?? document]);
-      return [...windows].flatMap(d => [...d.querySelectorAll(".notice, .modal:not(.mod-settings)")]).map(e => e.innerText).join("\\n")`);
+    return this.run<string>(FIND + `return all(".notice, .modal:not(.mod-settings)").map(e => e.innerText).join("\\n")`);
   }
 
-  /** Connects through the plugin's settings. They open in a window of their own since Obsidian 1.16. */
+  /** Waits for a dialog with exactly this title and something in it. Returns its text, without the title. */
+  dialog(title: string) {
+    return this.until<string>(`the dialog "${title}"`, FIND + `return dialog(${JSON.stringify(title)})?.innerText.trim()`, 60000);
+  }
+
+  /** Clicks a button in a dialog, by its label, once both are there. */
+  async clickInDialog(title: string, label: string) {
+    await this.until(`"${label}" in the dialog "${title}"`,
+      FIND + `return click(dialog(${JSON.stringify(title)}), ${JSON.stringify(label)})`, 60000);
+  }
+
+  /** Opens the plugin's settings, unless they are open already. */
+  async openSettings() {
+    await this.run(`if (app.setting.activeTab?.id === "${PLUGIN}") return;
+      app.setting.open(); app.setting.openTabById("${PLUGIN}")`);
+    await this.until("the settings", FIND + `return !!setting("Verify access")`);
+  }
+
+  /** Closes the settings, and with them any dialog opened from there. */
+  async closeSettings() {
+    await this.run(`app.setting.close()`);
+  }
+
+  /** Clicks a button of a named setting, by its label. Leaves the settings open. */
+  async clickSetting(name: string, label: string) {
+    await this.openSettings();
+    await this.until(`"${label}" at the setting "${name}"`,
+      FIND + `return click(setting(${JSON.stringify(name)}), ${JSON.stringify(label)})`);
+  }
+
+  /** Connects through the plugin's settings. */
   async connect() {
-    const find = `const root = app.setting.activeTab.containerEl;
-      const item = name => [...root.querySelectorAll(".setting-item")]
-        .find(e => e.querySelector(".setting-item-name")?.textContent === name);`;
-    await this.run(`app.setting.open(); app.setting.openTabById("${PLUGIN}")`);
-    await this.until("the settings", find + `return !!item("Verify access")`);
-    await this.run(find + `
+    await this.openSettings();
+    await this.run(FIND + `
       const type = (name, value) => {
-        const input = item(name).querySelector("input");
+        const input = setting(name).querySelector("input");
         input.value = value;
         input.dispatchEvent(new Event("input", { bubbles: true }));
       };
       type("Private repository", "${REPOSITORY}");
-      type("Separate sync key", "${KEY}");
-      item("Verify access").querySelector("button").click();`);
-    await this.until("the connection", find + `return root.innerText.includes("Connected to ${REPOSITORY}")`);
-    await this.run(`app.setting.close()`);
+      type("Separate sync key", "${KEY}");`);
+    await this.clickSetting("Verify access", "Verify and connect");
+    await this.until("the connection",
+      `return app.setting.activeTab.containerEl.innerText.includes("Connected to ${REPOSITORY}")`);
+    await this.closeSettings();
+  }
+
+  /** Turns automatic sync on with its toggle in the settings, if it is off. Needs a connection. */
+  async turnOnAutomaticSync() {
+    await this.openSettings();
+    await this.run(FIND + `
+      const toggle = setting("Automatic note sync on this device").querySelector(".checkbox-container");
+      if (!toggle.classList.contains("is-enabled")) toggle.click();`);
+    await this.until("automatic sync to be on", `return app.plugins.plugins["${PLUGIN}"].autoEnabled()`);
+    await this.closeSettings();
   }
 
   async startSync() {
