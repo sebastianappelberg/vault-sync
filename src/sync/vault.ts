@@ -52,6 +52,8 @@ function text(bytes: Uint8Array) {
   } catch { /* binary */ }
   return null;
 }
+// As Obsidian reads any file.
+const decode = (bytes: Uint8Array) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
 const incomplete = () => new SyncError("Incomplete vault scan or unsafe path. Check storage access and file names, then retry.");
 
 export class Notes implements Vault {
@@ -619,11 +621,11 @@ export class Notes implements Vault {
 
   // Nothing is written or saved here. Obsidian saves what was typed and brings its tabs in line itself.
   async atRest({ path, expected, bytes, copy }: LocalAction) {
-    if (!expected || !bytes || !this.canAutoReplace(path) || !this.editors?.isOpen(path)) return undefined;
-    const before = text(expected), next = text(bytes);
+    if (!expected || !this.canAutoReplace(path) || !this.editors?.isOpen(path)) return undefined;
+    const before = bytes ? text(expected) : decode(expected), next = bytes ? text(bytes) : "";
     // Each attempt at a conflict leaves a copy. So make one only if it can work.
-    if (before === null || next === null || copy && !this.editors.canShow(path, next)) return false;
-    try { return await this.withOpenNote(path, () => this.whileAtRest(path, before)); }
+    if (before === null || next === null || bytes && copy && !this.editors.canShow(path, next)) return false;
+    try { return await this.withOpenNote(path, () => this.whileAtRest(path, before, () => {}, !bytes)); }
     catch (error) {
       if (error instanceof SyncError) throw error;
       return false; // a link, or locked or read-only for now
@@ -631,7 +633,7 @@ export class Notes implements Vault {
   }
 
   // Obsidian reads the note by its name, so see first that it is one, with no link in its path. It
-  // must be writable, for the flush after an update.
+  // must be writable, for the flush after an update. The native deletion needs that too.
   private withOpenNote<T>(path: string, use: Parameters<typeof this.withFile<T>>[1]) {
     return this.withFile(path, use, require("fs").constants.O_RDWR | this.noFollow);
   }
@@ -639,7 +641,7 @@ export class Notes implements Vault {
   // Whether an open note is at rest: the disk and every editor hold this text, Obsidian knows the
   // file as it is on disk, and it last changed a while ago. Obsidian saves typing after two seconds,
   // so then nothing was typed since either. Acts in the same synchronous step, in Obsidian's queue.
-  private async whileAtRest(path: string, before: string, act = () => {}) {
+  private async whileAtRest(path: string, before: string, act = () => {}, deleting = false) {
     const known = () => this.host.getFileByPath(path)?.stat ?? { mtime: NaN, size: NaN };
     // Known since before our turn: any reload begun earlier has read the file ahead of us, so
     // none can put the old text back into the editor.
@@ -648,7 +650,7 @@ export class Notes implements Vault {
     await this.exclusively(path, now => {
       const item = require("fs").lstatSync(this.absolute(path)), stat = known(), age = Date.now() - mtime;
       rest = now === before && item.isFile() && item.nlink === 1 && item.size === size && stat.size === size &&
-        Math.round(item.mtimeMs) === mtime && stat.mtime === mtime && !(age >= 0 && age < 1000) && this.editors!.agree(path, before);
+        Math.round(item.mtimeMs) === mtime && stat.mtime === mtime && !(age >= 0 && age < 1000) && this.editors!.agree(path, before, deleting);
       if (rest) act();
     });
     return rest;
@@ -692,11 +694,28 @@ export class Notes implements Vault {
   }
 
   async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome> {
+    if (!expected || next || !this.editors || !this.canAutoReplace(path))
+      return this.change(path, expected, next, quarantine);
+    // Obsidian notices a deletion a moment later. Then it empties the note's tabs, with whatever was
+    // typed until then. As it tells us first, keep that next to any edit the deletion displaced.
+    let typed: string | undefined;
+    const ref = this.host.on("delete", file => {
+      if (file.path === path) typed = this.editors!.unsaved(path, decode(expected));
+    });
+    try {
+      const result = await this.change(path, expected, next, quarantine);
+      if (!result || typed === undefined) return result;
+      return { ...(result === true ? { landed: true } : result), typed: new TextEncoder().encode(typed) };
+    } finally { this.host.offref(ref); }
+  }
+
+  private async change(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome> {
     if (!safe(path) || !note(path, this)) throw incomplete();
     if (expected && next && this.canAutoReplace(path) && this.editors?.isOpen(path))
       return !quarantine && this.updateOpen(path, expected, next);
-    // The native change needs a note that stays closed until it is made.
-    const opened = () => !!next && !!this.editors?.isOpen(path);
+    // The native change needs a note that stays closed until it is made. A deletion may also find it at rest.
+    const opened = () => !!this.editors?.isOpen(path);
+    const deleteAtRest = (act?: () => void) => this.whileAtRest(path, decode(expected!), act, true);
     if (expected && this.canMacReplace(path)) {
       // Only a journaled location may receive the displaced note. Without one,
       // the note was open a moment ago.
@@ -704,6 +723,7 @@ export class Notes implements Vault {
       if (!quarantine) throw incomplete();
       if (!await this.unchanged(path, expected)) return false;
       const result = await this.macReplacer!(this.root, quarantine, path, expected, next, async commit => {
+        if (!next && opened()) return deleteAtRest(commit);
         let refused = false;
         const ran = await this.exclusively(path, () => {
           if (opened()) refused = true;
@@ -726,8 +746,19 @@ export class Notes implements Vault {
     }
     if (!next) {
       if (!expected || !this.canAutoReplace(path)) throw incomplete();
-      const removed = await deleteWindows(this.root, path, expected.length, sha256Hex(expected));
-      if (!removed) return false;
+      let refused = false;
+      try {
+        // The file is locked by now, so nothing can save over it until it is gone.
+        const removed = await deleteWindows(this.root, path, expected.length, sha256Hex(expected), async () => {
+          refused = true;
+          if (opened() && !await deleteAtRest()) throw incomplete();
+          refused = false;
+        });
+        if (!removed) return false;
+      } catch (error) {
+        if (refused) return false;
+        throw error;
+      }
       await this.verifyDesktopDeletion(path);
       return true;
     }

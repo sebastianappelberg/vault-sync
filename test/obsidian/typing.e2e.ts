@@ -35,9 +35,23 @@ async function writing() {
   return a;
 }
 
-/** Types word after word until stopped. */
-function typist(a: Device) {
-  let typed = "", on = true;
+/** Records the words typed so far, in the editor and on disk, whenever the plugin looks at the note.
+ * Types the given words right before the first look, so that it meets them unsaved. */
+const watchLooks = (a: Device, first = "") => a.run(`
+  const { adapter } = app.vault, { process } = adapter, words = text => text.split("Typed:")[1];
+  window.looks = [];
+  let first = "${first}";
+  adapter.process = function (path, change, ...rest) {
+    if (path === "${NOTE}" && first) { ${VIEW}.editor.replaceSelection(first); first = ""; }
+    return process.call(this, path, disk => {
+      if (path === "${NOTE}") looks.push({ editor: words(${VIEW}.editor.getValue()), disk: words(disk) });
+      return change(disk);
+    }, ...rest);
+  };`);
+
+/** Types word after word until stopped, after what was typed before. */
+function typist(a: Device, typed = "") {
+  let on = true;
   const done = (async () => {
     for (let n = 1; on; n++) {
       await a.type(` word${n}`);
@@ -102,16 +116,7 @@ it.runIf(pullsUpdates)("a remote edit of the note being typed in waits for a pau
   await typing.reachesGitHub();
   github.delay = 300;
 
-  // Records the words typed so far, in the editor and on disk, whenever the plugin looks at the note.
-  await a.run(`
-    const { adapter } = app.vault, { process } = adapter, words = text => text.split("Typed:")[1];
-    window.looks = [];
-    adapter.process = function (path, change, ...rest) {
-      return process.call(this, path, disk => {
-        if (path === "${NOTE}") looks.push({ editor: words(${VIEW}.editor.getValue()), disk: words(disk) });
-        return change(disk);
-      }, ...rest);
-    };`);
+  await watchLooks(a);
   await github.repo.put(NOTE, github.repo.read(NOTE).replace("Morning", "Morning from GitHub"));
   await until(async () => expect((await status(a)).lastRetry?.reason).toContain(NOTE));
   // The update did meet words that were typed and not saved.
@@ -157,6 +162,71 @@ it.runIf(pullsUpdates)("a remote edit reaches every tab of the note, also in rea
   // The cursor is still where the typing stopped.
   await a.type(" more");
   await settles(a, both + " more", FILES);
+});
+
+it.runIf(pullsUpdates)("a note deleted on GitHub while it is typed in stays, with every word", async () => {
+  const a = await writing();
+  await settles(a, TEXT, FILES);
+  await watchLooks(a, " unsaved");
+  await github.repo.put(NOTE, null);
+  await github.repo.put(OTHER, null);
+  // Only this note waits, though typing has not even been saved once.
+  await until(() => expect(a.read(OTHER)).toBeNull());
+  expect((await a.run<object[]>("return looks"))[0]).toEqual({ editor: " unsaved", disk: "" });
+  const typing = typist(a, " unsaved");
+  await until(() => expect(github.repo.read(NOTE)).toContain(" unsaved"));
+  await typing.reachesGitHub();
+  await settles(a, TEXT + await typing.stop(), [NOTE, "README.md"]);
+});
+
+/** Waits until sync finds nothing more to do, with just these files on both sides. */
+async function deleted(a: Device, files: string[]) {
+  await until(() => expect(a.files()).toEqual(files));
+  await until(() => expect(github.paths()).toEqual(files));
+  await until(async () => expect((await status(a)).detail).toContain("no change on main"));
+  const { head } = github.repo;
+  await sleep(5000); // longer than Obsidian takes to save, and sync to follow
+  expect([github.repo.head, a.files(), github.paths()]).toEqual([head, files, files]);
+  expect((await status(a)).attention).toBe("");
+  expect(github.errors).toEqual([]);
+}
+
+it.runIf(pullsUpdates)("a deleted note that nobody types in goes from every tab and stays gone", async () => {
+  const a = await writing();
+  await a.run(`
+    const file = app.vault.getFileByPath("${NOTE}");
+    await app.workspace.getLeaf("split").openFile(file, { state: { mode: "source" } });
+    await app.workspace.getLeaf("split").openFile(file, { state: { mode: "preview" } });
+    await app.workspace.getLeaf("window").openFile(file, { state: { mode: "source" } });
+    const card = { id: "1", type: "file", file: "${NOTE}", x: 0, y: 0, width: 400, height: 400 };
+    const board = await app.vault.create("Board.canvas", JSON.stringify({ nodes: [card], edges: [] }));
+    await app.workspace.getLeaf("tab").openFile(board);`);
+  await a.type(" typed");
+  const files = ["Board.canvas", "Other.md", "README.md"];
+  await until(() => expect(github.paths()).toEqual(["Board.canvas", ...FILES]));
+  await github.repo.put(NOTE, null);
+  await deleted(a, files);
+  expect(await a.run(`return app.workspace.getLeavesOfType("markdown").length`)).toBe(0);
+});
+
+it.runIf(pullsUpdates)("words typed in the moment after the deletion are kept in a conflict copy", async () => {
+  const a = await writing();
+  await settles(a, TEXT, FILES);
+  // Obsidian takes a moment to notice, and shows the note until then.
+  await a.run(`
+    const { existsSync } = require("fs"), path = app.vault.adapter.getFullPath("${NOTE}"), { editor } = ${VIEW};
+    const timer = setInterval(() => {
+      if (existsSync(path)) return;
+      clearInterval(timer);
+      editor.replaceSelection(" last words");
+    }, 1);`);
+  await github.repo.put(NOTE, null);
+  await until(() => expect(a.read(NOTE)).toBeNull());
+  await until(() => expect(a.files()).toHaveLength(3));
+  const [copy] = a.files().filter(path => !FILES.includes(path));
+  await deleted(a, [copy!, "Other.md", "README.md"].sort());
+  expect(copy).toContain("Diary (conflict");
+  for (const text of [a.read(copy!), github.repo.read(copy!)]) expect(text).toBe(TEXT + " last words");
 });
 
 it.runIf(!pullsUpdates)("on Linux, a remote edit of the note being typed in waits for the owner", async () => {

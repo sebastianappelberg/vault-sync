@@ -5,12 +5,12 @@ import { diffIndices } from "node-diff3";
 const plain = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 const isMarkdown = (view: TextFileView): view is MarkdownView => view.getViewType() === "markdown";
 
-/** Whether a view holds this text. A canvas formats its JSON anew. */
+/** Whether a view holds this text. A canvas formats its JSON anew, and shows an empty file as {}. */
 function holds(view: TextFileView, text: string) {
   const held = view.getViewData();
   if (held === plain(text)) return true;
   if (isMarkdown(view)) return false;
-  try { return JSON.stringify(JSON.parse(held)) === JSON.stringify(JSON.parse(text)); }
+  try { return JSON.stringify(JSON.parse(held)) === JSON.stringify(JSON.parse(text || "{}")); }
   catch { return false; }
 }
 
@@ -48,7 +48,8 @@ function show(view: TextFileView, next: string) {
  * Notes that are open in Obsidian. An update changes such a note in its editor, never under it:
  * Obsidian would have to read the file again, and text typed or saved meanwhile could undo the
  * update or be lost. It waits until the note is at rest, so no editor holds text that is not on
- * disk. Uses only Obsidian's public API.
+ * disk. So does a deletion, since Obsidian drops unsaved text with the file. Uses only Obsidian's
+ * public API.
  */
 export class Editors {
   constructor(private app: Pick<App, "workspace">) {}
@@ -77,9 +78,18 @@ export class Editors {
 
   isOpen(path: string) { return this.views(path).length > 0 || this.embedded(path); }
 
-  /** Whether every editor of the note holds just this text of the file. */
-  agree(path: string, text: string) {
-    return !this.embedded(path) && this.views(path).every(view => holds(view, text));
+  /**
+   * Whether every editor of the note holds just this text of the file. A base is written anew in ways
+   * that can't be compared, so it would hold up a deletion forever. unsaved() keeps its text instead.
+   */
+  agree(path: string, text: string, deleting = false) {
+    return !this.embedded(path) &&
+      this.views(path).every(view => holds(view, text) || deleting && view.getViewType() === "bases");
+  }
+
+  /** What a tab holds beyond this text of the file. The last one typed in counts. */
+  unsaved(path: string, text: string) {
+    return this.views(path).filter(view => !holds(view, text)).at(-1)?.getViewData();
   }
 
   /** Whether an update is sure to be shown. Other plugins' views may not take one. */

@@ -107,7 +107,7 @@ An empty root note is complete the instant exclusive creation succeeds. The plug
 
 An update swaps the note with a verified copy, and a deletion moves it out. Either way the previous note lands in a fresh folder inside the [private folder](#macos-private-folder), which is created and flushed before the journal names it and before anything moves. The previous note stays there whole until the journal has saved the result. Only then does the plugin empty it. If another app edited the note just before the move, even by emptying it, the edit returns as a reported conflict copy, also after an interrupted sync. Anything that is not a regular note, such as a folder moved into its place, is put straight back.
 
-A note that is open in Obsidian is updated in its editor instead, on Windows too, once you pause typing and Obsidian has saved your text. Obsidian then saves the update. Nothing is moved then, so another app's edit in the instant before that save is overwritten.
+A note that is open in Obsidian is updated in its editor instead, on Windows too, once you pause typing and Obsidian has saved your text. Obsidian then saves the update. Nothing is moved then, so another app's edit in the instant before that save is overwritten. A deletion of an open note waits in the same way, and an edit you make meanwhile keeps the note. What you type in the instant it goes returns as a conflict copy.
 
 Until then only that file waits, also if Obsidian can't save it or the file is open where the update can't be shown. **Show sync status** then names it. Pause typing, click outside a canvas card or close the file.
 

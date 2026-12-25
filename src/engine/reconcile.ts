@@ -614,7 +614,9 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       // Consume the whole result in one save, even if the copy is in doubt. It
       // settles the quarantine, so recovery must not look there again.
       const rescue = typeof result === "object" ? result : null;
-      if (rescue?.rescued) state = await retain(state, path, rescue.rescued);
+      const edits = [rescue?.rescued, rescue?.typed].filter(b => b !== undefined);
+      if (edits.length === 2 && same(edits[0]!, edits[1]!)) edits.pop();
+      for (const edit of edits) state = await retain(state, path, edit);
       state = await track(state, pending.quarantine, path, rescue);
       const complete = await covered().catch(() => false);
       const intent = rescue ? { ...pending, quarantine: undefined } : pending;
@@ -630,7 +632,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
         continue passes;
       }
       state = await deliver(ports, rules, outcome, state);
-      if (rescue?.rescued) {
+      if (edits.length) {
         state = await restore(ports, rules, state, await scan(), remote, outcome);
         continue passes;
       }
@@ -641,8 +643,9 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       return finish(waiting);
     }
     // A waiting note may be saved at any moment, which must not hold up others. But it may now hold
-    // all the text of a note about to be deleted, and a move waits until both can be published.
-    const deleted = new Set(work.remote.filter(c => !c.bytes).map(c => c.path));
+    // all the text of a note about to be deleted, and a move waits until both can be published. As in
+    // the plan, a deletion may go on if the same text is added at another path.
+    const deleted = new Set(work.displaced.push);
     const gone = new Set(remote.entries.flatMap(e => e.kind === "file" && deleted.has(e.path) ? [e.sha] : []));
     const fresh = async () => {
       const now = await scan();

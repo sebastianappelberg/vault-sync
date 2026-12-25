@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { promises as disk, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, promises as disk, statSync, utimesSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { App, Vault } from "obsidian";
@@ -7,6 +7,7 @@ import { reconcile } from "../src/engine";
 import { Editors } from "../src/sync/editors";
 import { Scheduler, syncResult } from "../src/sync/scheduler";
 import { Notes } from "../src/sync/vault";
+import * as windows from "../src/sync/windows";
 import { bytes, copy, Fixture, options } from "./engineFixture";
 import { macHost } from "./macHost";
 
@@ -102,6 +103,14 @@ function obsidian(mac: Awaited<ReturnType<typeof macHost>>, path = NOTE) {
     file, io, tabs, workspace, look,
     /** Tells the plugin, as Obsidian's modify event does. */
     modified: () => {},
+    /** Tells the plugin, as Obsidian's delete event does, before the tabs close. */
+    deleted: () => {},
+    listed: (): { path: string }[] => [],
+    /** Obsidian notices that the file is gone. It drops what the tabs hold. */
+    gone() {
+      app.deleted();
+      tabs.length = 0;
+    },
     /** What Obsidian does by itself after typing: save, and bring other tabs in line. Then time passes. */
     async rest() {
       for (const tab of tabs) if (tab.dirty) await tab.save();
@@ -131,11 +140,14 @@ describe.skipIf(process.platform === "win32")("a note open in Obsidian", () => {
     await fs.writeFile(absolute, base);
     utimesSync(absolute, AGO, AGO);
     const app = obsidian(mac, path), f = new Fixture();
-    const host = { ...mac.host, getFileByPath: () => app.file };
+    const host = {
+      ...mac.host, getFileByPath: () => app.file, getAllLoadedFiles: () => app.listed(), offref: () => {},
+      on: (_: string, tell: (file: object) => void) => { app.deleted = () => tell(app.file); },
+    };
     f.ports.vault = new Notes(host as unknown as Vault, disk as never, "darwin", app.editors);
     const sync = () => reconcile(f.ports, options);
     expect((await sync()).status).toBe("synced");
-    return { app, f, sync, absolute, read: () => fs.readFile(absolute, "utf8"), base: () => f.state!.tracked.find(t => t.path === path)?.base };
+    return { app, f, host, sync, absolute, read: () => fs.readFile(absolute, "utf8"), base: () => f.state!.tracked.find(t => t.path === path)?.base };
   }
   /** Acts once, in the queue, just before Obsidian reads the note for the plugin to change it. */
   function atChange(f: Fixture, act: () => void) {
@@ -526,6 +538,170 @@ describe.skipIf(process.platform === "win32")("a note open in Obsidian", () => {
     }, 60000);
   });
 
+  describe("deleted on GitHub", () => {
+    /** Obsidian lists a deleted note for a moment. Acts then, as the owner can. */
+    function noticing({ app, absolute }: Awaited<ReturnType<typeof synced>>, act = () => {}) {
+      let looks = 0;
+      app.listed = () => {
+        if (!app.tabs.length || existsSync(absolute)) return [];
+        if (++looks === 1) act();
+        if (looks < 3) return [{ path: app.file.path }];
+        app.gone();
+        return [];
+      };
+    }
+    const gone = async ({ f, sync, absolute }: Awaited<ReturnType<typeof synced>>, path = NOTE) => {
+      expect(await sync()).toMatchObject(clean);
+      expect([existsSync(absolute), f.get(path)]).toEqual([false, undefined]);
+      expect(f.state!.pending).toBeUndefined();
+      expect(f.remote.entries).toEqual([]);
+    };
+
+    test("it goes once every tab is at rest", async () => {
+      const note = await synced();
+      await note.app.open();
+      (await note.app.open()).mode = "preview";
+      noticing(note);
+      await note.f.setRemote(NOTE, null);
+      await gone(note);
+    }, 60000);
+
+    test("unsaved text in any tab keeps it, and wins once saved", async () => {
+      const { app, f, sync, read } = await synced();
+      const tab = await app.open(), written = writes(app);
+      await app.open();
+      tab.type("typed ");
+      await f.setRemote(NOTE, null);
+      await f.setRemote("z.md", "other\n");
+      expect(await sync()).toMatchObject(waits);
+      expect([tab.text, await read(), written]).toEqual(["typed " + BASE, BASE, []]);
+      expect(await fs.readFile(mac.root + "/z.md", "utf8")).toBe("other\n");
+      expect(f.state!.pending).toBeUndefined();
+      await tab.save();
+      expect(await sync()).toMatchObject(clean);
+      for (const text of [tab.text, await read(), f.get(NOTE)]) expect(text).toBe("typed " + BASE);
+    }, 60000);
+
+    test("text typed just before the change keeps it", async () => {
+      const { app, f, sync, read } = await synced(), tab = await app.open();
+      await f.setRemote(NOTE, null);
+      atChange(f, () => tab.type("typed "));
+      expect(await sync()).toMatchObject(waits);
+      expect([tab.text, await read()]).toEqual(["typed " + BASE, BASE]);
+      expect(mac.helper).not.toHaveBeenCalled();
+    }, 60000);
+
+    test("a note opened just before the change is looked at anew", async () => {
+      const { app, f, sync, read } = await synced();
+      await f.setRemote(NOTE, null);
+      const { process } = mac.host.adapter;
+      mac.host.adapter.process = async (path, change) => {
+        if (!app.tabs.length) (await app.open()).type("typed ");
+        return process(path, change);
+      };
+      expect(await sync()).toMatchObject(waits);
+      expect([app.tabs[0]!.text, await read()]).toEqual(["typed " + BASE, BASE]);
+      expect(mac.helper).not.toHaveBeenCalled();
+    }, 60000);
+
+    test.each(["before", "during"])("text typed until Obsidian notices becomes a conflict copy, in a note opened %s the sync", async when => {
+      const note = await synced(), { app, f, sync, absolute } = note;
+      if (when === "before") for (let n = 0; n < 2; n++) await app.open();
+      else {
+        const { replace } = f.ports.vault;
+        f.ports.vault.replace = (...args) => {
+          const deleting = replace.apply(f.ports.vault, args); // it is still closed as this begins
+          if (!app.tabs.length && !args[2]) void app.open();
+          return deleting;
+        };
+      }
+      noticing(note, () => app.tabs[0]!.type("typed "));
+      await f.setRemote(NOTE, null);
+      expect(await sync()).toMatchObject({ status: "synced", conflicts: [{ path: NOTE, copy }] });
+      expect([existsSync(absolute), f.get(NOTE)]).toEqual([false, undefined]);
+      for (const text of [await fs.readFile(mac.root + "/" + copy, "utf8"), f.get(copy)]) expect(text).toBe("typed " + BASE);
+      expect(await sync()).toMatchObject({ status: "synced", approvals: [] });
+      expect(await fs.readdir(mac.root)).toEqual([copy]);
+    }, 60000);
+
+    test("an editor inside another view keeps it until left", async () => {
+      const note = await synced(), { app, f, sync, read } = note;
+      app.workspace.activeEditor = { file: app.file };
+      await f.setRemote(NOTE, null);
+      expect(await sync()).toMatchObject(waits);
+      expect(await read()).toBe(BASE);
+      app.workspace.activeEditor = null;
+      await gone(note);
+    }, 60000);
+
+    // Their views, if any, never hold the exact text of the file. That must not look like typing.
+    test.each([
+      ["an image", "i.png", "image", "\uFFFDPNG", null],
+      ["a note with a byte order mark, other line endings and odd characters", NOTE, "markdown", "\uFEFFa\r\nb\0\uFFFD\n", "a\nb\0\uFFFD\n"],
+      ["an empty canvas", "c.canvas", "canvas", "", "{}"],
+      ["a formatted canvas", "c.canvas", "canvas", '{ "nodes": [] }', '{"nodes":[]}'],
+    ])("%s goes although it is open", async (_, path, type, base, held) => {
+      const note = await synced(base, path), tab = await note.app.open(type);
+      if (held === null) Object.assign(tab, { getViewData: undefined });
+      else tab.text = held;
+      noticing(note);
+      await note.f.setRemote(path, null);
+      await gone(note, path);
+    }, 60000);
+
+    test("a base goes, and what its view alone holds is kept in a copy", async () => {
+      const path = "b.base", held = "views: changed\n";
+      const note = await synced("views:  [] # by hand\n", path), { app, f, sync, absolute } = note;
+      (await app.open("bases")).text = held;
+      noticing(note);
+      await f.setRemote(path, null);
+      const { conflicts, status } = await sync();
+      expect([status, conflicts.length, existsSync(absolute)]).toEqual(["synced", 1, false]);
+      expect(f.get(conflicts[0]!.copy)).toBe(held);
+    }, 60000);
+
+    // The other program writes after the last check. Its edit is found in quarantine.
+    test.each([
+      ["a note typed in", NOTE, "markdown", "typed ", "other program\n", 2],
+      ["a base shown in another format", "b.base", "bases", "", "other program\n", 2],
+      ["a note typed in, with the same text", NOTE, "markdown", "typed ", "typed " + BASE, 1],
+    ] as const)("%s and another program's edit are both kept", async (_, path, type, word, other, copies) => {
+      const note = await synced(BASE, path), { app, f, sync, absolute } = note, tab = await app.open(type);
+      if (type === "bases") tab.text = "views: changed\n";
+      noticing(note, () => { if (word) tab.type(word); });
+      await fs.writeFile(mac.outside + "/other", other);
+      mac.race({ move: `cat '${mac.outside}/other' > '${absolute}'` });
+      await f.setRemote(path, null);
+      const { status, conflicts } = await sync();
+      expect([status, existsSync(absolute), f.get(path)]).toEqual(["synced", false, undefined]);
+      const kept = [...new Set([other, word ? word + BASE : "views: changed\n"])].sort();
+      expect(kept).toHaveLength(copies);
+      expect(conflicts.map(c => f.get(c.copy)).sort()).toEqual(kept);
+      const files = (await fs.readdir(mac.root)).map(name => fs.readFile(mac.root + "/" + name, "utf8"));
+      expect((await Promise.all(files)).sort()).toEqual(kept);
+      expect(await mac.held()).toEqual({});
+      expect(await sync()).toMatchObject({ status: "synced", approvals: [] });
+    }, 60000);
+
+    test.each(["at rest", "typed in"])("on Windows, a note %s is checked with its file locked", async state => {
+      const note = await synced(), { app, f, sync, absolute, read } = note, tab = await app.open();
+      noticing(note);
+      vi.spyOn(windows, "windowsPath").mockReturnValue(true);
+      f.ports.vault = new Notes(note.host as unknown as Vault, disk as never, "win32", app.editors);
+      vi.spyOn(windows, "deleteWindows").mockImplementation(async (_root, _path, _size, _hash, prepare) => {
+        if (state === "typed in") tab.type("typed ");
+        await prepare!();
+        await fs.rm(absolute);
+        return true;
+      });
+      await f.setRemote(NOTE, null);
+      if (state === "at rest") return gone(note);
+      expect(await sync()).toMatchObject(waits);
+      expect([tab.text, await read()]).toEqual(["typed " + BASE, BASE]);
+      expect(f.state!.pending).toBeUndefined();
+    }, 60000);
+  });
+
   test.each([
     ["a canvas update that is not valid", "canvas", "{ broken"],
     ["an empty canvas update", "canvas", "{}"],
@@ -607,6 +783,19 @@ describe.skipIf(process.platform === "win32")("a note open in Obsidian", () => {
       expect([await read(), f.get("b.md")]).toEqual([moved, moved]);
     }, 60000);
   });
+
+  test("a note renamed here with the same text as a waiting one is uploaded", async () => {
+    const { app, f, sync } = await synced("same\n"), tab = await app.open();
+    await fs.writeFile(mac.root + "/a.md", "same\n");
+    expect((await sync()).status).toBe("synced");
+    tab.type("typed ");
+    await f.setRemote(NOTE, "from GitHub\n");
+    await fs.rename(mac.root + "/a.md", mac.root + "/b.md");
+    await fs.writeFile(mac.root + "/c.md", "mine\n");
+    expect(await sync()).toMatchObject(waits);
+    expect([f.get("a.md"), f.get("b.md"), f.get("c.md")]).toEqual([undefined, "same\n", "mine\n"]);
+    expect(f.state!.pending).toBeUndefined();
+  }, 60000);
 
   test("a link to a named pipe, there before the note is looked at, does not stall Obsidian", async () => {
     const { app, f, sync, absolute } = await synced();

@@ -14,7 +14,8 @@ export interface Change { path: string; bytes: Uint8Array | null }
 export interface Rescue { rescued: Uint8Array; releaseQuarantine?(): Promise<void>; held?: Uint8Array }
 /** A settled quarantine that may still receive a save, and its last known bytes. */
 export interface Held { place: string; path: string; sha: SHA }
-export type ReplaceOutcome = boolean | { landed: true } & Partial<Rescue>;
+/** Typed is text that only an editor held as its file was deleted. It comes on top of a rescued edit. */
+export type ReplaceOutcome = boolean | { landed: true; typed?: Uint8Array } & Partial<Rescue>;
 export interface Vault {
   /** Keep an independent durable copy until publication on buffered filesystems. */
   buffered?: boolean;
