@@ -52,6 +52,8 @@ export class Device {
   // The real path: macOS and Windows have aliases for their temporary folder.
   readonly vault = mkdtempSync(join(realpathSync.native(tmpdir()), "forge-vault-"));
   private profile?: string;
+  private preparing?: Promise<string>;
+  private disposed = false;
   private process?: ChildProcess;
   private exited?: Promise<unknown>;
   private call?: Awaited<ReturnType<typeof attach>>;
@@ -63,11 +65,19 @@ export class Device {
     writeFileSync(join(this.vault, ".obsidian/community-plugins.json"), JSON.stringify([PLUGIN]));
   }
 
-  async start() {
+  /** Creates the profile if needed. Returns the program to start. */
+  private async prepare() {
     const { app, binary } = await download();
     this.profile ??= await launcher.setupConfigDir({
       appVersion: OBSIDIAN_VERSION, installerVersion: OBSIDIAN_VERSION, appPath: app, vault: this.vault,
     });
+    return binary;
+  }
+
+  async start() {
+    const binary = await (this.preparing = this.prepare());
+    // Another device's failure can end the test meanwhile. Nothing would stop an Obsidian started now.
+    if (this.disposed) throw new Error("The test ended before Obsidian started");
     const github = "127.0.0.1:" + this.github.port;
     const child = spawn(binary, [
       "--user-data-dir=" + this.profile,
@@ -89,7 +99,8 @@ export class Device {
     });
     this.process = child;
     this.call = undefined;
-    this.exited = new Promise(resolve => child.once("exit", resolve));
+    // A program that can't be started gives an error and never an exit.
+    this.exited = new Promise(resolve => child.once("exit", resolve).once("error", resolve));
     mkdirSync(RESULTS, { recursive: true });
     const port = await new Promise<number>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Obsidian did not start")), 60000);
@@ -129,6 +140,8 @@ export class Device {
   }
 
   async dispose() {
+    this.disposed = true;
+    await this.preparing?.catch(() => {}); // so that its profile is known, and removed below
     await this.kill();
     // Windows can hold on to files for a moment after a process ends.
     for (const dir of [this.vault, this.profile])
