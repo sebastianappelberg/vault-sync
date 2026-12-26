@@ -28,7 +28,7 @@ Android uploads PDFs and EPUBs up to 20 MiB. Larger Android downloads need manua
 
 ## Install with BRAT
 
-The trials use **0.3.15**. BRAT can install this build only after its GitHub release is published. Until then, use the [local installation steps](docs/manual-sync.md#installation-and-status).
+The trials use **0.3.16**. BRAT can install this build only after its GitHub release is published. Until then, use the [local installation steps](docs/manual-sync.md#installation-and-status).
 
 1. In Obsidian, install and enable **BRAT** from the community plugins.
 2. Run **BRAT: Add a beta plugin for testing** and enter this repository's `owner/name` as shown on GitHub.
