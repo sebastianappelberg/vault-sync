@@ -130,17 +130,18 @@ Known limit: such an edit is really lost only if another app changed the note in
 
 ### Android recovery
 
-Android updates to existing files need plain UTF-8 without a BOM for atomic text updates. For a blocked binary update save both versions outside the vault, put the chosen bytes at the path and keep the other under a new name. For a blocked folder removal check all its contents first. A blocked change pauses the batch. Never clear app storage or switch vault contents during recovery. The journal lives in device IndexedDB. Changing repositories creates fresh bases, re-entering the same connection's key preserves recovery state.
+Android updates to existing files need plain UTF-8 without a BOM for atomic text updates. For a blocked binary update save both versions outside the vault, put the chosen bytes at the path and keep the other under a new name. For a blocked folder removal check all its contents first. A blocked change pauses the batch. A note that is open in Obsidian is updated in its editor, once you pause typing and Obsidian has saved your text. Until then only that note waits, and **Show sync status** names it. Never clear app storage or switch vault contents during recovery. The journal lives in device IndexedDB. Changing repositories creates fresh bases, re-entering the same connection's key preserves recovery state.
 
 ### Android note deletions
 
 Remote removals include nested notes and small attachments. Empty folders stay in place. If one blocks a new file, check its contents before moving it aside.
 
 - **How it works:** the plugin checks that the note is unchanged, moves it into the hidden folder `.forge-vault-sync-held` at the top of the vault, and reads it back. It stays there until the first sync after Obsidian has been restarted, because a slow save or an open editor could still write to it. Every sync until then looks at it again. If it changed, the new text returns as a reported conflict copy.
-- **If you edit the note at that moment:** an edit saved just before the move returns as a reported conflict copy next to the old place. An edit saved just after it creates the note again under its own name. The next sync step then asks about it as an uncertain write. Approve it to keep the note and send it to GitHub.
+- **If the note is open:** the deletion waits until you pause typing and Obsidian has saved your text. An edit you make meanwhile keeps the note. Then its tabs close. What you type in the instant it goes returns as a conflict copy.
+- **If you edit the note at that moment:** an edit saved just before the move returns as a reported conflict copy next to the old place. An edit saved just after it creates the note again under its own name. The next sync step then asks about it as an uncertain write. Approve it to keep the note and send it to GitHub. The same text can return as a conflict copy too.
 - **After an interruption:** sync again. The plugin looks in the hidden folder first and finishes the deletion or restores an edit it finds there. If the folder or the held note has been cleared since, the sync tells you that an edit made at that moment could not be recovered, and keeps the last synced version in **Recovery versions**.
 - **If the move fails:** the note stays where it is and the sync says **Pending local removal**. Back the note up, then delete it yourself or edit it to keep it.
-- **If the deleted note was open:** Obsidian might treat the move as a rename and keep the editor open on the hidden note. What you type there returns as a conflict copy at the next sync. Close that editor and go on in the copy.
+- **If a tab stays open on the hidden note:** Obsidian treats the move as a rename, and the plugin then has it close the tab. If that fails, what you type there returns as a conflict copy at the next sync. Close that editor and go on in the copy.
 - **If you change only upper or lower case in the name at that moment,** of the note or a folder above it and inside Obsidian, the note returns as a reported conflict copy. If the sync is also interrupted at that moment, the note stays deleted and its synced text is in **Recovery versions**.
 
 **If a sync names a held item.** The message gives its place, such as `.forge-vault-sync-held/….held`. Syncing stays stopped until this is settled.
@@ -153,7 +154,8 @@ Remote removals include nested notes and small attachments. Empty folders stay i
 
 **What is not certain.** Obsidian does not document how a move is ordered with its own saves, so the plugin relies on what it reads back, never on an assumed order. These cases remain:
 
-- Text typed but not yet saved when an open note disappears is up to Obsidian. The plugin cannot see it.
+- This was tested with Obsidian's mobile code on a computer, not yet on an Android device. Text typed in the last seconds before Android itself stops Obsidian can still be lost, as without this plugin.
+- If another app changes an open note in the instant before Obsidian saves an update into it, that change is overwritten.
 - Android offers no file locks. The plugin assumes that a save begun before Obsidian restarted is no longer writing when a later sync runs. Reloading Obsidian without closing it counts as a restart here.
 - Text that reaches a held note is only found at the next sync. Nothing warns you before that.
 - Android cannot check a note and move it in one step. If another app on the tablet changes the note or a folder above it in the instant between, the result can be wrong. For example, a change of upper or lower case is lost and the renamed note is removed. The last synced text stays in **Recovery versions**.

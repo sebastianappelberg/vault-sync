@@ -144,6 +144,26 @@ export class Notes implements Vault {
       absent: path => this.absent(path),
       unchanged: (path, expected) => this.unchanged(path, expected),
       indexed: path => this.host.getAllLoadedFiles().some(f => this.pathKey(f.path) === this.pathKey(path)),
+      move: async (path, place, expected) => {
+        const rename = () => this.host.adapter.rename(path, place);
+        if (this.editors?.isOpen(path)) {
+          let moving: Promise<void> | undefined;
+          try {
+            // Joins Obsidian's queue in the step that sees the note at rest, right behind it.
+            await this.whileAtRest(path, decode(expected), () => { moving = rename(); }, true);
+          } catch { /* nothing was asked unless moving is set */ }
+          if (!moving) return false;
+          await moving;
+        } else await rename();
+        return true;
+      },
+      close: async place => {
+        const open = () => !!this.editors?.isOpen(place);
+        if (!open()) return;
+        // Adding nothing changes nothing, but Obsidian looks at the file afterwards.
+        try { await this.host.adapter.append(place, ""); } catch { /* its file watcher may tell it too */ }
+        for (let i = 0; i < 40 && open(); i++) await new Promise(resolve => setTimeout(resolve, 50));
+      },
       watchSpelling: path => {
         const names = [...parents(path), path], keys = new Set(names.map(p => this.pathKey(p)));
         let changed = false;
@@ -199,7 +219,7 @@ export class Notes implements Vault {
           return fifo = true;
         }).then(() => { if (!over) next(); }, reject), 50);
       };
-      next();
+      if (this.disk) next(); // Android's shared storage has no FIFOs
     });
     try {
       await Promise.race([watch, this.host.adapter.process(path, text => {
@@ -621,8 +641,11 @@ export class Notes implements Vault {
 
   // Nothing is written or saved here. Obsidian saves what was typed and brings its tabs in line itself.
   async atRest({ path, expected, bytes, copy }: LocalAction) {
-    if (!expected || !this.canAutoReplace(path) || !this.editors?.isOpen(path)) return undefined;
+    if (!expected || !(bytes ? this.canUpdateOpen(path) : this.canAutoReplace(path) || this.canAndroidDelete(path)) ||
+        !this.editors?.isOpen(path)) return undefined;
     const before = bytes ? text(expected) : decode(expected), next = bytes ? text(bytes) : "";
+    // Android can't make such an update at all. Preflight says so.
+    if (!this.disk && (before === null || next === null)) return undefined;
     // Each attempt at a conflict leaves a copy. So make one only if it can work.
     if (before === null || next === null || bytes && copy && !this.editors.canShow(path, next)) return false;
     try { return await this.withOpenNote(path, () => this.whileAtRest(path, before, () => {}, !bytes)); }
@@ -633,24 +656,38 @@ export class Notes implements Vault {
   }
 
   // Obsidian reads the note by its name, so see first that it is one, with no link in its path. It
-  // must be writable, for the flush after an update. The native deletion needs that too.
-  private withOpenNote<T>(path: string, use: Parameters<typeof this.withFile<T>>[1]) {
-    return this.withFile(path, use, require("fs").constants.O_RDWR | this.noFollow);
+  // must be writable, for the flush after an update. The native deletion needs that too. Android
+  // has neither links nor a flush.
+  private withOpenNote<T>(path: string, use: (confirm: () => Promise<void>) => Promise<T>) {
+    if (!this.disk) return use(async () => {});
+    return this.withFile(path, (file, check) => use(async () => { await file.sync(); await check(); }),
+      require("fs").constants.O_RDWR | this.noFollow);
+  }
+
+  private canUpdateOpen(path: string) {
+    return this.canAutoReplace(path) || !this.disk && safe(path) && note(path, this);
   }
 
   // Whether an open note is at rest: the disk and every editor hold this text, Obsidian knows the
   // file as it is on disk, and it last changed a while ago. Obsidian saves typing after two seconds,
   // so then nothing was typed since either. Acts in the same synchronous step, in Obsidian's queue.
+  // Android can't look at the disk in that step, beyond the text it has just read. Its times may be
+  // whole seconds, and Obsidian misses a change that keeps both time and size, so wait longer there.
   private async whileAtRest(path: string, before: string, act = () => {}, deleting = false) {
     const known = () => this.host.getFileByPath(path)?.stat ?? { mtime: NaN, size: NaN };
     // Known since before our turn: any reload begun earlier has read the file ahead of us, so
     // none can put the old text back into the editor.
-    const { mtime, size } = known();
+    const { mtime, size } = known(), pause = this.disk ? 1000 : 2000;
+    const noticed = () => {
+      if (!this.disk) return true;
+      const item = require("fs").lstatSync(this.absolute(path));
+      return item.isFile() && item.nlink === 1 && item.size === size && Math.round(item.mtimeMs) === mtime;
+    };
     let rest = false;
     await this.exclusively(path, now => {
-      const item = require("fs").lstatSync(this.absolute(path)), stat = known(), age = Date.now() - mtime;
-      rest = now === before && item.isFile() && item.nlink === 1 && item.size === size && stat.size === size &&
-        Math.round(item.mtimeMs) === mtime && stat.mtime === mtime && !(age >= 0 && age < 1000) && this.editors!.agree(path, before, deleting);
+      const seen = noticed(), stat = known(), age = Date.now() - mtime;
+      rest = now === before && seen && stat.size === size && stat.mtime === mtime &&
+        !(age >= 0 && age < pause) && this.editors!.agree(path, before, deleting);
       if (rest) act();
     });
     return rest;
@@ -658,7 +695,7 @@ export class Notes implements Vault {
 
   // Change an open note in its editor and let Obsidian save it. The checks of the
   // file and the editors and the change are one synchronous step.
-  private async updateOpen(path: string, expected: Uint8Array, next: Uint8Array) {
+  private async updateOpen(path: string, expected: Uint8Array, next: Uint8Array): Promise<ReplaceOutcome> {
     const before = text(expected), after = text(next);
     if (before === null || after === null) return false;
     let edit: ReturnType<Editors["update"]> = null;
@@ -666,7 +703,7 @@ export class Notes implements Vault {
     const look = () => this.exclusively(path, now => { found = now; });
     try {
       // Open the file before the change, and see after it that it is still the note.
-      return await this.withOpenNote(path, async (file, check) => {
+      return await this.withOpenNote(path, async confirm => {
         if (!await this.unchanged(path, expected)) return false;
         let looked: Promise<boolean> | undefined;
         await this.whileAtRest(path, before, () => {
@@ -681,11 +718,10 @@ export class Notes implements Vault {
         if (found !== shown) { await saved; await look(); }
         // Obsidian refused to save, so nothing was made. The text stays in the editor.
         if (found === before && found !== shown) return false;
-        await file.sync();
-        await check();
+        await confirm();
         if (found !== shown)
           throw new SyncError(`${path} changed as Obsidian saved its update from GitHub. Sync will check it again.`);
-        return true;
+        return { landed: true, written: new TextEncoder().encode(shown) };
       });
     } catch (error) {
       if (edit || error instanceof SyncError) throw error;
@@ -694,13 +730,14 @@ export class Notes implements Vault {
   }
 
   async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome> {
-    if (!expected || next || !this.editors || !this.canAutoReplace(path))
+    if (!expected || next || !this.editors || !this.canAutoReplace(path) && !this.canAndroidDelete(path))
       return this.change(path, expected, next, quarantine);
     // Obsidian notices a deletion a moment later. Then it empties the note's tabs, with whatever was
-    // typed until then. As it tells us first, keep that next to any edit the deletion displaced.
+    // typed until then. As it tells us first, keep that next to any edit the deletion displaced. On
+    // Android the tabs have followed the note into quarantine by then.
     let typed: string | undefined;
     const ref = this.host.on("delete", file => {
-      if (file.path === path) typed = this.editors!.unsaved(path, decode(expected));
+      if (file.path === path || file.path === quarantine) typed = this.editors!.unsaved(file.path, decode(expected));
     });
     try {
       const result = await this.change(path, expected, next, quarantine);
@@ -711,7 +748,7 @@ export class Notes implements Vault {
 
   private async change(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome> {
     if (!safe(path) || !note(path, this)) throw incomplete();
-    if (expected && next && this.canAutoReplace(path) && this.editors?.isOpen(path))
+    if (expected && next && this.canUpdateOpen(path) && this.editors?.isOpen(path))
       return !quarantine && this.updateOpen(path, expected, next);
     // The native change needs a note that stays closed until it is made. A deletion may also find it at rest.
     const opened = () => !!this.editors?.isOpen(path);
@@ -833,7 +870,8 @@ export class Notes implements Vault {
       const stale = new Error("Changed during sync");
       try {
         await this.host.adapter.process(path, current => {
-          if (!same(new TextEncoder().encode(current), expected)) throw stale;
+          // Opened since: the next pass changes it in its editor.
+          if (this.editors?.isOpen(path) || !same(new TextEncoder().encode(current), expected)) throw stale;
           return value;
         });
       } catch (error) {

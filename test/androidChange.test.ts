@@ -693,3 +693,199 @@ describe("a whole Android sync", () => {
     expect(tablet.host.visible()).toEqual(["2.md", "3.md", "4.md", "5.md"]);
   });
 });
+
+// The shared rules for open notes are tested in editors.test.ts. These are about Android's adapter.
+describe("a note open on Android", () => {
+  const NOTE = "n.md", BASE = "one\n\ntwo\n\nthree\n", REMOTE = BASE.replace("one", "one from GitHub");
+  const TYPED = "typed " + BASE;
+  async function opened(base = BASE) {
+    const tablet = new Tablet(), { f, host } = tablet;
+    await f.setRemote(NOTE, base);
+    await f.setRemote("z.md", "z");
+    expect((await tablet.sync()).status).toBe("synced");
+    const app = host.show(NOTE), tab = await app.open();
+    return { tablet, f, host, app, tab, all: () => [tab.text, host.text(NOTE), f.get(NOTE)] };
+  }
+  type Opened = Awaited<ReturnType<typeof opened>>;
+  /** Acts once the plugin's intent is saved, as it has its turn with the note. */
+  function atChange({ host, f }: Opened, act: () => unknown) {
+    host.hook = (when, op, path) => {
+      if (when !== "before" || op !== "process" || path !== NOTE || !f.state?.pending) return;
+      host.hook = null;
+      return act();
+    };
+  }
+  const waits = { status: "retry", retryReason: "open", open: [NOTE] };
+  const kept = ({ host }: Opened) => [...host.nodes.values()].flatMap(n => n.file ? [text(n.file.bytes)] : []);
+
+  it("gets an update in every tab, next to what was typed", async () => {
+    const note = await opened(), { tablet, f, app, tab, all } = note, other = await app.open();
+    tab.cursor = { line: 4, ch: 5 };
+    tab.type(" typed");
+    await app.rest();
+    await f.setRemote(NOTE, REMOTE);
+    expect(await tablet.sync()).toMatchObject({ status: "synced", conflicts: [] });
+    const both = REMOTE.replace("three", "three typed");
+    expect([...all(), other.text]).toEqual([both, both, both, both]);
+    // A tab that saves later must not undo it.
+    tab.type("!");
+    await app.rest();
+    await tablet.sync();
+    expect(all()).toEqual(Array(3).fill(both.replace("typed", "typed!")));
+  });
+
+  it.each([["an update", REMOTE], ["a deletion", null]])("holds up %s while text is unsaved, and nothing else", async (_, remote) => {
+    const { tablet, f, host, app, tab } = await opened();
+    tab.type("typed ");
+    await f.setRemote(NOTE, remote);
+    await f.setRemote("z.md", "z2");
+    expect(await tablet.sync()).toMatchObject(waits);
+    expect([tab.text, host.text(NOTE), host.text("z.md"), host.held()]).toEqual([TYPED, BASE, "z2", []]);
+    expect(f.state!.pending).toBeUndefined();
+    await app.rest();
+    expect((await tablet.sync()).status).toBe("synced");
+    if (remote) { // it conflicts
+      expect(tablet.copies().map(path => [host.text(path), f.get(path)])).toEqual([[TYPED, TYPED]]);
+      expect([tab.text, host.text(NOTE), f.get(NOTE)]).toEqual([REMOTE, REMOTE, REMOTE]);
+    } else expect([tab.text, host.text(NOTE), f.get(NOTE), tablet.copies()]).toEqual([TYPED, TYPED, TYPED, []]);
+  });
+
+  it.each([["an update", REMOTE], ["a deletion", null]])("is left alone if typing starts just before %s", async (_, remote) => {
+    const note = await opened(), { tablet, f, host, tab } = note;
+    await f.setRemote(NOTE, remote);
+    atChange(note, () => tab.type("typed "));
+    expect(await tablet.sync()).toMatchObject(waits);
+    expect([tab.text, host.text(NOTE), host.held()]).toEqual([TYPED, BASE, []]);
+  });
+
+  it("waits with an update for two seconds after a save, as times are whole seconds", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_900 });
+    try {
+      const { tablet, f, host, tab } = await opened();
+      tab.type("typed ");
+      await tab.save();
+      await f.setRemote(NOTE, REMOTE);
+      vi.setSystemTime(1_800_000_001_950); // 1.95 seconds after the time of the file, 1.05 after the save
+      expect(await tablet.sync()).toMatchObject(waits);
+      expect([tab.text, host.text(NOTE)]).toEqual([TYPED, TYPED]);
+      vi.setSystemTime(1_800_000_003_000);
+      expect((await tablet.sync()).status).toBe("synced");
+      expect(host.text(NOTE)).toBe(REMOTE);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("opened just before the write waits, and is then changed in its editor", async () => {
+    const tablet = new Tablet(), { f, host } = tablet;
+    await f.setRemote(NOTE, BASE);
+    await tablet.sync();
+    const app = host.show(NOTE), { process } = host.adapter;
+    await f.setRemote(NOTE, REMOTE);
+    host.adapter.process = async (path, change) => {
+      if (!app.tabs.length) {
+        const tab = await app.open();
+        tab.cursor = { line: 4, ch: 5 };
+        tab.type(" typed");
+      }
+      return process(path, change);
+    };
+    expect(await tablet.sync()).toMatchObject(waits);
+    expect([app.tabs[0]!.text, host.text(NOTE)]).toEqual([BASE.replace("three", "three typed"), BASE]);
+    await app.rest();
+    expect((await tablet.sync()).status).toBe("synced");
+    const both = REMOTE.replace("three", "three typed");
+    expect([app.tabs[0]!.text, host.text(NOTE), f.get(NOTE)]).toEqual([both, both, both]);
+  });
+
+  it("keeps typing that goes on while Obsidian saves the update", async () => {
+    const { tablet, f, app, tab, all } = await opened(), { write } = app.io;
+    tab.cursor = { line: 4, ch: 5 };
+    await f.setRemote(NOTE, REMOTE);
+    let later: Promise<void> | undefined;
+    app.io.write = async text => { await write(text); if (!later) { tab.type(" typed"); later = tab.save(); } };
+    expect((await tablet.sync()).status).toBe("synced");
+    await later;
+    await tablet.sync();
+    expect(all()).toEqual(Array(3).fill(REMOTE.replace("three", "three typed")));
+  });
+
+  it("asks nothing about the line endings that an editor saves", async () => {
+    const crlf = BASE.replace(/\n/g, "\r\n"), { tablet, f, all } = await opened(crlf);
+    await f.setRemote(NOTE, crlf.replace("one", "one from GitHub"));
+    // run() without approvals, as automatic sync does
+    tablet.f.ports.vault = tablet.host.notes();
+    expect(await f.run()).toMatchObject({ status: "synced", approvals: [] });
+    expect(all()).toEqual([REMOTE, REMOTE, REMOTE]);
+  });
+
+  it("still says that a note with a byte order mark can't be updated", async () => {
+    const { tablet, f, host } = await opened("\uFEFFone\n");
+    await f.setRemote(NOTE, "\uFEFFtwo\n");
+    await expect(tablet.sync()).rejects.toThrow("Pending binary or BOM update");
+    expect(host.text(NOTE)).toContain("one");
+  });
+
+  it("goes from every tab when deleted at rest, and is held as before", async () => {
+    const { tablet, f, host, app } = await opened();
+    await app.open();
+    await f.setRemote(NOTE, null);
+    expect(await tablet.sync()).toMatchObject({ status: "synced", conflicts: [] });
+    expect([app.tabs, host.visible(), host.held().map(path => host.text(path)), host.watching]).toEqual([[], ["z.md"], [BASE], 0]);
+    expect((await tablet.sync(true)).status).toBe("synced");
+    expect(host.held()).toEqual([]);
+  });
+
+  describe("and typed in just after its deletion", () => {
+    async function deleted(after: (note: Opened) => unknown) {
+      const note = await opened(), { tablet, f, host, tab } = note;
+      await f.setRemote(NOTE, null);
+      at(host, "after", () => { tab.type("typed "); return after(note); });
+      expect(await tablet.sync()).toMatchObject({ status: "synced", conflicts: [{ path: NOTE }] });
+      const check = () => {
+        expect(host.visible().filter(path => path !== "z.md")).toEqual(tablet.copies());
+        expect(tablet.copies().map(path => [host.text(path), f.get(path)])).toEqual([[TYPED, TYPED]]);
+        expect(f.get(NOTE)).toBeUndefined();
+      };
+      check();
+      expect((await tablet.sync(true)).status).toBe("synced");
+      check(); // and no second copy, once Obsidian has restarted
+      expect(host.held()).toEqual([]);
+    }
+
+    it("returns as a conflict copy", () => deleted(() => {}));
+    it("returns once, if Android's watcher reports the move first", () =>
+      deleted(({ host }) => { queueMicrotask(() => host.dropHidden(host.held()[0]!)); }));
+    it("returns once, if a save reaches the held note", () => deleted(({ tab }) => { void tab.save(); }));
+    it("returns once, if a save is still on its way there as the tab closes", () => deleted(({ host, tab }) => {
+      host.hook = (when, op) => { if (when === "before" && op === "append") void tab.save(); };
+    }));
+    it("returns if Obsidian can't be asked and only the watcher tells it", () => deleted(({ host }) => {
+      host.adapter.append = async () => { throw new Error("EIO"); };
+      setTimeout(() => host.dropHidden(host.held()[0]!), 100);
+    }));
+  });
+
+  it("loses no saved text to a stop at any point of a conflicting update", async () => {
+    const begin = async (stopAt = -1) => {
+      const note = await opened();
+      note.tab.type("typed ");
+      await note.app.rest();
+      await note.f.setRemote(NOTE, REMOTE);
+      const { write } = note.app.io;
+      note.app.io.write = text => note.tablet.effect("write", () => write(text));
+      Object.assign(note.tablet, { armed: true, stopAt });
+      return note;
+    };
+    const probe = await begin();
+    await probe.tablet.sync();
+    expect(probe.tablet.trace).toContain("after write");
+    for (let i = 0; i < probe.tablet.trace.length; i++) {
+      const note = await begin(i), where = `${i} ${probe.tablet.trace[i]}`;
+      await note.tablet.crash();
+      expect(kept(note), where).toContain(TYPED);
+      expect((await note.tablet.sync(true)).status, where).toBe("synced");
+      const ours = note.host.visible().map(path => [note.host.text(path), note.f.get(path)]);
+      expect(ours, where).toContainEqual([TYPED, TYPED]);
+      expect(ours, where).toContainEqual([REMOTE, REMOTE]);
+    }
+  });
+});

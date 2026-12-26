@@ -622,7 +622,7 @@ export async function reconcile(input: Ports, options: Options): Promise<Outcome
       const intent = rescue ? { ...pending, quarantine: undefined } : pending;
       if (complete) {
         state = protect(ports, update(state, action.after), action, pending.beforeHash);
-        state = written(ports, state, path, pending.afterHash);
+        state = written(ports, state, path, rescue?.written ? await blobSha(rescue.written) : pending.afterHash);
         if (copy) state = enqueue(state, { path, copy });
       }
       await store.save(complete ? state : { ...state, pending: intent });

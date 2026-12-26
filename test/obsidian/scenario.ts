@@ -10,8 +10,8 @@ export let github: FakeGitHub;
 let devices: Device[];
 
 /** Starts a device of the running test. Its name must be unique within the test. */
-export async function device(name: string) {
-  const d = new Device(name, github);
+export async function device(name: string, before?: string) {
+  const d = new Device(name, github, before);
   devices.push(d);
   await d.start();
   return d;

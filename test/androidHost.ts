@@ -1,5 +1,7 @@
 import type { Vault } from "obsidian";
+import type { Editors } from "../src/sync/editors";
 import { Notes } from "../src/sync/vault";
+import { obsidian } from "./obsidianTabs";
 
 // Obsidian's page load. Saves and editors do not outlive it.
 let session = 1_700_000_000_000;
@@ -41,7 +43,7 @@ export class AndroidHost {
   private children(path: string) {
     return [...this.nodes.values()].filter(n => parent(n.path).toLowerCase() === path.toLowerCase() && n.path);
   }
-  private enter<T>(call: () => Promise<T>): Promise<T> {
+  enter<T>(call: () => Promise<T>): Promise<T> {
     if (!this.serial) return call();
     const run = this.queue.then(call);
     this.queue = run.catch(() => {});
@@ -78,6 +80,40 @@ export class AndroidHost {
   visible() { return [...this.nodes.values()].filter(n => n.file && !hidden(n.path)).map(n => n.path).sort(); }
   held() { return [...this.nodes.values()].filter(n => hidden(n.path) && n.path.endsWith(".held")).map(n => n.path); }
 
+  /**
+   * Opens a note in Obsidian's tabs, as its mobile adapter keeps them: they follow the note when it
+   * is renamed. Obsidian drops a hidden file, unsaved text included, once it looks at it again: after
+   * any write of its own, or when Android's file watcher reports the move.
+   */
+  show(path: string) {
+    let at = path, mtime = 1000;
+    const now = () => Math.floor(Date.now() / 1000) * 1000; // whole seconds
+    const app = obsidian(path, {
+      queue: call => this.enter(call),
+      known: () => ({ mtime, size: this.bytes(at)?.length ?? NaN }),
+      read: async () => this.text(at)!,
+      write: async text => { this.put(at, text); mtime = now(); this.dropHidden(at); },
+      age: () => { mtime = Date.now() - 60000; },
+    });
+    this.editors = app.editors;
+    this.tabs = {
+      file: app.file,
+      moved: to => { app.file.path = at = to; },
+      written: () => { mtime = now(); app.look(); },
+      gone: () => { for (const tell of [...this.deletions]) tell({ path: at }); app.gone(); },
+    };
+    return app;
+  }
+  editors?: Editors;
+  private tabs?: { file: { path: string; stat: object }; moved(to: string): void; written(): void; gone(): void };
+  private deletions = new Set<(file: { path: string }) => void>();
+  /** Obsidian looks at a file, and drops it if it is hidden. */
+  dropHidden(path: string) {
+    if (!hidden(path) || this.tabs?.file.path !== path) return;
+    this.tabs.gone();
+    this.tabs = undefined;
+  }
+
   /** The owner gives a file or folder another spelling within Obsidian. */
   respell(from: string, to: string) {
     const moved = [...this.nodes.values()].filter(n => n.path === from || n.path.startsWith(from + "/"));
@@ -89,7 +125,7 @@ export class AndroidHost {
       for (const tell of [...this.listeners]) tell({ path: node.path }, old);
     }
   }
-  get watching() { return this.listeners.size; }
+  get watching() { return this.listeners.size + this.deletions.size; }
 
   // Obsidian saving an editor: open or create by name, empty, then write.
   save(path: string, value: string, middle: Promise<unknown> = Promise.resolve()) {
@@ -124,8 +160,15 @@ export class AndroidHost {
     process: (path: string, fn: (text: string) => string) => this.change("process", path, () => {
       const { file } = this.need(path);
       const next = fn(new TextDecoder().decode(file!.bytes));
+      if (next === new TextDecoder().decode(file!.bytes)) return next;
       file!.bytes = new TextEncoder().encode(next);
+      if (this.tabs?.file.path === path) this.tabs.written();
       return next;
+    }),
+    append: (path: string, text: string) => this.change("append", path, () => {
+      const file = this.need(path).file!;
+      file.bytes = new Uint8Array([...file.bytes, ...new TextEncoder().encode(text)]);
+      this.dropHidden(path);
     }),
     mkdir: (path: string) => this.change("mkdir", path, () => {
       this.room(path);
@@ -147,6 +190,7 @@ export class AndroidHost {
         n.path = to + n.path.slice(old.length);
         this.nodes.set(n.path.toLowerCase(), n);
       }
+      if (this.tabs?.file.path === old) this.tabs.moved(to);
       if (this.follows) this.followed.add(to);
       if (this.lag) {
         this.stale.add(old);
@@ -159,8 +203,12 @@ export class AndroidHost {
     adapter: this.adapter,
     getAllLoadedFiles: () => [...this.stale, ...[...this.nodes.values()].map(n => n.path)
       .filter(path => !hidden(path) || this.followed.has(path))].map(path => ({ path })),
-    on: (_: "rename", call: (file: { path: string }, oldPath: string) => void) => { this.listeners.add(call); return call; },
-    offref: (call: (file: { path: string }, oldPath: string) => void) => { this.listeners.delete(call); },
+    getFileByPath: (path: string) => this.tabs?.file.path === path ? this.tabs.file : null,
+    on: (event: "rename" | "delete", call: (file: { path: string }, oldPath?: string) => void) => {
+      (event === "delete" ? this.deletions : this.listeners).add(call);
+      return call;
+    },
+    offref: (call: (file: { path: string }, oldPath?: string) => void) => { this.listeners.delete(call); this.deletions.delete(call); },
     createFolder: (path: string) => this.change("create", path, () => {
       this.room(path);
       if (this.node(path)) throw new Error("Folder already exists.");
@@ -179,10 +227,12 @@ export class AndroidHost {
     this.stale.clear();
     this.followed.clear();
     this.listeners.clear();
+    this.deletions.clear();
+    this.editors = this.tabs = undefined;
     return this.notes();
   }
   /** Another sync in the same run of Obsidian. */
   notes() {
-    return new Notes(this.host as unknown as Vault, null);
+    return new Notes(this.host as unknown as Vault, null, undefined, this.editors);
   }
 }

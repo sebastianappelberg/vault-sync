@@ -19,6 +19,10 @@ export interface AndroidVault {
   unchanged(path: string, expected: Uint8Array): Promise<boolean>;
   /** Obsidian lists a file or folder at this path, in any spelling. */
   indexed(path: string): boolean;
+  /** Have Obsidian move the note, if it is not open or at rest just before. False if nothing was asked. */
+  move(path: string, place: string, expected: Uint8Array): Promise<boolean>;
+  /** Obsidian's tabs follow a moved note. Have them drop it, as they do a deleted one. */
+  close(place: string): Promise<void>;
   /** Notice Obsidian giving the path or a folder above it another spelling. */
   watchSpelling(path: string): { changed(): boolean; stop(): void };
 }
@@ -80,13 +84,18 @@ export async function deleteAndroid(vault: AndroidVault, place: string, path: st
     // creates the note again at its path, where the next scan finds it. One that
     // still has the note open reaches the held file, which reclaim watches.
     let failed = false;
-    try { await vault.adapter.rename(path, place); } catch { failed = true; }
+    try { if (!await vault.move(path, place, expected)) return false; } catch { failed = true; }
     let item: Awaited<ReturnType<typeof inspect>>;
     try {
       // Scans stop while Obsidian still lists a missing note. Give it a moment.
       for (let i = 0; !failed && i < 40 && vault.indexed(path) && await vault.absent(path); i++)
         await new Promise(resolve => setTimeout(resolve, 50));
       item = await inspect(vault, place);
+      // A tab may save on its way out. So look only once it has gone.
+      if (item && item !== "folder") {
+        await vault.close(place);
+        item = await inspect(vault, place);
+      }
     } catch { throw uninspected(place, path); }
     if (!item) {
       if (failed) return "refused";

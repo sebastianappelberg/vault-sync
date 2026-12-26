@@ -76,10 +76,12 @@ export class Device {
   private exited?: Promise<unknown>;
   private call?: Awaited<ReturnType<typeof attach>>;
 
-  constructor(readonly name: string, private github: FakeGitHub) {
+  /** Code given as before runs ahead of the plugin's own, where Obsidian loads it. */
+  constructor(readonly name: string, private github: FakeGitHub, before = "") {
     const plugin = join(this.vault, ".obsidian/plugins", PLUGIN);
     mkdirSync(plugin, { recursive: true });
     for (const file of ["main.js", "manifest.json", "styles.css"]) copyFileSync(join(repoRoot, file), join(plugin, file));
+    if (before) writeFileSync(join(plugin, "main.js"), before + readFileSync(join(repoRoot, "main.js"), "utf8"));
     writeFileSync(join(this.vault, ".obsidian/community-plugins.json"), JSON.stringify([PLUGIN]));
   }
 
