@@ -2,16 +2,14 @@
 
 Use only synthetic files, one disposable vault per device and one dedicated private GitHub repository. Keep other sync tools and outside editors off. Use the same data for both rounds. Stop and save separate copies if anything unexpected changes. The [optional reference](#optional-reference) is for troubleshooting.
 
-**iPhone and iPad can't sync yet.** With 0.3.17, run these trials with Android as the mobile device. Everything here about iPhone and iPad, including **Share / Save copy**, describes the upcoming iOS support and applies only from the first version whose release notes say it syncs on iOS. Until then only [Diagnostics](device-test-checklist.md) runs there.
-
 ## Round 1 — Everyday sync
 
-Use current Obsidian with default vault settings on a Mac (local APFS on the home volume), Windows (local NTFS subfolder) and at least one mobile device:
+Use Obsidian 1.11.4 or later with default vault settings (a custom configuration folder is fine) on a Mac (local APFS on the home volume), Windows (local NTFS subfolder) and at least one mobile device:
 
 - **Android:** a vault in internal shared storage under `/storage/emulated/0/`.
-- **iPhone or iPad (not with 0.3.17):** a vault in local **On My iPhone** or **On My iPad** storage, never in iCloud Drive, which the plugin refuses. Create the vault with **Store in iCloud** off. The Files app then shows it under **On My iPhone → Obsidian** (or **On My iPad**). Deleting the Obsidian app also deletes these vaults.
+- **iPhone or iPad:** a vault in local **On My iPhone** or **On My iPad** storage, never in iCloud Drive, which the plugin refuses. Create the vault with **Store in iCloud** off. The Files app then shows it under **On My iPhone → Obsidian** (or **On My iPad**). Deleting the Obsidian app also deletes these vaults.
 
-"The mobile device" below means either. With both, do its steps on each. Install [Forge Vault Sync 0.3.17](#installation-and-status) on every device for both rounds, or on all of them the first version with iOS support if you include an iPhone or iPad. Initialize `main` with a README.
+"The mobile device" below means either. With both, do its steps on each. Install the same version of [Forge Vault Sync](#installation-and-status) on every device for both rounds. Initialize `main` with a README.
 
 1. **Connect the desktops independently.** On the Mac, enter `owner/repository` under **Private repository** in Forge Vault Sync settings. Choose **Create key** (366 days). On GitHub manually choose **Only select repositories**, select just the test repository and check Contents read and write access. Enter the key under **Separate sync key**, name the device and choose **Verify and connect**. Connect Windows to the same repository with its own key and a distinct name.
 2. **Add the mobile device from the Mac.** In the connected Mac vault, choose **Settings → Forge Vault Sync → Add a device** or run **Add a device** from the command palette. **Create setup link** displays an encrypted link and QR code. Use the mobile device’s camera to scan the QR code. If it can’t scan or the link won’t open, go to **Settings → Forge Vault Sync → Add a device** in the disconnected mobile vault and paste the encrypted link. On the Mac, choose **Show separate code**. Keep the two parts private and separate. Enter the code on the mobile device and choose **Review setup**. Confirm the repository and a distinct device name, then **Verify and connect**. Automatic sync should still be off and no notes should have moved.
@@ -35,7 +33,7 @@ Record OS, Obsidian and plugin versions, unexpected behavior and sanitized messa
 
 ### Installation and status
 
-Use [BRAT](../README.md#install-with-brat) only after the 0.3.17 release is published. For a local 0.3.17 build copy `main.js`, `manifest.json` and `styles.css` to `.obsidian/plugins/forge-vault-sync/` in each vault and enable the plugin. Verification checks write access with an unreferenced empty Git blob. Without secret storage, re-enter the key for the same repository after restarting. Keep diagnostics on a separate test repository and key.
+The plugin requires Obsidian 1.11.4 or later, whose secret storage keeps the key. [Install it](../README.md#installation) from **Settings → Community plugins → Browse**. For a manual install or a local build, copy `main.js`, `manifest.json` and `styles.css` to `<config-folder>/plugins/forge-vault-sync/` in each vault and enable the plugin. `<config-folder>` is the vault's configuration folder: `.obsidian`, or the custom one you chose. If you later switch away from a custom folder whose name doesn't start with a dot, move the old folder out of the vault or delete it before the next sync. Otherwise its contents, including plugin settings, would sync to GitHub. **Verify and connect** checks write access with an unreferenced empty Git blob. Keep [Diagnostics](device-test-checklist.md) on a separate test repository and key.
 
 For independent revocation, create a separate key on each device. If GitHub reports an expiry date, the plugin warns when 14 days or fewer remain. Use **Renew sync key** and **Verify and connect** for the same repository to preserve sync history. Replace a shared key on every device using it before revoking the old one.
 
@@ -65,7 +63,7 @@ Recovery versions and pending work live in device IndexedDB. They can include de
 
 ### Desktop compatibility
 
-Keep a fixed vault root, default settings and a small vault with no links. The plugin scans snapshots and reads eligible notes into memory. Avoid changes by other programs on the same device during sync.
+Keep a fixed vault root, default settings (apart from a custom configuration folder, if you use one) and a small vault with no links. The plugin scans snapshots and reads eligible notes into memory. Avoid changes by other programs on the same device during sync.
 
 | Desktop | New notes | Note updates and deletions | New PDFs and EPUBs |
 | --- | --- | --- | --- |
@@ -96,7 +94,7 @@ For a new nonempty root note or selected PDF/EPUB, **Sync now** uses the bundled
 
 During transfer the private directory and file have deny-delete ACLs from creation to block renaming either into the vault. The producer also verifies the append-only flag and a single link before accepting data. After the last write it clears the file’s append-only flag and retains write and append denial. A failed transfer can leave the file locked and the directory retains its delete restriction until cleanup.
 
-Each attempt uses a new private folder, described next. A stopped attempt can leave a hidden `0600` protected partial or complete plaintext copy there, so budget up to the file size per attempt. The plugin never truncates a moved source. Avoid sensitive data in this test build.
+Each attempt uses a new private folder, described next. A stopped attempt can leave a hidden `0600` protected partial or complete plaintext copy there, so budget up to the file size per attempt. The plugin never truncates a moved source. If your notes are sensitive, check [what can remain](#macos-private-folder) there after an interrupted sync.
 
 ### macOS private folder
 

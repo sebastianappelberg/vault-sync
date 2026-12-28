@@ -2,23 +2,42 @@
 
 An Obsidian plugin for syncing notes and optional library files through a private GitHub repository.
 
-**Testing only.** Use synthetic files in disposable vaults and a dedicated private repository. The [two device trials](docs/manual-sync.md) cover everyday sync on Mac, Windows and Android, then recovery and an interrupted library transfer. Real-device behavior still needs confirmation.
+**Keep an independent backup** of your vault, made before you connect an existing vault and before you approve any removals. Sync is not a backup.
 
-**iPhone and iPad can't sync yet.** Version 0.3.17 supports only [Diagnostics](docs/device-test-checklist.md) there. What this page and the trials say about sync on iPhone and iPad describes the upcoming iOS support.
+Note sync includes visible notes, small attachments and deletions. Paths that start with a dot and the vault's Obsidian configuration folder (`.obsidian` or a custom one) stay out. **Automatic note sync on this device** starts off. Enable it for startup, foreground return, reconnect, settled edits and periodic checks. **Show sync status** opens a live view on demand. Use **Sync now** for reviews and library transfers.
 
-Note sync includes visible notes, small attachments and deletions. Hidden paths such as `.obsidian` stay out. **Automatic note sync on this device** starts off. Enable it for startup, foreground return, reconnect, settled edits and periodic checks. **Show sync status** opens a live view on demand. Use **Sync now** for reviews and library transfers.
+**If your configuration folder's name doesn't start with a dot,** such as `obsidian-config`, and you later switch Obsidian to another one, move the old folder out of the vault or delete it before the next sync. It is an ordinary visible folder from then on, so its contents, including plugin settings, would sync to GitHub.
 
-Supported Macs and Windows PCs can create, update and remove notes automatically. Linux automatically creates root notes only. Android, iPhone and iPad create notes, update existing plain UTF-8 notes without a BOM and hold deleted files until a sync after restart. On iPhone and iPad the vault must be stored locally, under **On My iPhone** or **On My iPad**. Vaults in iCloud Drive are refused. See [desktop requirements](docs/manual-sync.md#desktop-compatibility) and [Android and iOS recovery](docs/manual-sync.md#android-and-ios-recovery).
+## Installation
+
+Forge Vault Sync requires Obsidian **1.11.4** or later.
+
+1. In Obsidian, open **Settings → Community plugins → Browse** and search for **Forge Vault Sync**.
+2. Choose **Install**, then **Enable**.
+
+To install it by hand instead, download `main.js`, `manifest.json` and `styles.css` from this repository's latest GitHub Release into `<config-folder>/plugins/forge-vault-sync/` in your vault, where `<config-folder>` is `.obsidian` unless you changed it. Restart Obsidian and enable the plugin under **Settings → Community plugins**.
+
+## Platform support
+
+| Platform | Vault location | What syncs automatically |
+| --- | --- | --- |
+| macOS | Local APFS, on the same volume as your home folder | Note creation, updates and deletions |
+| Windows | Local NTFS, in a folder below the drive root | Note creation, updates and deletions |
+| Linux | Local filesystem | Uploads and new notes at the vault root. Pulled notes in subfolders, updates and deletions are manual |
+| Android | Internal shared storage | Note creation, updates and deletions |
+| iPhone and iPad | Local **On My iPhone** or **On My iPad** storage. Vaults in iCloud Drive are refused | Note creation, updates and deletions |
+
+On Android, iPhone and iPad, only plain UTF-8 files without a BOM can be updated in place, and deleted notes are kept in a hidden folder until the first sync after Obsidian restarts. See [desktop requirements](docs/manual-sync.md#desktop-compatibility) and [Android and iOS recovery](docs/manual-sync.md#android-and-ios-recovery).
 
 ## Connect devices
 
-In Forge Vault Sync settings, enter the **Private repository** and choose **Create key**. On GitHub manually choose **Only select repositories** and limit the key to the test repository. Enter it under **Separate sync key** and choose **Verify and connect**. **Renew sync key** preserves history for the same repository.
+Create a private GitHub repository with a README on `main`. A repository without a commit won't work. In Forge Vault Sync settings, enter the **Private repository** and choose **Create key**. On GitHub manually choose **Only select repositories** and limit the key to that repository. Enter it under **Separate sync key** and choose **Verify and connect**. **Renew sync key** preserves history for the same repository.
 
-Each device can have its own key. To share one instead, choose **Settings → Forge Vault Sync → Add a device** in the connected vault (also available from the command palette) and follow [the setup steps in round 1](docs/manual-sync.md#round-1--everyday-sync). Keep the encrypted link or QR and the separate code private and apart. Never include either in reports. Together they remain reusable while the key works. Revocation affects all devices using it.
+Each device can have its own key. To share one instead, choose **Settings → Forge Vault Sync → Add a device** in the connected vault (also available from the command palette) and follow [the setup steps](docs/manual-sync.md#round-1--everyday-sync) (step 2 there). Keep the encrypted link or QR and the separate code private and apart. Never include either in reports. Together they remain reusable while the key works. Revocation affects all devices using it.
 
 ## Recovery
 
-Keep an independent backup before upgrading or approving removals. Vaults first synced with 0.3.10 or earlier may need a [fresh start](docs/manual-sync.md#upgrading-to-0312-or-later). [Review unexpected changes](docs/manual-sync.md#bulk-review-and-history) against that backup and `main`. Cancel if unsure. After a restart, open **Note conflicts → Review** in plugin settings on the device that reported the conflict. **Recovery versions → Inspect** lets you [save recorded versions offline](docs/manual-sync.md#recovering-an-uncertain-write) before restoring anything.
+Keep an independent backup before connecting an existing vault, upgrading or approving removals. Vaults first synced with 0.3.10 or earlier may need a [fresh start](docs/manual-sync.md#upgrading-to-0312-or-later). [Review unexpected changes](docs/manual-sync.md#bulk-review-and-history) against that backup and `main`. Cancel if unsure. After a restart, open **Note conflicts → Review** in plugin settings on the device that reported the conflict. **Recovery versions → Inspect** lets you [save recorded versions offline](docs/manual-sync.md#recovering-an-uncertain-write) before restoring anything.
 
 ## Optional library sync
 
@@ -28,17 +47,26 @@ PDFs, EPUBs and new attachments of at least 20 MiB go to private releases tagged
 
 Android, iPhone and iPad upload and download PDFs and EPUBs up to 20 MiB. Larger files must be uploaded from a computer, and larger downloads there need manual placement. Supported Macs and Windows PCs can place new PDFs and EPUBs even in subfolders. Linux can place them at the vault root. See [library recovery](docs/manual-sync.md#library-recovery) for interrupted transfers and verification.
 
-## Install with BRAT
+## Network and privacy
 
-The trials use **0.3.17**. BRAT can install this build only after its GitHub release is published. Until then, use the [local installation steps](docs/manual-sync.md#installation-and-status).
+- **GitHub only:** the plugin sends requests only to `api.github.com` and `uploads.github.com`, to sync with your own private repository. GitHub may redirect a library download to its own file storage. **Create key** opens GitHub's key page in your browser.
+- **Your key:** you need a GitHub account and a fine-grained personal access token limited to that repository. The token is kept in Obsidian's secret storage, not in the plugin's settings file. It leaves the device only in requests to GitHub, or encrypted in a setup link you create with **Add a device**.
+- **Your files:** they are stored in the repository as ordinary files, without end-to-end encryption. Commit messages include the device name you choose.
+- **Nothing else:** no telemetry, analytics, ads, external servers or other third-party accounts.
 
-1. In Obsidian, install and enable **BRAT** from the community plugins.
-2. Run **BRAT: Add a beta plugin for testing** and enter this repository's `owner/name` as shown on GitHub.
-3. Enable **Forge Vault Sync** under Settings → Community plugins.
+## Desktop system helpers
+
+Obsidian's plugin API can't lock files or replace them atomically. On desktop, the plugin therefore runs programs from fixed system locations to change vault files safely. It starts them directly with scripts bundled in the plugin and never builds a shell command from file names or note content.
+
+- **macOS:** `/usr/bin/osascript` (JavaScript for Automation). It also uses a private folder **outside the vault**, `~/Library/Application Support/forge-vault-sync` (mode `0700`), to stage new versions and hold replaced ones. After an interrupted sync, note text [can remain there](docs/manual-sync.md#macos-private-folder).
+- **Windows:** the built-in `powershell.exe`, for Win32 file locks.
+- **Linux:** `/usr/bin/gnuln`, `/usr/bin/python3` or `/usr/bin/ln`, to create files without overwriting. `/usr/bin/python3` also removes empty folders.
+
+On Android, iPhone and iPad the plugin uses only Obsidian's public API and starts no other programs.
 
 ## Optional reference
 
-[Diagnostics](docs/device-test-checklist.md) uses a separate disposable repository and key.
+[Diagnostics](docs/device-test-checklist.md) checks what the plugin needs on a device. It uses a separate disposable repository and key, and syncing doesn't need it.
 
 ## Development
 
@@ -73,7 +101,7 @@ Android and iOS aren't covered. Some tests run Obsidian's mobile adapter on a de
 Merge a version bump to `main`; the rest runs by itself. To bump, run `npm version <new-version> --no-git-tag-version`, which updates `package.json`, `package-lock.json`, `manifest.json` and `versions.json`, and commit the result. Don't push a tag: the release creates it.
 
 1. The **Test** workflow runs on Linux and Windows and waits for **Test macOS**. If no Mac runner starts those tests within 5 minutes, they count as passing, with a warning. If a Mac starts them in time, they must pass. To try the Mac again, re-run **Test macOS** first, then **Test**.
-2. When **Test** passes on `main` and the manifest version has no release yet, the **Release** workflow builds the tested commit and publishes `main.js`, `manifest.json` and `styles.css` as a release named after that version, which is what BRAT installs. The release notes say so if the version wasn't tested on macOS. For other merges it does nothing.
+2. When **Test** passes on `main` and the manifest version has no release yet, the **Release** workflow builds the tested commit and publishes `main.js`, `manifest.json` and `styles.css` as a GitHub Release named after that version. Obsidian's Community Plugins install and update the plugin from these releases. The release notes say so if the version wasn't tested on macOS. For other merges it does nothing.
 
 If the macOS tests turn out to fail only after the release, fix the problem in a new version. Published files never change: a version that already has a release is not published again.
 
