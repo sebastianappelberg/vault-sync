@@ -47,7 +47,7 @@ export default class VaultSyncPlugin extends Plugin {
   }
 
   private startAuto() {
-    if (this.disposed || !(Platform.isDesktopApp || Platform.isAndroidApp)) return;
+    if (this.disposed || !(Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp)) return;
     const changed = (file: { path: string }, old?: string) => {
       if (visible(file.path) || (old && visible(old))) this.scheduler.edit();
     };
@@ -199,7 +199,7 @@ class VaultSyncSettingTab extends PluginSettingTab {
     if (open) {
       new Setting(containerEl)
         .setName("Add a device")
-        .setDesc("In the connected vault, create a QR code or encrypted link. If your tablet can’t scan the QR code, paste the link here on the tablet. Share the setup code separately.")
+        .setDesc("In the connected vault, create a QR code or encrypted link. If your phone or tablet can’t scan the QR code, paste the link here on the phone or tablet. Share the setup code separately.")
         .addButton(b => b.setButtonText("Add a device").onClick(() => open(() => this.display())));
     }
     setup(containerEl.createDiv(), this.plugin);

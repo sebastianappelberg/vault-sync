@@ -3,13 +3,20 @@ import { SyncError } from "../sync/error";
 import { sha256Hex } from "../sync/hash";
 import type { RecordEntry } from "./index";
 
+/** iOS moves the app's container to a new UUID when it updates. Name the vault without it. */
+export function stableRoot(root: string) {
+  const match = /^\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/(Documents\/.+)$/
+    .exec(root.replace(/^file:\/\//, "").replace(/^\/private(?=\/)/, ""));
+  return match ? "ios-local://" + match[1] : root;
+}
+
 // Keep binary data out of the note journal. Each strict transaction clones at
 // most one range. Its key, bytes and checksum are committed together.
 export class Chunks {
   readonly binding: string;
   private slot: string;
   constructor(target: Connection, root: string, path: string, entry: RecordEntry, id: number) {
-    this.slot = JSON.stringify([target.id, target.generation, root, path]);
+    this.slot = JSON.stringify([target.id, target.generation, stableRoot(root), path]);
     this.binding = JSON.stringify([this.slot, entry.asset, id, entry.sha256, entry.size]);
   }
 

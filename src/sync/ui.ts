@@ -14,6 +14,19 @@ import { conflictSetting } from "./conflicts";
 import { Editors } from "./editors";
 import { Notes } from "./vault";
 
+async function shareCopy(filename: string, bytes: Uint8Array) {
+  try {
+    const file = new File([bytes.slice().buffer], filename, { type: "application/octet-stream" });
+    if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: filename });
+      return;
+    }
+  } catch (error) {
+    if ((error as { name?: string } | null)?.name === "AbortError") return; // the owner closed the share sheet
+  }
+  new Notice("Couldn’t share this copy. If a text preview is shown, use Select for copying and paste it elsewhere. Otherwise save this version on a computer.", 10000);
+}
+
 function versionView(modal: Modal, urls: string[], label: string, filename: string, bytes: Uint8Array) {
   const section = modal.contentEl.createEl("details");
   section.createEl("summary", { text: label });
@@ -23,6 +36,9 @@ function versionView(modal: Modal, urls: string[], label: string, filename: stri
     urls.push(url);
     const link = section.createEl("a", { text: "Download copy", href: url });
     link.download = filename;
+    // iOS may ignore the download link. Its share sheet can save to Files.
+    const canShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
+    if (canShare) section.createEl("button", { text: "Share / Save copy" }).onclick = () => shareCopy(filename, bytes);
     try {
       const value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       const preview = section.createEl("textarea");
@@ -30,7 +46,7 @@ function versionView(modal: Modal, urls: string[], label: string, filename: stri
       preview.rows = 10;
       preview.value = value;
       section.createEl("button", { text: "Select for copying" }).onclick = () => { preview.focus(); preview.select(); };
-    } catch { section.createEl("p", { text: "Binary version. Use the download link." }); }
+    } catch { section.createEl("p", { text: canShare ? "Binary version. Use the download link or Share / Save copy." : "Binary version. Use the download link." }); }
   };
 }
 
@@ -194,8 +210,9 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
         }
         if (!plugin.autoEnabled()) { outcome = "cancelled"; return; }
       } else new Notice("Checking vault and GitHub…");
-      if (!Platform.isDesktopApp && !Platform.isAndroidApp) throw new SyncError("Desktop and Android only.");
-      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null, manualPulls ? "manual" : undefined, new Editors(plugin.app));
+      if (!(Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp)) throw new SyncError("Desktop, Android and iOS only.");
+      const platform = Platform.isDesktopApp ? manualPulls ? "manual" : undefined : Platform.isIosApp ? "ios" : "android";
+      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null, platform, new Editors(plugin.app));
 
       let notice: Notice | undefined;
       try {
@@ -342,7 +359,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
       }
     }));
   if (existing) {
-    if (Platform.isDesktopApp || Platform.isAndroidApp) {
+    if (Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp) {
       new Setting(container).setName("Automatic note sync on this device")
         .setDesc("Starts immediately. Includes attachments and deletions. Use Sync now below to review held files and paused changes, see skipped paths or transfer library files. Automatic sync resumes once reviews are resolved.")
         .addToggle(toggle => toggle.setValue(plugin.autoEnabled()).onChange(value => {
@@ -352,7 +369,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
     }
     const { selection, save } = preferences(plugin, existing.generation);
     new Setting(container).setName("Library on this device")
-      .setDesc("Opting in uploads existing PDFs, EPUBs and new files ≥20 MiB in scope to private GitHub releases on Sync now. Assets are retained after deletion. Android uploads books up to 20 MiB.")
+      .setDesc("Opting in uploads existing PDFs, EPUBs and new files ≥20 MiB in scope to private GitHub releases on Sync now. Assets are retained after deletion. Android and iOS upload books up to 20 MiB.")
       .addDropdown(d => d.addOptions({ none: "Off", chosen: "Chosen folders", all: "All files" })
         .setValue(selection.mode).onChange(mode => { selection.mode = mode as Selection["mode"]; save(); }));
     new Setting(container).setName("Chosen folders")

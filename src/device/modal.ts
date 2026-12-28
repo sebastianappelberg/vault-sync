@@ -6,7 +6,7 @@ import { connection } from "../sync/store";
 import { action, createSetup, setupLink, unlock, type Credentials } from "./link";
 
 export function registerDeviceSetup(plugin: VaultSyncPlugin) {
-  if (!Platform.isDesktopApp && !Platform.isAndroidApp) return;
+  if (!(Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp)) return;
   let active: DeviceModal | undefined;
   plugin.register(() => active?.close());
   function open(link?: string, onConnected?: () => void) {

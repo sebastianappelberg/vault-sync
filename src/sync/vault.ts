@@ -66,8 +66,17 @@ export class Notes implements Vault {
     this.root = (host.adapter as Files["adapter"] & { getFullPath(p: string): string }).getFullPath("");
     if (!this.root) throw incomplete();
     if (host.configDir !== ".obsidian") throw new SyncError("Use the default .obsidian configuration folder.");
-    // Android support is limited to emulated shared storage, without filesystem links.
-    if (!disk && !/^\/storage\/emulated\/\d+\//.test(this.absolute("").replace(/^file:\/\//, ""))) throw new SyncError("Use Android internal shared storage.");
+    if (disk) return;
+    const raw = this.absolute("").replace(/^file:\/\//, "");
+    if (this.platform === "ios") {
+      // Only the app's own Documents folder. iCloud Drive syncs and evicts files by itself.
+      if (/(^|\/)\.\.(\/|$)/.test(raw) || /[\x00-\x1f]/.test(raw) ||
+          !/^(?:\/private)?\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/Documents\/[^/]/.test(raw))
+        throw new SyncError("Use an On My iPhone or On My iPad vault, not iCloud Drive.");
+    } else if (!/^\/storage\/emulated\/\d+\//.test(raw)) {
+      // Android support is limited to emulated shared storage, without filesystem links.
+      throw new SyncError("Use Android internal shared storage.");
+    }
   }
   pathKey(path: string) { return path.normalize("NFC").toUpperCase().toLowerCase(); }
   private absolute(path: string) {
@@ -131,11 +140,11 @@ export class Notes implements Vault {
     return this.canWindowsReplace(path) || this.canMacReplace(path);
   }
 
-  // Notes whose move Android refused this sync. They wait for the owner.
+  // Notes whose move Android or iOS refused this sync. They wait for the owner.
   private refused = new Set<string>();
 
-  private canAndroidDelete(path: string) {
-    return !this.disk && this.platform === "android" && safe(path) && note(path, this) && !this.refused.has(path);
+  private canMobileDelete(path: string) {
+    return !this.disk && (this.platform === "android" || this.platform === "ios") && safe(path) && note(path, this) && !this.refused.has(path);
   }
 
   private get android(): AndroidVault {
@@ -176,7 +185,7 @@ export class Notes implements Vault {
   }
 
   async quarantine({ path, expected, bytes }: LocalAction) {
-    if (expected && !bytes && this.canAndroidDelete(path)) return prepareAndroid(this.android);
+    if (expected && !bytes && this.canMobileDelete(path)) return prepareAndroid(this.android);
     // Nothing moves when an open note changes in its editor.
     if (bytes && this.editors?.isOpen(path)) return undefined;
     return expected && this.canMacReplace(path) ? prepareMac(this.root) : undefined;
@@ -219,7 +228,7 @@ export class Notes implements Vault {
           return fifo = true;
         }).then(() => { if (!over) next(); }, reject), 50);
       };
-      if (this.disk) next(); // Android's shared storage has no FIFOs
+      if (this.disk) next(); // neither Android's shared storage nor an iOS vault has FIFOs
     });
     try {
       await Promise.race([watch, this.host.adapter.process(path, text => {
@@ -452,7 +461,7 @@ export class Notes implements Vault {
     return temp;
   }
 
-  // Android exposes no conditional rename. Stage outside the synced namespace.
+  // Mobile exposes no conditional rename. Stage outside the synced namespace.
   // Replay durable chunks into a new file, leaving any interrupted output alone.
   async stage(size: number, transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
     progress: (message: string) => void) {
@@ -617,7 +626,7 @@ export class Notes implements Vault {
   preflight(actions: LocalAction[]) {
     const canRemove = (a: LocalAction) => a.kind === "removeEmptyFolder"
       ? this.canRemoveEmptyFolder(a.path)
-      : !!a.expected && (this.canAutoReplace(a.path) || this.canAndroidDelete(a.path));
+      : !!a.expected && (this.canAutoReplace(a.path) || this.canMobileDelete(a.path));
     const pendingRemovals = () => actions.filter(a => !a.bytes && !canRemove(a)).map(a => a.path);
     for (const { kind, path, expected, bytes } of actions) {
       if (kind === "removeEmptyFolder") {
@@ -629,7 +638,7 @@ export class Notes implements Vault {
       }
       if (!safe(path) || !note(path, this)) throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
       if (!bytes) {
-        if (expected && (this.canAutoReplace(path) || this.canAndroidDelete(path))) continue;
+        if (expected && (this.canAutoReplace(path) || this.canMobileDelete(path))) continue;
         throw new SyncError("Pending local removal of " + pendingRemovals().join(", ") +
           ". Back up and review these paths against GitHub. Move them outside the vault manually or edit notes to keep them. Run Sync now again.");
       }
@@ -641,10 +650,10 @@ export class Notes implements Vault {
 
   // Nothing is written or saved here. Obsidian saves what was typed and brings its tabs in line itself.
   async atRest({ path, expected, bytes, copy }: LocalAction) {
-    if (!expected || !(bytes ? this.canUpdateOpen(path) : this.canAutoReplace(path) || this.canAndroidDelete(path)) ||
+    if (!expected || !(bytes ? this.canUpdateOpen(path) : this.canAutoReplace(path) || this.canMobileDelete(path)) ||
         !this.editors?.isOpen(path)) return undefined;
     const before = bytes ? text(expected) : decode(expected), next = bytes ? text(bytes) : "";
-    // Android can't make such an update at all. Preflight says so.
+    // Mobile can't make such an update at all. Preflight says so.
     if (!this.disk && (before === null || next === null)) return undefined;
     // Each attempt at a conflict leaves a copy. So make one only if it can work.
     if (before === null || next === null || bytes && copy && !this.editors.canShow(path, next)) return false;
@@ -730,7 +739,7 @@ export class Notes implements Vault {
   }
 
   async replace(path: string, expected: Uint8Array | null, next: Uint8Array | null, quarantine?: string): Promise<ReplaceOutcome> {
-    if (!expected || next || !this.editors || !this.canAutoReplace(path) && !this.canAndroidDelete(path))
+    if (!expected || next || !this.editors || !this.canAutoReplace(path) && !this.canMobileDelete(path))
       return this.change(path, expected, next, quarantine);
     // Obsidian notices a deletion a moment later. Then it empties the note's tabs, with whatever was
     // typed until then. As it tells us first, keep that next to any edit the deletion displaced. On
@@ -774,7 +783,7 @@ export class Notes implements Vault {
       }
       return result.landed && result;
     }
-    if (expected && !next && this.canAndroidDelete(path)) {
+    if (expected && !next && this.canMobileDelete(path)) {
       if (!quarantine) throw incomplete();
       const result = await deleteAndroid(this.android, quarantine, path, expected);
       if (result !== "refused") return result;
