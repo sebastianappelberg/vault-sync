@@ -18,6 +18,8 @@ export interface Held { place: string; path: string; sha: SHA }
  * Written is what an editor saved for an update, if it may differ, as it keeps no carriage returns. */
 export type ReplaceOutcome = boolean | { landed: true; typed?: Uint8Array; written?: Uint8Array } & Partial<Rescue>;
 export interface Vault {
+  /** Obsidian's configuration folder, vault-relative. Never synced unless syncConfig is set. */
+  readonly configDir?: string;
   /** Keep an independent durable copy until publication on buffered filesystems. */
   buffered?: boolean;
   /** Automatic local writes flush file and parent directory before returning. */
@@ -126,6 +128,8 @@ export interface Options {
   date: string; // YYYY-MM-DD
   syncConfig?: boolean;
   visibleOnly?: boolean;
+  /** Obsidian's configuration folder. Defaults to the vault's own, then to Obsidian's default. */
+  configDir?: string;
   approvals?: Approval[];
 }
 export interface Snapshot extends Options {

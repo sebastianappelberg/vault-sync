@@ -7,7 +7,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Vault as Host } from "obsidian";
 import type { Held, LocalAction, LocalEntry, ReplaceOutcome, Rescue, State, Tracked, Vault } from "../engine";
 import { blobSha, same } from "../engine/content";
-import { note, parents } from "../engine/paths";
+import { note, noteFolder, obstructsConfig, parents, within } from "../engine/paths";
 import { deleteWindows, publishWindows, removeEmptyFolderWindows, replaceWindows, windowsPath } from "./windows";
 import { sha256Hex } from "./hash";
 import { isSafePath } from "./pathSafety";
@@ -60,12 +60,18 @@ export class Notes implements Vault {
   readonly root: string;
   readonly buffered = true;
   readonly visibleOnly = true;
+  readonly configDir: string;
   constructor(private host: Files, private disk: Disk | null,
     private platform = disk ? require("process").platform : "android",
     private editors?: Editors) {
     this.root = (host.adapter as Files["adapter"] & { getFullPath(p: string): string }).getFullPath("");
     if (!this.root) throw incomplete();
-    if (host.configDir !== ".obsidian") throw new SyncError("Use the default .obsidian configuration folder.");
+    // Without a path to compare with, nothing could keep this folder out of sync. Nor can it be
+    // where the plugin puts notes it deletes, or files it downloads.
+    if (!isSafePath(host.configDir, { requireUtf8RoundTrip: true }) ||
+        this.pathKey(host.configDir).startsWith(".forge-vault-sync-"))
+      throw new SyncError("Unsupported Obsidian configuration folder. Choose a folder inside the vault with a plain name in Obsidian's settings, then restart Obsidian.");
+    this.configDir = host.configDir;
     if (disk) return;
     const raw = this.absolute("").replace(/^file:\/\//, "");
     if (this.platform === "ios") {
@@ -312,7 +318,7 @@ export class Notes implements Vault {
   manualPull({ kind, path, expected, bytes }: LocalAction) {
     if (!this.disk) return false;
     if (kind === "removeEmptyFolder") {
-      if (!safe(path) || !note(path + "/child", this))
+      if (!safe(path) || !noteFolder(path, this))
         throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
       return !this.canRemoveEmptyFolder(path);
     }
@@ -322,7 +328,7 @@ export class Notes implements Vault {
   }
 
   canRemoveEmptyFolder(path: string) {
-    return !!this.disk && safe(path) && note(path + "/child", this) && (
+    return !!this.disk && safe(path) && noteFolder(path, this) && (
       this.platform === "linux" && !path.includes("/") ||
       this.platform === "darwin" ||
       this.platform === "win32" && windowsPath(this.root, path)
@@ -339,8 +345,12 @@ export class Notes implements Vault {
     return this.platform === "win32" ? publishWindows : undefined;
   }
 
+  private obstructsConfig(path: string) {
+    return obstructsConfig(path, this.configDir, p => this.pathKey(p));
+  }
+
   canPublish(path: string) {
-    return !!this.disk && isSafePath(path, { rejectDotPrefix: true }) &&
+    return !!this.disk && isSafePath(path, { rejectDotPrefix: true }) && !this.obstructsConfig(path) &&
       (this.platform === "linux" && !path.includes("/") ||
        this.platform === "darwin" && !!this.producer ||
        this.platform === "win32" && windowsPath(this.root, path));
@@ -354,6 +364,33 @@ export class Notes implements Vault {
       throw new SyncError(`Pending desktop pull of ${path}. Save your version under a separate name, then copy the GitHub version here manually and retry. Desktop cannot safely replace files or create through subfolders.`);
     if (this.disk && this.platform !== "linux")
       throw new SyncError(`Pending desktop pull of ${path}. Automatic creation unavailable here. Copy the GitHub version to an empty name manually and retry.`);
+  }
+
+  // The configuration folder may be in the vault under another name too, and would sync as notes
+  // there: as the target of a link, or as the long form of a Windows short name (OBSIDI~1). So
+  // compare where it really is. Hidden folders never sync.
+  private async checkConfig() {
+    if (!this.disk) return; // no links on mobile
+    let linked = false, missing = false;
+    for (const dir of [...parents(this.configDir), this.configDir]) {
+      try { linked ||= (await this.disk.lstat(this.absolute(dir))).isSymbolicLink(); }
+      catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+        missing = true;
+        break;
+      }
+    }
+    if (missing && !linked) return;
+    const physical = async (path: string) =>
+      this.pathKey(await this.disk!.realpath!(path)).replace(/\\/g, "/").replace(/\/*$/, "/");
+    try {
+      const root = await physical(this.root), config = await physical(this.absolute(this.configDir));
+      const inside = config.startsWith(root) ? config.slice(root.length) : undefined;
+      if (inside === undefined ? !root.startsWith(config)
+        : inside === this.pathKey(this.configDir) + "/" || inside.split("/").some(p => p.startsWith("."))) return;
+    } catch { /* it can't be told where it is */ }
+    throw new SyncError(`The Obsidian configuration folder ${this.configDir} is a link or short name for another folder in this vault, or its location cannot be checked. Its settings could sync as notes. Choose the folder by its full name in Obsidian's settings, or replace the link with the folder itself, then sync again.`);
   }
 
   private async list(dir: string): Promise<Item[]> {
@@ -393,10 +430,11 @@ export class Notes implements Vault {
   libraryPaths = new Set<string>();
 
   async inventory() {
+    await this.checkConfig();
     const items: Item[] = [];
     const visit = async (dir: string) => {
       for (const item of await this.list(dir)) {
-        if (item.path.split("/").at(-1)!.startsWith(".")) continue;
+        if (item.path.split("/").at(-1)!.startsWith(".") || within(item.path, this.configDir, p => this.pathKey(p))) continue;
         items.push(item);
         if (item.kind === "folder") await visit(item.path);
       }
@@ -444,7 +482,7 @@ export class Notes implements Vault {
   }
 
   async createLibrary(path: string, bytes: Uint8Array) {
-    if (this.disk || !safe(path) || !await this.absent(path)) throw incomplete();
+    if (this.disk || !safe(path) || this.obstructsConfig(path) || !await this.absent(path)) throw incomplete();
     for (const dir of parents(path)) if (!await this.host.adapter.exists(dir, true)) await this.host.createFolder(dir);
     if (!await this.absent(path)) throw incomplete();
     await this.host.createBinary(path, bytes.slice().buffer);
@@ -545,13 +583,14 @@ export class Notes implements Vault {
   }
 
   async scan(tracked: Tracked[] = [], placements: State["notePlacements"] = []) {
+    await this.checkConfig();
     const entries: LocalEntry[] = [];
     const known = new Set(tracked.map(t => t.path));
     const large: Item[] = [];
     const visit = async (dir: string) => {
       for (const { path, kind, size } of await this.list(dir)) {
         if (kind === "symlink") entries.push({ path, kind });
-        else if (!note(kind === "folder" ? path + "/child" : path, this)) entries.push({ path, kind: "unmanaged" });
+        else if (!(kind === "folder" ? noteFolder(path, this) : note(path, this))) entries.push({ path, kind: "unmanaged" });
         else if (kind === "folder") {
           entries.push({ path, kind });
           await visit(path);
@@ -630,7 +669,7 @@ export class Notes implements Vault {
     const pendingRemovals = () => actions.filter(a => !a.bytes && !canRemove(a)).map(a => a.path);
     for (const { kind, path, expected, bytes } of actions) {
       if (kind === "removeEmptyFolder") {
-        if (!safe(path) || !note(path + "/child", this))
+        if (!safe(path) || !noteFolder(path, this))
           throw new SyncError(`Unsupported vault path ${path}. Review its spelling on GitHub.`);
         if (this.canRemoveEmptyFolder(path)) continue;
         throw new SyncError("Pending local removal of " + pendingRemovals().join(", ") +

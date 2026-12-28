@@ -306,7 +306,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
     container.createEl("p", { text: "To join, use the existing private repository, ideally with an empty local vault. Back up existing files first. Sync now uploads local-only files and keeps different local versions as conflict copies." });
   }
   new Setting(container).setName("Private repository")
-    .setDesc("Sync now exchanges files including attachments and deletions. Dot-prefixed paths including .obsidian are excluded. Books require separate opt-in.")
+    .setDesc("Sync now exchanges files including attachments and deletions. Dot-prefixed paths and the Obsidian configuration folder are excluded. Books require separate opt-in.")
     .addText(t => t.setPlaceholder("owner/repository").setValue(name).onChange(v => { name = v.trim(); }));
   new Setting(container).setName("Fine-grained GitHub key")
     .setDesc("The template requests Contents read and write for 366 days. Under Repository access, manually choose Only select repositories and pick just this vault repository. When GitHub reports expiry, Sync warns within 14 days.")

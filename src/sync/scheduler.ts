@@ -1,4 +1,6 @@
 import type { Outcome } from "../engine";
+import { within } from "../engine/paths";
+import { key } from "../library/index";
 
 export const historyMessage = "Could not verify that main includes the last recorded commit. GitHub may have returned an older or divergent history.";
 const skippedMessage = "Paths skipped · Sync now for details";
@@ -47,8 +49,8 @@ export function syncResult(result: Outcome): Result {
   return result.skipped.length ? "skipped" : "done";
 }
 
-export function visible(path: string) {
-  return !path.split("/").some(part => part.startsWith("."));
+export function visible(path: string, configDir?: string) {
+  return !(configDir && within(path, configDir, key)) && !path.split("/").some(part => part.startsWith("."));
 }
 
 // One timer for the next edit, retry or idle poll. Consume edits before

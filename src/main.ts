@@ -48,10 +48,10 @@ export default class VaultSyncPlugin extends Plugin {
 
   private startAuto() {
     if (this.disposed || !(Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp)) return;
-    const changed = (file: { path: string }, old?: string) => {
-      if (visible(file.path) || (old && visible(old))) this.scheduler.edit();
-    };
     const vault = this.app.vault;
+    const changed = (file: { path: string }, old?: string) => {
+      if (visible(file.path, vault.configDir) || (old && visible(old, vault.configDir))) this.scheduler.edit();
+    };
     this.registerEvent(vault.on("create", changed));
     this.registerEvent(vault.on("modify", changed));
     this.registerEvent(vault.on("delete", changed));

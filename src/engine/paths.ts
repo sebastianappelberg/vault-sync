@@ -6,13 +6,34 @@ export function parents(path: string): string[] {
   return result;
 }
 
-export type PathRules = Pick<Snapshot, "syncConfig" | "visibleOnly" | "pathKey">;
+export type PathRules = Pick<Snapshot, "syncConfig" | "visibleOnly" | "configDir" | "pathKey">;
+
+const defaultConfig = ".obsidian";
+
+const alias = (name: string, reserved: string, key: PathRules["pathKey"]) =>
+  name.toLowerCase() === reserved.toLowerCase() || key(name) === key(reserved);
+
+/** Whether the path is this folder or below it, in any spelling the vault may treat as the same. */
+export function within(path: string, folder: string, key: PathRules["pathKey"]): boolean {
+  const parts = path.split("/");
+  return folder.split("/").every((name, i) => parts[i] !== undefined && alias(parts[i], name, key));
+}
+
+/** Whether a file here would be in the configuration folder, or take the place of it or of a folder above it. */
+export function obstructsConfig(path: string, configDir: string, key: PathRules["pathKey"]): boolean {
+  return within(path, configDir, key) || within(configDir, path, key);
+}
+
+/** Whether files directly in this folder can sync. */
+export function noteFolder(path: string, rules: PathRules): boolean {
+  // The name is longer than the whole configuration path, so it is never part of it.
+  return note(path + "/" + "x".repeat((rules.configDir?.length ?? 0) + 1), rules);
+}
 
 export function note(path: string, rules: PathRules): boolean {
   // Reserved names are always case-insensitive, even on a case-sensitive
   // vault. Also reject aliases that only this vault considers equivalent.
-  const matches = (name: string, reserved: string) =>
-    name.toLowerCase() === reserved || rules.pathKey(name) === rules.pathKey(reserved);
+  const matches = (name: string, reserved: string) => alias(name, reserved, rules.pathKey);
   const parts = path.split("/");
   if (rules.visibleOnly && parts.some(p => p.startsWith("."))) return false;
   if (parts.some(p => !p || p === "." || p === ".." || /[\\\x00-\x1f:]/.test(p)
@@ -22,13 +43,17 @@ export function note(path: string, rules: PathRules): boolean {
   const filename = parts.at(-1)!;
   const book = /\.(pdf|epub)$/i;
   if (book.test(filename) || book.test(rules.pathKey(filename))) return false;
-  if (!matches(parts[0]!, ".obsidian")) return true;
-  if (!rules.syncConfig) return false;
-  const [, child, plugin] = parts;
-  if (!child) return true;
-  if (matches(child, "plugins") && plugin && matches(plugin, "forge-vault-sync")) return false;
-  const workspace = /^workspace.*\.json$/i;
-  return !workspace.test(child) && !workspace.test(rules.pathKey(child));
+  // The default folder stays protected in a vault that uses another one. It may
+  // be left over, or belong to another device.
+  return [defaultConfig, rules.configDir ?? defaultConfig].every(config => {
+    if (!within(path, config, rules.pathKey)) return !within(config, path, rules.pathKey);
+    if (!rules.syncConfig) return false;
+    const [child, plugin] = parts.slice(config.split("/").length);
+    if (!child) return true;
+    if (matches(child, "plugins") && plugin && matches(plugin, "forge-vault-sync")) return false;
+    const workspace = /^workspace.*\.json$/i;
+    return !workspace.test(child) && !workspace.test(rules.pathKey(child));
+  });
 }
 
 /** Keep all spellings, including implicit remote folders. Never collapse two Git entries. */

@@ -289,9 +289,9 @@ export async function reviewDevice(s: Server, desktop = false) {
   return { ...d, run, stages, hash, pending, review };
 }
 
-export async function desktop(s: Server, root: string, platform: string) {
+export async function desktop(s: Server, root: string, platform: string, configDir = ".obsidian") {
   const d = await device(s);
-  const host = { ...d.host, adapter: { ...d.adapter, getFullPath: () => root,
+  const host = { ...d.host, configDir, adapter: { ...d.adapter, getFullPath: () => root,
     exists: (p: string) => fs.lstat(join(root, p)).then(() => true, () => false),
     stat: async (p: string) => {
       try {

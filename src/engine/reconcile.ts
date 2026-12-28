@@ -133,7 +133,7 @@ function confirmed(ports: Ports, state: State, publication: Publication, rules: 
   return next;
 }
 
-async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], remote: Tree, options: Options) {
+async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], remote: Tree, options: Options & PathRules) {
   const approvals: Approval[] = [];
   const entries = new Map(local.map(e => [e.path, e]));
   const upstream = new Map(remote.entries.filter(e => e.kind === "file").map(e => [e.path, e.sha]));
@@ -158,6 +158,8 @@ async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], re
     }
   }
   for (const { path, current } of next.effects ?? []) {
+    // The scan doesn't look there, as after a change of configuration folder. Nothing is missing.
+    if (!note(path, options)) continue;
     const entry = entries.get(path);
     if (entry && entry.kind !== "file" && entry.kind !== "folder") continue;
     const bytes = entry?.kind === "file" ? entry.bytes : null;
@@ -238,6 +240,13 @@ async function release(rescue: Partial<Rescue> | null) {
   try { await rescue?.releaseQuarantine?.(); } catch { /* already durable */ }
 }
 
+// The configuration folder may have changed since the note was there. Nothing
+// is written in it, so its conflict copy goes to the vault's root instead.
+function conflictCopy(slots: Slots, path: string, rules: Options & PathRules): string {
+  const copy = slots.conflict(path, rules);
+  return note(copy, rules) ? copy : slots.conflict(path.slice(path.lastIndexOf("/") + 1), rules);
+}
+
 async function restore(ports: Ports, rules: Options & PathRules, state: State, local: LocalEntry[],
   remote: Tree, outcome: Outcome): Promise<State> {
   if (!state.retained?.length) return state;
@@ -257,7 +266,7 @@ async function restore(ports: Ports, rules: Options & PathRules, state: State, l
       // A folder above it may have been given another case since.
       const parent = parents(item.path).at(-1), name = item.path.slice(parent ? parent.length + 1 : 0);
       const above = parent && local.find(e => e.kind === "folder" && rules.pathKey(e.path) === rules.pathKey(parent))?.path;
-      const copy = slots.conflict(above ? above + "/" + name : item.path, rules);
+      const copy = conflictCopy(slots, above ? above + "/" + name : item.path, rules);
       const action: LocalAction = { kind: "replace", path: copy, expected: null, bytes: item.bytes, after: [] };
       ports.vault.preflight?.([action]);
       // Owe the report before the copy can exist. A crash may repeat it.
@@ -356,7 +365,7 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
         const changed = local.some(e => e.path === copy && e.kind === "file");
         if (changed) next = enqueue(next, { path, copy });
         const slots = new Slots(path => vault.pathKey(path), [...local, ...tree.entries]);
-        const rescue = slots.conflict(path, rules);
+        const rescue = conflictCopy(slots, path, rules);
         // Keep the original intent and bytes until the rescue has landed.
         vault.preflight?.([{ kind: "replace", path: rescue, expected: null, bytes: expected, after: [] }]);
         let saved = update(changed ? enqueue(settled, { path, copy }) : settled, [{ path: rescue }]);
@@ -388,6 +397,8 @@ async function recover(ports: Ports, rules: Options & PathRules, state: State, o
       }
     }
   }
+  // The interrupted write may have been in what is now the configuration folder.
+  next = { ...next, tracked: next.tracked.filter(t => note(t.path, rules)) };
   await store.save(next);
   await release(displaced);
   return deliver(ports, rules, outcome, next);
@@ -442,7 +453,7 @@ function current(before: LocalEntry[], actions: LocalAction[], actual: LocalEntr
 export async function reconcile(input: Ports, options: Options): Promise<Outcome> {
   const { vault, git } = input;
   const outcome: Outcome = { status: "retry", conflicts: [], skipped: [], approvals: [] };
-  const rules = { ...options, pathKey: (path: string) => vault.pathKey(path) };
+  const rules = { ...options, configDir: options.configDir ?? vault.configDir, pathKey: (path: string) => vault.pathKey(path) };
   // A change of scope invalidates bases even when recovery or the first
   // request fails. Save it before any I/O beyond loading the device state.
   let state = await input.store.load() ?? { tracked: [] };

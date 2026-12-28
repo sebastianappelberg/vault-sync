@@ -81,7 +81,7 @@ export class Manual {
     const date = new Date().toISOString().slice(0, 10);
     let approvals: Approval[] = [];
     while (true) {
-      const result = await reconcile({ git, vault, store }, { device, date, approvals, visibleOnly: true,
+      const result = await reconcile({ git, vault, store }, { device, date, approvals, visibleOnly: true, configDir: vault.configDir,
         onConflict: async conflict => {
           // Deliver the notice even if storage fails. Reconcile awaits both
           // before acknowledging, and can replay after either interruption.

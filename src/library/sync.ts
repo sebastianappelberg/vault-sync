@@ -2,7 +2,7 @@ import { verifiedTree } from "../engine/history";
 import { Chunks } from "./chunks";
 import type { Connection, JournalState } from "../sync/store";
 import type { Git, Tree } from "../engine";
-import { parents, Slots } from "../engine/paths";
+import { obstructsConfig, parents, Slots } from "../engine/paths";
 import { SyncError } from "../sync/error";
 import type { Notes } from "../sync/vault";
 import { Assets, digest } from "./assets";
@@ -23,7 +23,7 @@ export interface LibraryReview {
 }
 export interface Library {
   selection: Selection;
-  vault: Pick<Notes, "canPublish" | "publishBook" | "root" | "inventory" | "libraryBytes" | "absent" | "createLibrary" | "mobile" | "durableWrites" | "stage" | "stageDesktop" | "staged" | "localHash">;
+  vault: Pick<Notes, "configDir" | "canPublish" | "publishBook" | "root" | "inventory" | "libraryBytes" | "absent" | "createLibrary" | "mobile" | "durableWrites" | "stage" | "stageDesktop" | "staged" | "localHash">;
   progress(message: string): void;
   pending(message: string): void;
   review?(change: LibraryReview): Promise<boolean>;
@@ -87,7 +87,7 @@ async function settleDownload(ctx: AttemptContext, path: string, hash: string) {
 }
 
 function isObstructedPath(ctx: AttemptContext, path: string, item: InventoryItem | undefined) {
-  return !validPath(path) || ctx.session.tracked.has(key(path)) || ctx.slots.folders.has(path) ||
+  return !validPath(path) || obstructsConfig(path, ctx.session.ui.vault.configDir, key) || ctx.session.tracked.has(key(path)) || ctx.slots.folders.has(path) ||
     [...parents(path), path].some(p => ctx.slots.alternate(p) || ctx.gitFiles.has(key(p))) ||
     parents(path).some(p => ctx.index.has(p) || ctx.local.has(p) && ctx.local.get(p)?.kind !== "folder") ||
     Boolean(item && item.kind !== "file");
