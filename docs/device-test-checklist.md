@@ -1,6 +1,8 @@
 # Device test: Diagnostics
 
-This takes about 10 minutes per device. Do it on the Android tablet first. A computer is useful for comparison.
+This takes about 10 minutes per device. Do it on the iPhone and on the Android tablet. A computer is useful for comparison.
+
+Use a disposable vault on each device. On the iPhone, create it with **Store in iCloud** off, so that the Files app shows it under **On My iPhone → Obsidian**. Don't use a vault in iCloud Drive.
 
 ## Once: a throwaway test repository
 

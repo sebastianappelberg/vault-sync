@@ -4,9 +4,11 @@ An Obsidian plugin for syncing notes and optional library files through a privat
 
 **Testing only.** Use synthetic files in disposable vaults and a dedicated private repository. The [two device trials](docs/manual-sync.md) cover everyday sync on Mac, Windows and Android, then recovery and an interrupted library transfer. Real-device behavior still needs confirmation.
 
+**iPhone and iPad can't sync yet.** Version 0.3.17 supports only [Diagnostics](docs/device-test-checklist.md) there. What this page and the trials say about sync on iPhone and iPad describes the upcoming iOS support.
+
 Note sync includes visible notes, small attachments and deletions. Hidden paths such as `.obsidian` stay out. **Automatic note sync on this device** starts off. Enable it for startup, foreground return, reconnect, settled edits and periodic checks. **Show sync status** opens a live view on demand. Use **Sync now** for reviews and library transfers.
 
-Supported Macs and Windows PCs can create, update and remove notes automatically. Linux automatically creates root notes only. Android updates existing plain UTF-8 notes without a BOM and holds deleted files until a sync after restart. See [desktop requirements](docs/manual-sync.md#desktop-compatibility) and [Android recovery](docs/manual-sync.md#android-recovery).
+Supported Macs and Windows PCs can create, update and remove notes automatically. Linux automatically creates root notes only. Android, iPhone and iPad create notes, update existing plain UTF-8 notes without a BOM and hold deleted files until a sync after restart. On iPhone and iPad the vault must be stored locally, under **On My iPhone** or **On My iPad**. Vaults in iCloud Drive are refused. See [desktop requirements](docs/manual-sync.md#desktop-compatibility) and [Android and iOS recovery](docs/manual-sync.md#android-and-ios-recovery).
 
 ## Connect devices
 
@@ -24,7 +26,7 @@ Keep an independent backup before upgrading or approving removals. Vaults first 
 
 PDFs, EPUBs and new attachments of at least 20 MiB go to private releases tagged `library-0001`, `library-0002` and so on. Already tracked notes stay in Git. The Git file `.library/index.json` maps each path to `{sha256, size, asset}`, where size is in bytes and asset is `library-0001/<sha256>.pdf` or similar. Identical bytes with the same extension share an asset. Moving a file normally changes just the index. Review missing paths before approving removals. **Assets remain on GitHub**, including after index removal.
 
-Android uploads PDFs and EPUBs up to 20 MiB. Larger Android downloads need manual placement. Supported Macs and Windows PCs can place new PDFs and EPUBs even in subfolders. Linux can place them at the vault root. See [library recovery](docs/manual-sync.md#library-recovery) for interrupted transfers and verification.
+Android, iPhone and iPad upload and download PDFs and EPUBs up to 20 MiB. Larger files must be uploaded from a computer, and larger downloads there need manual placement. Supported Macs and Windows PCs can place new PDFs and EPUBs even in subfolders. Linux can place them at the vault root. See [library recovery](docs/manual-sync.md#library-recovery) for interrupted transfers and verification.
 
 ## Install with BRAT
 
@@ -64,7 +66,7 @@ The files (`*.e2e.ts`) run one after another. To add a scenario, give it a file 
 - **On GitHub:** the **Test in Obsidian** workflow runs them on Linux, Windows and macOS. A failure doesn't stop a release yet. It keeps screenshots, requests and Obsidian's output as an artifact of the run.
 - **On your own computer:** windows open and close by themselves. On a Mac, the plugin uses its usual [private folder](docs/manual-sync.md#macos-private-folder). Linux without a screen needs `xvfb-run`.
 
-Android isn't covered. Try it on a device when a release changes Android or shared sync code.
+Android and iOS aren't covered. Some tests run Obsidian's mobile adapter on a desktop, which is neither. Try a real Android device and an iPhone or iPad when a release changes their code or shared sync code.
 
 ## Releasing
 
