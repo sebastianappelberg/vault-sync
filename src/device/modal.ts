@@ -53,17 +53,16 @@ class DeviceModal extends Modal {
 
   private field(label: string, limit: number, password = false) {
     const row = this.contentEl.createEl("label", { text: label });
-    const input = row.createEl("input");
+    const input = row.createEl("input", { cls: "forge-vault-sync-field" });
     input.type = password ? "password" : "text";
     input.maxLength = limit;
     input.autocomplete = "off";
     input.autocapitalize = "none";
     input.spellcheck = false;
-    input.style.width = "100%";
     return input;
   }
 
-  private button(text: string, click: () => void) {
+  private button(text: string, click: () => void | Promise<void>) {
     const button = this.contentEl.createEl("button", { text });
     button.onclick = click;
     return button;
@@ -83,9 +82,8 @@ class DeviceModal extends Modal {
         const qr = qrcode(0, "M");
         qr.addData(link);
         qr.make();
-        const image = this.contentEl.createEl("img");
+        const image = this.contentEl.createEl("img", { cls: "forge-vault-sync-qr" });
         image.alt = "Encrypted setup link";
-        image.style.maxWidth = "100%";
         image.src = qr.createDataURL(5);
         this.line("Scan with the new device or copy this link. If it doesn’t open, paste it into Add a device there.");
         const output = this.field("Encrypted setup link", 700);

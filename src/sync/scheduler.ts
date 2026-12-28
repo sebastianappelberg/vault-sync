@@ -56,7 +56,7 @@ export function visible(path: string, configDir?: string) {
 // One timer for the next edit, retry or idle poll. Consume edits before
 // starting work so events during a scan (including our own) get one more pass.
 export class Scheduler {
-  private timer?: ReturnType<typeof setTimeout>;
+  private timer?: number;
   private running?: Promise<void>;
   private manualPending = false;
   private stopped = false;
@@ -152,7 +152,7 @@ export class Scheduler {
   }
 
   private cancelTimer() {
-    clearTimeout(this.timer);
+    window.clearTimeout(this.timer);
     this.nextRetry = undefined;
   }
 
@@ -162,13 +162,13 @@ export class Scheduler {
         !this.paused && this.online && this.active) {
       const at = Math.max(this.retryAt, this.due || Date.now() + 20000);
       if (this.retryAt) this.nextRetry = at;
-      this.timer = setTimeout(() => {
+      this.timer = window.setTimeout(() => {
         this.nextRetry = undefined;
         const poll = !this.due;
         let done!: () => void;
         const active = new Promise<void>(resolve => { done = resolve; });
         this.running = active;
-        this.execute(() => this.run(poll), poll).finally(() => {
+        void this.execute(() => this.run(poll), poll).finally(() => {
           this.running = undefined;
           done();
           this.schedule();

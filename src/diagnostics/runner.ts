@@ -125,6 +125,7 @@ export function classifyVaultStorage(
   if (platform.isDesktopApp) return { ok: true, label: "desktop" };
   const path = rawPath.replace(/^file:\/\//, "");
   if (platform.isIosApp) {
+    // eslint-disable-next-line no-control-regex -- control characters are refused on purpose
     const safe = !/(^|\/)\.\.(\/|$)/.test(path) && !/[\x00-\x1f]/.test(path);
     if (safe && /^(?:\/private)?\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/Documents\/[^/]/.test(path)) {
       return { ok: true, label: "iOS local (On My iPhone/iPad)" };
@@ -265,7 +266,7 @@ function parseJson<T>(response: HttpResponse): T | null {
 /** A random suffix, so no two runs (and no other release) share a tag. */
 function runId(): string {
   const bytes = new Uint8Array(6);
-  globalThis.crypto.getRandomValues(bytes);
+  crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
@@ -288,7 +289,7 @@ function rate(bytes: number, ms: number): string {
 /** Copies a view into a standalone ArrayBuffer of exactly its length. */
 function exactBuffer(data: Uint8Array): ArrayBuffer {
   if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength && data.buffer instanceof ArrayBuffer) return data.buffer;
-  return data.slice().buffer as ArrayBuffer;
+  return data.slice().buffer;
 }
 
 export class DiagnosticsRunner {

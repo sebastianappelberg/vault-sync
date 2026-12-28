@@ -1,16 +1,19 @@
 import { SyncError } from "./error";
+import { node } from "./node";
 
-declare function require(module: "child_process"): {
-  spawn(command: string, args: string[], options: { env: Record<string, string>; stdio: (number | "ignore" | "pipe")[]; timeout?: number }): {
-    stdin: { on(event: "error", callback: () => void): void; end(data: Uint8Array): void } | null;
-    stdout: { on(event: "data", callback: (data: Uint8Array) => void): void } | null;
-    once(event: "error", callback: (error: Error) => void): void;
-    once(event: "close", callback: (code: number | null) => void): void;
+const desktop: {
+  childProcess(): {
+    spawn(command: string, args: string[], options: { env: Record<string, string>; stdio: (number | "ignore" | "pipe")[]; timeout?: number }): {
+      stdin: { on(event: "error", callback: () => void): void; end(data: Uint8Array): void } | null;
+      stdout: { on(event: "data", callback: (data: Uint8Array) => void): void } | null;
+      once(event: "error", callback: (error: Error) => void): void;
+      once(event: "close", callback: (code: number | null) => void): void;
+    };
   };
-};
-declare function require(module: "fs"): {
-  constants: { O_RDONLY: number; O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number };
-};
+  fs(): {
+    constants: { O_RDONLY: number; O_DIRECTORY: number; O_RDWR: number; O_NOFOLLOW: number };
+  };
+} = node;
 
 export const LINK_SCRIPT =
   'import os,sys\nd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\ntry: os.link("/proc/self/fd/3",sys.argv[2],dst_dir_fd=d,follow_symlinks=True)\nfinally: os.close(d)';
@@ -61,7 +64,7 @@ print("ok")
 
 export function runUnlinkDir(command: string, args: string[], fd: number, stdin?: Uint8Array): Promise<"ok" | "stale" | "failed"> {
   return new Promise(resolve => {
-    const child = require("child_process").spawn(command, args, {
+    const child = desktop.childProcess().spawn(command, args, {
       env: {}, stdio: [stdin ? "pipe" : "ignore", "pipe", "ignore", fd], timeout: 30000,
     });
     if (stdin && child.stdin) {
@@ -100,7 +103,7 @@ export function linkHelpers(root: string, path: string): LinkHelper[] {
 
 function runLink(command: string, args: string[], fd: number): Promise<"ok" | "missing" | "failed"> {
   return new Promise(resolve => {
-    const child = require("child_process").spawn(command, args, { env: {}, stdio: ["ignore", "ignore", "ignore", fd] });
+    const child = desktop.childProcess().spawn(command, args, { env: {}, stdio: ["ignore", "ignore", "ignore", fd] });
     let done = false;
     const finish = (result: "ok" | "missing" | "failed") => {
       if (done) return;
@@ -144,7 +147,7 @@ export async function publishLinux<F extends LinuxFileHandle>(
   write: (file: F) => Promise<void>,
 ): Promise<void> {
   try {
-    const { O_DIRECTORY, O_RDWR, O_NOFOLLOW } = require("fs").constants;
+    const { O_DIRECTORY, O_RDWR, O_NOFOLLOW } = desktop.fs().constants;
     // Linux O_TMPFILE includes O_DIRECTORY. Node omits the high bit.
     const file = await disk.open(root, 0o20000000 | O_DIRECTORY | O_RDWR | O_NOFOLLOW, 0o600);
     try {
@@ -172,7 +175,7 @@ export async function removeEmptyFolderLinux(
   path: string,
   disk: { open(path: string, flags: number): Promise<{ fd: number; close(): Promise<void> }> },
 ): Promise<boolean> {
-  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = require("fs").constants;
+  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = desktop.fs().constants;
   const failure = `Desktop folder removal of ${path} could not be confirmed. Verify a case-sensitive volume or remove the empty folder manually and retry.`;
   let outcome: "ok" | "stale" | "failed";
   try {

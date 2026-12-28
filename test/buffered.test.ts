@@ -97,7 +97,7 @@ test("F8 uncertain push superseded without landing never shows its relocation", 
   await f.setRemote("X", null);
   await f.setRemote("X/n.md", "child");
   const notices: string[] = [];
-  await f.run({ onConflict: c => notices.push(c.copy) });
+  await f.run({ onConflict: c => { notices.push(c.copy); } });
   expect(notices).toEqual([]);
   expect(f.state?.pending).toBeUndefined();
 });

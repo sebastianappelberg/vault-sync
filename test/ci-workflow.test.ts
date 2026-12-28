@@ -90,6 +90,7 @@ describe("CI workflow configuration", () => {
     expect(testYaml).toContain("os: [ubuntu-latest, windows-latest]");
     expect(testYaml).toContain("run: node scripts/macos-result.mjs\n");
     expect(testYaml).toContain("actions: read");
+    expect(testYaml).toContain("run: npm run lint\n");
     expect(macosYaml).toContain("runs-on: macos-latest");
   });
 

@@ -37,7 +37,7 @@ export async function runVerifiedChild(
   // flushed readback / locked verification (ack 2) before journaling. A pipe
   // write callback only confirms acceptance by Node.
   const { header, stream, casMissExitCode, caseInsensitiveHash = false } = options;
-  const protocolFailed = Symbol("protocolFailed");
+  const protocolFailed = new Error("Protocol failed");
   let ready!: () => void, verified!: () => void;
   const opened = new Promise<void>(resolve => { ready = resolve; });
   const checked = new Promise<void>(resolve => { verified = resolve; });

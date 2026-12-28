@@ -19,7 +19,7 @@ const slot = "forge-vault-sync:connection-v1";
 type Local = Pick<App, "loadLocalStorage" | "saveLocalStorage">;
 
 export function connection(app: Local): Connection | null {
-  const value = app.loadLocalStorage(slot);
+  const value = app.loadLocalStorage(slot) as Connection | null | undefined;
   if (value == null) return null;
   if (!Number.isSafeInteger(value.id) || typeof value.name !== "string" || typeof value.generation !== "string")
     throw new SyncError("Invalid local connection. Set up sync again.");
@@ -95,7 +95,7 @@ export class Journal implements Store {
     return new Promise<IDBDatabase>((resolve, reject) => {
       const open = indexedDB.open("forge-vault-sync-v1", 1);
       open.onupgradeneeded = () => open.result.createObjectStore("journal");
-      open.onerror = () => reject(open.error);
+      open.onerror = () => reject(open.error ?? new SyncError("Cannot open the device journal."));
       open.onsuccess = () => resolve(open.result);
     });
   }
@@ -114,18 +114,18 @@ export class Journal implements Store {
         let result: ConflictReport[] = [];
         if (!change) {
           // Array keys sort after every string path.
-          const request = records.getAll(IDBKeyRange.bound(prefix, [...prefix, []]));
+          const request = records.getAll(IDBKeyRange.bound(prefix, [...prefix, []])) as IDBRequest<ConflictReport[]>;
           request.onsuccess = () => { result = request.result; };
         } else {
           const key = [...prefix, change.path, change.copy];
           if (reviewedId !== undefined) {
-            const request = records.get(key);
+            const request = records.get(key) as IDBRequest<ConflictReport | undefined>;
             request.onsuccess = () => {
               if (request.result?.id === reviewedId) records.delete(key);
             };
           } else records.put({ ...change, id: crypto.randomUUID() }, key);
         }
-        tx.onabort = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new SyncError("Journal transaction aborted."));
         tx.oncomplete = () => resolve(result);
       });
     } finally { db.close(); }
@@ -145,7 +145,7 @@ export class Journal implements Store {
         const key = [this.target.id, this.target.generation];
         const exists = records.getKey(key);
         const flag = records.get([...key, "recovery"]);
-        tx.onabort = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new SyncError("Journal transaction aborted."));
         tx.oncomplete = () => resolve(!exists.result || flag.result !== false);
       });
     } finally { db.close(); }
@@ -162,14 +162,14 @@ export class Journal implements Store {
         const records = tx.objectStore("journal");
         const main = records.get(key);
         const flag = records.get([...key, "recovery"]);
-        const stored = records.getAll(IDBKeyRange.bound(prefix, [...prefix, []]));
+        const stored = records.getAll(IDBKeyRange.bound(prefix, [...prefix, []])) as IDBRequest<unknown[]>;
         tx.onabort = () => reject(tx.error ?? new SyncError("Journal transaction aborted."));
         tx.oncomplete = () => {
           let mainState: JournalState;
           try {
             mainState = validateJournal(this.target.generation, main.result, flag);
           } catch (error) {
-            reject(error);
+            reject(error instanceof Error ? error : new SyncError("Invalid journal. Preserve device storage for recovery."));
             return;
           }
           const seen = new Set<string>();
@@ -263,11 +263,12 @@ export class Journal implements Store {
           };
 
           if (!this.legacyChecked) {
-            const prior = records.get(key);
+            const prior = records.get(key) as IDBRequest<{ backups?: unknown } | undefined>;
             request = records.put(record, key);
             records.put(needsRecovery(state), flagKey);
             prior.onsuccess = () => {
-              const legacy = Array.isArray(prior.result?.backups) ? prior.result.backups : [];
+              const backups = prior.result?.backups;
+              const legacy: unknown[] = Array.isArray(backups) ? backups : [];
               persistBackups([...legacy, ...(state.backups ?? [])]);
             };
           } else {
@@ -283,7 +284,7 @@ export class Journal implements Store {
           try {
             result = validateJournal(this.target.generation, state ?? request?.result, flag);
           } catch (error) {
-            reject(error);
+            reject(error instanceof Error ? error : new SyncError("Invalid journal. Preserve device storage for recovery."));
             return;
           }
           if (state) {

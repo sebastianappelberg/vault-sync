@@ -24,7 +24,7 @@ export class Assets {
       const result = await this.http({ url: API + "/repos/" + this.repo + path + "?per_page=100&page=" + page,
         headers: freshHeaders(this.token) });
       check(result.status === 200);
-      const items = JSON.parse(result.text);
+      const items = JSON.parse(result.text) as T[];
       check(Array.isArray(items));
       for (const item of items) {
         check(Number.isSafeInteger(item.id) && item.id > 0 && !seen.has(item.id));

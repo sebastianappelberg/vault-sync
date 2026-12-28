@@ -7,7 +7,7 @@ import type { Git, SHA } from "./types";
 export async function verifiedTree(git: Git, previous?: SHA) {
   let rejected: SHA | undefined;
   for (const delay of [0, 100, 300]) {
-    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (delay) await new Promise(resolve => window.setTimeout(resolve, delay));
     const tree = await git.tree();
     if (!previous || tree.head === previous) return tree;
     // The ancestry of a particular pair of commits cannot change.

@@ -1,25 +1,29 @@
 import { SyncError } from "./error";
+import { node } from "./node";
 import { sha256Utf8 } from "./hash";
 
-declare function require(module: "child_process"): {
-  execFile(command: string, args: string[], options: { env: object; timeout: number },
-    callback: (error: unknown) => void): void;
-};
+const desktop: {
+  childProcess(): {
+    execFile(command: string, args: string[], options: { env: object; timeout: number },
+      callback: (error: Error | null) => void): void;
+  };
+  process(): { getuid(): number };
+  fs(): { promises: {
+    realpath(path: string): Promise<string>;
+    lstat(path: string, options: { bigint: true }): Promise<DirectoryStat>;
+  } };
+  os(): { userInfo(): { homedir: string } };
+} = node;
+
 interface DirectoryStat {
   dev: bigint; ino: bigint; nlink: bigint; mode: bigint; uid: bigint; isDirectory(): boolean;
 }
-declare function require(module: "process"): { getuid(): number };
-declare function require(module: "fs"): { promises: {
-  realpath(path: string): Promise<string>;
-  lstat(path: string, options: { bigint: true }): Promise<DirectoryStat>;
-} };
-declare function require(module: "os"): { userInfo(): { homedir: string } };
 
 export async function checkDirectory(root: string, dir: { stat(options: { bigint: true }): Promise<DirectoryStat> }) {
   const pinned = await dir.stat({ bigint: true });
-  const named = await require("fs").promises.lstat(root, { bigint: true });
+  const named = await desktop.fs().promises.lstat(root, { bigint: true });
   if (!named.isDirectory() || named.dev !== pinned.dev || named.ino !== pinned.ino ||
-      pinned.uid !== BigInt(require("process").getuid()) || (pinned.mode & 0o7777n) !== 0o700n)
+      pinned.uid !== BigInt(desktop.process().getuid()) || (pinned.mode & 0o7777n) !== 0o700n)
     throw Error("Unexpected temporary directory");
 }
 
@@ -60,9 +64,9 @@ export function macStorageError(cause: string, error?: unknown) {
  * folder comes from the account record, not from the environment. */
 export async function macBase() {
   try {
-    const { homedir } = require("os").userInfo();
+    const { homedir } = desktop.os().userInfo();
     if (!homedir.startsWith("/")) throw Error();
-    return await require("fs").promises.realpath(homedir + "/Library/Application Support") + "/forge-vault-sync";
+    return await desktop.fs().promises.realpath(homedir + "/Library/Application Support") + "/forge-vault-sync";
   } catch (error) { throw macStorageError("your Library folder could not be found", error); }
 }
 
@@ -78,7 +82,7 @@ export const isJournaledMacFolder = async (path: string) =>
 
 export async function makeMacDirectory(name: string) {
   await new Promise<void>((resolve, reject) => {
-    require("child_process").execFile("/usr/bin/osascript", ["-l", "JavaScript", "-e", create, name],
+    desktop.childProcess().execFile("/usr/bin/osascript", ["-l", "JavaScript", "-e", create, name],
       { env: {}, timeout: 30000 }, error => error ? reject(error) : resolve());
   });
   return name;

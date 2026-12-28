@@ -96,7 +96,7 @@ export class Editors {
   canShow(path: string, text: string) {
     return this.views(path).every(view => {
       if (isMarkdown(view)) return true;
-      try { return view.getViewType() === "canvas" && Object.keys(JSON.parse(text)).length > 0; }
+      try { return view.getViewType() === "canvas" && Object.keys(JSON.parse(text) as object).length > 0; }
       catch { return false; }
     });
   }

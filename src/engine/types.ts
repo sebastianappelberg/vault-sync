@@ -122,9 +122,9 @@ export interface BulkApproval { direction: "pull" | "push"; head: SHA; paths: st
 export type Approval = BulkApproval | { direction: "rollback" | "placement"; expected: SHA | null; observed: SHA | null; head: SHA; paths: string[] };
 export interface Options {
   device: string;
-  onConflict?(conflict: Conflict): void;
+  onConflict?(conflict: Conflict): void | Promise<void>;
   /** An edit made to this note as a write was interrupted could not be recovered. */
-  onLoss?(path: string): void;
+  onLoss?(path: string): void | Promise<void>;
   date: string; // YYYY-MM-DD
   syncConfig?: boolean;
   visibleOnly?: boolean;

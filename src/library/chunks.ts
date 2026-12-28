@@ -3,6 +3,8 @@ import { SyncError } from "../sync/error";
 import { sha256Hex } from "../sync/hash";
 import type { RecordEntry } from "./index";
 
+interface Row { binding?: unknown; data?: unknown; hash?: unknown }
+
 /** iOS moves the app's container to a new UUID when it updates. Name the vault without it. */
 export function stableRoot(root: string) {
   const match = /^\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/(Documents\/.+)$/
@@ -24,7 +26,7 @@ export class Chunks {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const open = indexedDB.open("forge-vault-sync-ranges", 1);
       open.onupgradeneeded = () => open.result.createObjectStore("chunks");
-      open.onerror = () => reject(open.error);
+      open.onerror = () => reject(open.error ?? new SyncError("Cannot open library ranges. Check device storage and retry."));
       open.onsuccess = () => resolve(open.result);
     });
     try {
@@ -39,7 +41,7 @@ export class Chunks {
   }
 
   async read(start: number, length: number): Promise<ArrayBuffer | undefined> {
-    const row = await this.transaction(false, store => store.get([this.slot, start]));
+    const row = await this.transaction(false, store => store.get([this.slot, start]) as IDBRequest<Row | undefined>);
     if (row?.binding === this.binding && row.data instanceof ArrayBuffer &&
         row.data.byteLength === length && sha256Hex(row.data) === row.hash) return row.data;
     return undefined;

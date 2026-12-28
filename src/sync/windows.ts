@@ -1,13 +1,16 @@
 import { runVerifiedChild, sendVerified, type Child, type Transfer } from "./publication";
 import { isSafePath } from "./pathSafety";
 import { SyncError } from "./error";
+import { node } from "./node";
 
-declare function require(module: "child_process"): {
-  spawn(command: string, args: string[], options: {
-    env: Record<string, string | undefined>; windowsHide: boolean; stdio: string[]; cwd: string;
-  }): Child;
-};
-declare function require(module: "process"): { platform: string; env: Record<string, string | undefined> };
+const desktop: {
+  childProcess(): {
+    spawn(command: string, args: string[], options: {
+      env: Record<string, string | undefined>; windowsHide: boolean; stdio: string[]; cwd: string;
+    }): Child;
+  };
+  process(): { platform: string; env: Record<string, string | undefined> };
+} = node;
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/i;
 
@@ -19,7 +22,7 @@ export function windowsRoot(root: string) {
 }
 
 export function windowsPath(root: string, path: string) {
-  return require("process").platform === "win32" && windowsRoot(root) &&
+  return desktop.process().platform === "win32" && windowsRoot(root) &&
     isSafePath(path, { rejectDotPrefix: true, edgeRule: "windows", reserved: "windows" });
 }
 
@@ -437,11 +440,11 @@ export const rmdirScript = buildWindowsScript({
 });
 
 function spawnPowerShell(psScript: string, env: Record<string, string>, stdio: string[]) {
-  const { SystemRoot, SYSTEMROOT } = require("process").env;
+  const { SystemRoot, SYSTEMROOT } = desktop.process().env;
   const windows = SystemRoot ?? SYSTEMROOT;
   if (!windows) throw new Error("Missing SystemRoot");
   const cwd = windows + "\\System32";
-  return require("child_process").spawn(cwd + "\\WindowsPowerShell\\v1.0\\powershell.exe",
+  return desktop.childProcess().spawn(cwd + "\\WindowsPowerShell\\v1.0\\powershell.exe",
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psScript], {
       windowsHide: true, cwd, stdio,
       env: { SystemRoot: windows, PATH: cwd, ...env },

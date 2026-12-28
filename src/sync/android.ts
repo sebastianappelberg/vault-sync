@@ -89,7 +89,7 @@ export async function deleteAndroid(vault: AndroidVault, place: string, path: st
     try {
       // Scans stop while Obsidian still lists a missing note. Give it a moment.
       for (let i = 0; !failed && i < 40 && vault.indexed(path) && await vault.absent(path); i++)
-        await new Promise(resolve => setTimeout(resolve, 50));
+        await new Promise(resolve => window.setTimeout(resolve, 50));
       item = await inspect(vault, place);
       // A tab may save on its way out. So look only once it has gone.
       if (item && item !== "folder") {

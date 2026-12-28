@@ -254,6 +254,12 @@ describe("note sync on iOS", () => {
     const temp = await staging.stage(5, async append => { await append(new ArrayBuffer(3)); await append(new ArrayBuffer(2)); }, () => {});
     expect(await staging.staged(temp, 5)).toBe(true);
     expect(await staging.staged(temp, 4)).toBe(false);
+
+    // Obsidian before 1.12.3 can't append. Nothing is written there.
+    sizes.clear();
+    const old = new Notes({ adapter: { ...adapter, appendBinary: undefined }, configDir: ".obsidian" } as unknown as Vault, null, "ios");
+    await expect(old.stage(5, async () => {}, () => {})).rejects.toThrow("Update Obsidian to 1.12.3");
+    expect(sizes.size).toBe(0);
   });
 
   it("hashes a local file over Capacitor's own scheme only", async () => {
@@ -363,7 +369,6 @@ describe("Platform.isIosApp", () => {
   it.each([true, false])("starts automatic sync (%s)", ios => {
     platform.isIosApp = ios;
     vi.stubGlobal("document", { hidden: false });
-    vi.stubGlobal("window", {});
     vi.stubGlobal("navigator", { onLine: true });
     const host = app();
     const plugin = new VaultSyncPlugin(host as never, {} as never);

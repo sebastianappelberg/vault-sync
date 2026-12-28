@@ -65,6 +65,8 @@ export class DiagnosticsModal extends Modal {
               expiresIn: 7,
               permissions: { contents: "write" },
             }),
+            "_blank",
+            "noopener,noreferrer",
           );
         }),
       )

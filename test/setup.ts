@@ -1,7 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import { afterAll } from "vitest";
+
+// Obsidian's window has the timers and, on desktop, Node's modules.
+Object.defineProperty(globalThis, "window", { value: globalThis, configurable: true, writable: true });
+globalThis.require = createRequire(import.meta.url);
 
 // No test may touch the real user's Library folder. This is not a spy, so
 // vi.restoreAllMocks cannot bring the real home back.

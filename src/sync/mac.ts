@@ -2,20 +2,34 @@ import { checkDirectory, isJournaledMacFolder, isMacFolder, macBase, macFolderPr
 import { runUnlinkDir } from "./linux";
 import { sendVerified, type Child, type Transfer } from "./publication";
 import { SyncError } from "./error";
+import { node } from "./node";
 import { sha256Hex } from "./hash";
 import { isSafePath } from "./pathSafety";
 import { same } from "../engine/content";
 
-declare function require(module: "process"): { platform: string };
-declare function require(module: "child_process"): {
-  spawn(command: string, args: string[], options: { env: object; stdio: (string | number)[]; timeout: number }):
-    Child & { stderr: { on(event: "data", callback: (data: Uint8Array) => void): void } };
-  spawn(command: string, args: string[], options: { env: object; stdio: (string | number)[]; timeout: number }):
-    { once(event: "error" | "close", callback: () => void): void };
-  spawnSync(command: string, args: string[], options: {
-    env: object; input: Uint8Array; stdio: (string | number)[]; timeout: number;
-  }): { status: number | null; stderr: Uint8Array | null };
-};
+const desktop: {
+  process(): { platform: string };
+  childProcess(): {
+    spawn(command: string, args: string[], options: { env: object; stdio: (string | number)[]; timeout: number }):
+      Child & { stderr: { on(event: "data", callback: (data: Uint8Array) => void): void } };
+    spawn(command: string, args: string[], options: { env: object; stdio: (string | number)[]; timeout: number }):
+      { once(event: "error" | "close", callback: () => void): void };
+    spawnSync(command: string, args: string[], options: {
+      env: object; input: Uint8Array; stdio: (string | number)[]; timeout: number;
+    }): { status: number | null; stderr: Uint8Array | null };
+  };
+  fs(): {
+    constants: { O_RDONLY: number; O_RDWR: number; O_DIRECTORY: number; O_NONBLOCK: number };
+    promises: {
+      open(path: string, flags: number): Promise<Directory>;
+      realpath(path: string): Promise<string>;
+      readdir(path: string): Promise<string[]>;
+      readdir(path: string, options: { withFileTypes: true }): Promise<{ name: string; isDirectory(): boolean }[]>;
+      mkdir(path: string, mode: number): Promise<void>;
+    };
+  };
+} = node;
+
 interface MacFileHandle {
   stat(opts: { bigint: true }): Promise<{
     dev: bigint; ino: bigint; nlink: bigint; isFile(): boolean; isDirectory(): boolean;
@@ -26,17 +40,6 @@ interface MacFileHandle {
   close(): Promise<void>;
 }
 type Directory = Parameters<typeof checkDirectory>[1] & { fd: number; sync(): Promise<void>; close(): Promise<void> };
-
-declare function require(module: "fs"): {
-  constants: { O_RDONLY: number; O_RDWR: number; O_DIRECTORY: number; O_NONBLOCK: number };
-  promises: {
-    open(path: string, flags: number): Promise<Directory>;
-    realpath(path: string): Promise<string>;
-    readdir(path: string): Promise<string[]>;
-    readdir(path: string, options: { withFileTypes: true }): Promise<{ name: string; isDirectory(): boolean }[]>;
-    mkdir(path: string, mode: number): Promise<void>;
-  };
-};
 
 interface MacRescue { rescued: Uint8Array; releaseQuarantine(): Promise<void> }
 export type MacReplaceResult = { landed: false } | { landed: true } & Partial<MacRescue>;
@@ -723,7 +726,7 @@ export async function removeEmptyFolderMac(root: string, path: string, disk: Mac
     const physical = await disk.realpath?.(root);
     if (!physical || !root.startsWith("/") || physical !== root.replace(/\/+$/, ""))
       throw new SyncError(failure);
-    const { O_RDONLY, O_DIRECTORY } = require("fs").constants;
+    const { O_RDONLY, O_DIRECTORY } = desktop.fs().constants;
     const dir = await disk.open(root, O_RDONLY | O_DIRECTORY | noFollowAny);
     try {
       outcome = await runUnlinkDir(
@@ -752,7 +755,7 @@ export function validMacPath(path: string) {
 export async function produce(dir: Omit<Directory, "sync">, temp: Omit<Directory, "sync">, confirm: () => Promise<void>,
   path: string, size: number, hash: string, transfer: Transfer, prepare: () => Promise<void>,
   vaultPhysical: string, tempPhysical: string) {
-  if (require("process").platform !== "darwin" || !validMacPath(path) ||
+  if (desktop.process().platform !== "darwin" || !validMacPath(path) ||
       !vaultPhysical.startsWith("/") || vaultPhysical.length <= 1 || vaultPhysical.endsWith("/") ||
       !tempPhysical.startsWith("/") || tempPhysical.length <= 1 || tempPhysical.endsWith("/"))
     throw new MacFailure("Unsupported Mac path.");
@@ -762,7 +765,7 @@ export async function produce(dir: Omit<Directory, "sync">, temp: Omit<Directory
   ]) + "\n");
   const args = ["-l", "JavaScript", "-e", macProducerScript,
     ".forge-" + crypto.randomUUID() + ".part", "sync"];
-  const child = require("child_process").spawn("/usr/bin/osascript", args,
+  const child = desktop.childProcess().spawn("/usr/bin/osascript", args,
     { env: {}, stdio: ["pipe", "pipe", "pipe", dir.fd, temp.fd], timeout: 600000 });
   let phase = "launch";
   const tracker = createStderrPhaseTracker(p => { phase = p; });
@@ -780,7 +783,7 @@ export async function produce(dir: Omit<Directory, "sync">, temp: Omit<Directory
   } catch (error) {
     tracker.flush();
     if (error instanceof SyncError) throw error;
-    if (journalError) throw journalError;
+    if (journalError) throw journalError as Error;
     if (phase === "occupied") throw new MacOccupiedError("Mac destination occupied.");
     throw new MacFailure("Mac creation stopped during " + phase + ".");
   }
@@ -797,7 +800,7 @@ const exclusiveLock = 0x20;
 // Another owner, looser mode, link or other file type there is refused, never
 // repaired.
 async function openMacBase(base: string): Promise<Directory | null> {
-  const { promises: disk, constants } = require("fs");
+  const { promises: disk, constants } = desktop.fs();
   let dir: Directory;
   try { dir = await disk.open(base, constants.O_DIRECTORY | constants.O_NONBLOCK | noFollowAny); }
   catch (error) {
@@ -836,12 +839,12 @@ async function withPinnedMacDirs<T>(
     temp: Directory;
     vaultPhysical: string;
     tempPhysical: string;
-    confirm(): Promise<void>;
+    confirm: () => Promise<void>;
   }) => Promise<T>,
   lock = 0,
 ): Promise<T> {
-  if (require("process").platform !== "darwin") throw Error();
-  const { promises: disk, constants } = require("fs");
+  if (desktop.process().platform !== "darwin") throw Error();
+  const { promises: disk, constants } = desktop.fs();
   const pin = (name: string, flags = 0) => disk.open(name, constants.O_DIRECTORY | noFollowAny | flags);
   const physical = await disk.realpath(root);
   if (!root.startsWith("/") || physical !== root.replace(/\/+$/, ""))
@@ -903,7 +906,7 @@ async function withPinnedMacDirs<T>(
 // Create the private directory for one change and flush it with its parents, so
 // once its name is journaled a missing directory can only mean it was cleared.
 export async function prepareMac(root: string): Promise<string> {
-  const { promises: disk, constants } = require("fs");
+  const { promises: disk, constants } = desktop.fs();
   try {
     return await withPinnedMacDirs(root, null, async ({ temp, tempPhysical: name, confirm }) => {
       await confirm();
@@ -931,8 +934,8 @@ const helperFile = RegExp(`^\\.forge-${uuid}\\.part(\\.(control|pub|held|spare))
 // about the rest. After two seconds no further folder is read and no helper
 // starts, so the sync never waits long. Anything left here costs only space.
 export async function tidyMac(root: string, pending?: string) {
-  if (require("process").platform !== "darwin") return;
-  const { promises: disk } = require("fs");
+  if (desktop.process().platform !== "darwin") return;
+  const { promises: disk } = desktop.fs();
   const base = await macBase();
   const dir = await openMacBase(base);
   if (!dir) return;
@@ -945,7 +948,7 @@ export async function tidyMac(root: string, pending?: string) {
       const args = ["-l", "JavaScript", "-e", macTidyScript, JSON.stringify(batch)];
       batch = [];
       await new Promise<void>(resolve => {
-        const child = require("child_process").spawn("/usr/bin/osascript", args,
+        const child = desktop.childProcess().spawn("/usr/bin/osascript", args,
           { env: {}, stdio: ["ignore", "ignore", "ignore", dir.fd], timeout: 5000 });
         child.once("error", () => resolve());
         child.once("close", () => resolve());
@@ -968,7 +971,7 @@ export async function tidyMac(root: string, pending?: string) {
 // Open what a helper displaced, if anything, and verify one regular note by
 // descriptor. Never wait on another file type, and reclaim only by descriptor.
 async function readHeld(quarantine: string, dir: Directory): Promise<Partial<MacRescue>> {
-  const { promises: disk, constants } = require("fs");
+  const { promises: disk, constants } = desktop.fs();
   await checkDirectory(quarantine, dir);
   const names = (await disk.readdir(quarantine)).filter(name => name.endsWith(".held"));
   if (!names.length) return {};
@@ -1019,7 +1022,7 @@ const uninspected = (quarantine: string, path: string) =>
 export async function rescueMac(quarantine: string, path: string, expected: Uint8Array | null,
   next: Uint8Array | null): Promise<Partial<MacRescue> | null> {
   if (!await isJournaledMacFolder(quarantine)) throw new SyncError("Invalid private Mac folder in the journal. Preserve device storage for recovery.");
-  const { promises: disk, constants } = require("fs");
+  const { promises: disk, constants } = desktop.fs();
   try { if (!await confirmMacBase()) return null; }
   catch (error) {
     throw error instanceof SyncError
@@ -1074,7 +1077,7 @@ export async function replaceMac(root: string, quarantine: string, path: string,
       let phase = "launch";
       await confirm();
       const ran = await exclusively(() => {
-        const { status, stderr } = require("child_process").spawnSync("/usr/bin/osascript", args,
+        const { status, stderr } = desktop.childProcess().spawnSync("/usr/bin/osascript", args,
           { env: {}, input, stdio: ["pipe", "ignore", "pipe", dir.fd, temp.fd], timeout: 60000 });
         const tracker = createStderrPhaseTracker(p => { phase = p; });
         if (stderr) tracker.push(stderr);

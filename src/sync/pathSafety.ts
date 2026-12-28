@@ -1,3 +1,4 @@
+// eslint-disable-next-line no-control-regex -- control characters are refused on purpose
 export const UNSAFE_SEGMENT_CHARS = /[<>:"\\|?*\x00-\x1f\uFFFD]/;
 export const STANDARD_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 export const WINDOWS_RESERVED_NAME = /^(?:conin\$|conout\$|com[¹²³\d]|lpt[¹²³\d]|con|prn|aux|nul) *(?:\.|$)/i;

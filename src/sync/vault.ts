@@ -4,7 +4,7 @@ import { deleteAndroid, prepareAndroid, reclaimAndroid, rescueAndroid, type Andr
 import { sha1 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import type { Vault as Host } from "obsidian";
+import type { DataAdapter, Vault as Host } from "obsidian";
 import type { Held, LocalAction, LocalEntry, ReplaceOutcome, Rescue, State, Tracked, Vault } from "../engine";
 import { blobSha, same } from "../engine/content";
 import { note, noteFolder, obstructsConfig, parents, within } from "../engine/paths";
@@ -12,16 +12,19 @@ import { deleteWindows, publishWindows, removeEmptyFolderWindows, replaceWindows
 import { sha256Hex } from "./hash";
 import { isSafePath } from "./pathSafety";
 import { SyncError } from "./error";
+import { node } from "./node";
 import type { Editors } from "./editors";
 
 export { linkHelpers, linkUnnamed } from "./linux";
 export { RMDIR_MAC_SCRIPT } from "./mac";
 
-declare function require(module: "fs"): {
-  constants: { O_RDONLY: number; O_WRONLY: number; O_RDWR: number; O_NONBLOCK?: number };
-  lstatSync(path: string): { isFile(): boolean; nlink: number; size: number; mtimeMs: number };
-};
-declare function require(module: "process"): { platform: string };
+const desktop: {
+  fs(): {
+    constants: { O_RDONLY: number; O_WRONLY: number; O_RDWR: number; O_NONBLOCK?: number };
+    lstatSync(path: string): { isFile(): boolean; nlink: number; size: number; mtimeMs: number };
+  };
+  process(): { platform: string };
+} = node;
 
 type Files = Pick<Host, "adapter" | "createBinary" | "createFolder" | "getAllLoadedFiles" | "getFileByPath" | "configDir" | "on" | "offref">;
 interface Identity { dev: bigint; ino: bigint; isFile(): boolean; isFIFO(): boolean; isSymbolicLink(): boolean; nlink: bigint }
@@ -42,6 +45,10 @@ interface Disk {
 }
 interface Item { path: string; kind: "file" | "folder" | "symlink"; size: number }
 
+// Obsidian's adapters have it on desktop and on mobile, but only the desktop one declares it.
+function hasFullPath(adapter: DataAdapter): adapter is DataAdapter & { getFullPath(path: string): string } {
+  return typeof (adapter as { getFullPath?: unknown }).getFullPath === "function";
+}
 export function safe(path: string) {
   return isSafePath(path);
 }
@@ -62,9 +69,9 @@ export class Notes implements Vault {
   readonly visibleOnly = true;
   readonly configDir: string;
   constructor(private host: Files, private disk: Disk | null,
-    private platform = disk ? require("process").platform : "android",
+    private platform = disk ? desktop.process().platform : "android",
     private editors?: Editors) {
-    this.root = (host.adapter as Files["adapter"] & { getFullPath(p: string): string }).getFullPath("");
+    this.root = hasFullPath(host.adapter) ? host.adapter.getFullPath("") : "";
     if (!this.root) throw incomplete();
     // Without a path to compare with, nothing could keep this folder out of sync. Nor can it be
     // where the plugin puts notes it deletes, or files it downloads.
@@ -76,6 +83,7 @@ export class Notes implements Vault {
     const raw = this.absolute("").replace(/^file:\/\//, "");
     if (this.platform === "ios") {
       // Only the app's own Documents folder. iCloud Drive syncs and evicts files by itself.
+      // eslint-disable-next-line no-control-regex -- control characters are refused on purpose
       if (/(^|\/)\.\.(\/|$)/.test(raw) || /[\x00-\x1f]/.test(raw) ||
           !/^(?:\/private)?\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/Documents\/[^/]/.test(raw))
         throw new SyncError("Use an On My iPhone or On My iPad vault, not iCloud Drive.");
@@ -107,7 +115,7 @@ export class Notes implements Vault {
     const disk = this.disk;
     if (!disk) throw incomplete();
     // Don't wait for a writer if a FIFO took the name. Windows has no such flag.
-    const { O_RDONLY, O_NONBLOCK = 0 } = require("fs").constants;
+    const { O_RDONLY, O_NONBLOCK = 0 } = desktop.fs().constants;
     const file = await disk.open(this.absolute(path), O_RDONLY | O_NONBLOCK | flags);
     const check = async () => {
       const actual = await file.stat({ bigint: true });
@@ -134,7 +142,7 @@ export class Notes implements Vault {
   }
 
   protected get macReplacer(): typeof replaceMac | undefined {
-    return this.platform === "darwin" && require("process").platform === "darwin" ? replaceMac : undefined;
+    return this.platform === "darwin" && desktop.process().platform === "darwin" ? replaceMac : undefined;
   }
 
   canMacReplace(path: string) {
@@ -177,7 +185,7 @@ export class Notes implements Vault {
         if (!open()) return;
         // Adding nothing changes nothing, but Obsidian looks at the file afterwards.
         try { await this.host.adapter.append(place, ""); } catch { /* its file watcher may tell it too */ }
-        for (let i = 0; i < 40 && open(); i++) await new Promise(resolve => setTimeout(resolve, 50));
+        for (let i = 0; i < 40 && open(); i++) await new Promise(resolve => window.setTimeout(resolve, 50));
       },
       watchSpelling: path => {
         const names = [...parents(path), path], keys = new Set(names.map(p => this.pathKey(p)));
@@ -223,12 +231,12 @@ export class Notes implements Vault {
   // Its read waits forever if a FIFO took the name, so watch until it returns.
   private async exclusively(path: string, commit: (text: string) => void) {
     const done = new Error("Committed"), refused = new Error("Refused");
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: number | undefined;
     let ran = false, fifo = false, over = false;
-    const stop = () => { over = true; clearTimeout(timer); };
+    const stop = () => { over = true; window.clearTimeout(timer); };
     const watch = new Promise<never>((_, reject) => {
       const next = () => {
-        timer = setTimeout(() => this.releaseFifo(path, () => {
+        timer = window.setTimeout(() => this.releaseFifo(path, () => {
           // The callback has begun or the call has ended. Leave the path alone.
           if (over) return false;
           return fifo = true;
@@ -260,7 +268,7 @@ export class Notes implements Vault {
     try { stat = await disk.lstat(name, { bigint: true }); }
     catch { return; } // the pending read reports this itself
     if (!stat.isFIFO() || !found()) return;
-    const { O_WRONLY, O_NONBLOCK = 0 } = require("fs").constants;
+    const { O_WRONLY, O_NONBLOCK = 0 } = desktop.fs().constants;
     try { await (await disk.open(name, O_WRONLY | O_NONBLOCK | noFollowAny)).close(); }
     catch (error) {
       const code = (error as { code?: string })?.code;
@@ -341,7 +349,7 @@ export class Notes implements Vault {
   }
 
   protected get producer(): typeof publishWindows | undefined {
-    if (this.platform === "darwin" && require("process").platform === "darwin") return publishMac;
+    if (this.platform === "darwin" && desktop.process().platform === "darwin") return publishMac;
     return this.platform === "win32" ? publishWindows : undefined;
   }
 
@@ -452,7 +460,7 @@ export class Notes implements Vault {
       if (result === "occupied") throw incomplete();
       if (result === "absent" && !this.host.getAllLoadedFiles().some(f => this.pathKey(f.path) === key)) return;
       if (attempt === 20) throw incomplete();
-      await new Promise(resolve => setTimeout(resolve, 50));
+      await new Promise(resolve => window.setTimeout(resolve, 50));
     }
   }
 
@@ -504,6 +512,7 @@ export class Notes implements Vault {
   async stage(size: number, transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
     progress: (message: string) => void) {
     const adapter = this.host.adapter;
+    if (typeof adapter.appendBinary !== "function") throw new SyncError("Update Obsidian to 1.12.3 or later to download library files.");
     const temp = ".forge-vault-sync-" + crypto.randomUUID() + ".part";
     progress("Staging " + temp);
     if (await adapter.exists(temp, true)) throw incomplete();
@@ -561,10 +570,11 @@ export class Notes implements Vault {
     if (this.disk) {
       return this.withFile(path, file => this.hashFile(file, size));
     }
-    // Only the local WebView resource handler. Never send credentials here.
+    // Only the local WebView resource handler. Never send credentials here. Not requestUrl, which
+    // would hold the whole file in memory: this reads it as a stream.
     const url = new URL(this.host.adapter.getResourcePath(path));
     if (url.hostname !== "localhost" || !["http:", "https:", "capacitor:"].includes(url.protocol)) throw incomplete();
-    const response = await fetch(url, { redirect: "error", credentials: "omit", cache: "no-store" });
+    const response = await window.fetch(url, { redirect: "error", credentials: "omit", cache: "no-store" });
     if (response.status !== 200 || !response.body) throw incomplete();
     const reader = response.body.getReader();
     const hash = git ? sha1.create().update(new TextEncoder().encode("blob " + size + "\0")) : sha256.create();
@@ -658,7 +668,7 @@ export class Notes implements Vault {
       if (this.disk) throw incomplete();
       for (const path of stale) if (await this.host.adapter.exists(path)) throw incomplete();
       if (attempt === 40) throw new SyncError(`Obsidian still lists ${stale[0]}, which is no longer in the vault's storage. Sync will try again. If this continues, restart Obsidian.`);
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await new Promise(resolve => window.setTimeout(resolve, 250));
     }
   }
 
@@ -709,7 +719,7 @@ export class Notes implements Vault {
   private withOpenNote<T>(path: string, use: (confirm: () => Promise<void>) => Promise<T>) {
     if (!this.disk) return use(async () => {});
     return this.withFile(path, (file, check) => use(async () => { await file.sync(); await check(); }),
-      require("fs").constants.O_RDWR | this.noFollow);
+      desktop.fs().constants.O_RDWR | this.noFollow);
   }
 
   private canUpdateOpen(path: string) {
@@ -728,7 +738,7 @@ export class Notes implements Vault {
     const { mtime, size } = known(), pause = this.disk ? 1000 : 2000;
     const noticed = () => {
       if (!this.disk) return true;
-      const item = require("fs").lstatSync(this.absolute(path));
+      const item = desktop.fs().lstatSync(this.absolute(path));
       return item.isFile() && item.nlink === 1 && item.size === size && Math.round(item.mtimeMs) === mtime;
     };
     let rest = false;
@@ -853,7 +863,8 @@ export class Notes implements Vault {
       try {
         const replaced = await replaceWindows(this.root, path, expected.length, sha256Hex(expected),
           next.length, sha256Hex(next), append => append(next.slice().buffer), async () => {
-            if (refused = opened()) throw incomplete();
+            refused = opened();
+            if (refused) throw incomplete();
           });
         if (!replaced) return false;
       } catch (error) {

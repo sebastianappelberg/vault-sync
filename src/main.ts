@@ -56,8 +56,8 @@ export default class VaultSyncPlugin extends Plugin {
     this.registerEvent(vault.on("modify", changed));
     this.registerEvent(vault.on("delete", changed));
     this.registerEvent(vault.on("rename", changed));
-    const foreground = () => this.scheduler.foreground(!document.hidden);
-    this.registerDomEvent(document, "visibilitychange", foreground);
+    const foreground = () => this.scheduler.foreground(!window.document.hidden);
+    this.registerDomEvent(window.document, "visibilitychange", foreground);
     this.registerDomEvent(window, "online", () => this.scheduler.network(true));
     this.registerDomEvent(window, "offline", () => this.scheduler.network(false));
     this.scheduler.network(navigator.onLine);
@@ -170,7 +170,7 @@ export default class VaultSyncPlugin extends Plugin {
     ].filter(Boolean);
     return {
       http: obsidianHttp,
-      fetch: typeof fetch === "function" ? fetch.bind(window) : undefined,
+      fetch: typeof window.fetch === "function" ? window.fetch.bind(window) : undefined,
       files: {
         exists: (p) => adapter.exists(p),
         read: (p) => adapter.read(p),
@@ -194,7 +194,7 @@ export default class VaultSyncPlugin extends Plugin {
             const opened = await new Promise<IDBDatabase>((resolve, reject) => {
               const open = indexedDB.open(name, 1);
               open.onupgradeneeded = () => open.result.createObjectStore("check");
-              open.onerror = () => reject(open.error);
+              open.onerror = () => reject(open.error ?? new Error("IndexedDB could not be opened"));
               open.onsuccess = () => resolve(open.result);
             });
             db = opened;

@@ -1,3 +1,11 @@
+.forge-vault-sync-field {
+  width: 100%;
+}
+
+.forge-vault-sync-qr {
+  max-width: 100%;
+}
+
 .forge-vault-sync-diagnostics .forge-vault-sync-report {
   width: 100%;
   min-height: 12em;

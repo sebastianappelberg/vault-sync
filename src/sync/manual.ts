@@ -85,7 +85,7 @@ export class Manual {
         onConflict: async conflict => {
           // Deliver the notice even if storage fails. Reconcile awaits both
           // before acknowledging, and can replay after either interruption.
-          await report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] });
+          report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] });
           await store.recordConflict(conflict);
         },
         onLoss: path => report({ status: "retry", conflicts: [], losses: [path], skipped: [], approvals: [] }),

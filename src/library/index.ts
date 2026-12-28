@@ -42,7 +42,7 @@ export async function readIndex(git: Git, tree: Tree): Promise<Index> {
   const bytes = await git.blob(file.sha);
   check(await blobSha(bytes) === file.sha);
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  const data = JSON.parse(text);
+  const data = JSON.parse(text) as Record<string, RecordEntry> | null;
   check(data && typeof data === "object" && !Array.isArray(data));
   const index = new Map<string, RecordEntry>(Object.entries(data));
   validate(index);

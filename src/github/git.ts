@@ -17,6 +17,14 @@ function encode(bytes: Uint8Array): string {
   return result;
 }
 
+// GitHub's answers, as far as they are used. Nothing in them is trusted before it is checked.
+interface Ref { ref?: unknown; object?: { type?: unknown; sha?: unknown } }
+interface Repository { id?: unknown; full_name?: unknown; private?: unknown; archived?: unknown; permissions?: { push?: unknown } }
+interface Commit { sha?: unknown; tree?: { sha?: unknown }; parents?: { sha?: unknown }[] }
+interface Listed { sha?: unknown; truncated?: unknown; tree?: { path?: unknown; type?: unknown; mode?: unknown; sha?: unknown }[] }
+interface Blob { sha?: unknown; encoding?: unknown; content?: unknown; size?: unknown }
+interface Comparison { status?: unknown; base_commit?: { sha?: unknown }; merge_base_commit?: { sha?: unknown } }
+
 // The original error may hold request details, so it goes no further.
 async function send(http: Http, request: Parameters<Http>[0]) {
   try { return await http(request); }
@@ -31,7 +39,7 @@ async function readMain(http: Http, name: string, token: string, previous?: Main
   const response = await send(http, { url: API + "/repos/" + name + "/git/ref/heads/main", method: "GET", headers });
   if (response.status === 304 && previous?.etag) return previous;
   if (response.status !== 200) throw new SyncError(`GitHub HTTP ${response.status}. Check main, access and rate limits.`);
-  const ref = JSON.parse(response.text);
+  const ref = JSON.parse(response.text) as Ref | null;
   check(ref?.ref === "refs/heads/main" && ref.object?.type === "commit");
   return { head: sha(ref.object.sha), etag: header(response, "etag") };
 }
@@ -60,44 +68,46 @@ export class GitHub implements Git {
   }
   get repositoryId() { return this.id!; }
 
-  private async request(path: string, method = "GET", data?: unknown) {
+  private async request<T extends object | null>(path: string, method = "GET", data?: unknown): Promise<T> {
     const response = await send(this.http, {
       url: API + "/repos/" + this.name + path, method,
       // Only the repository itself can change here. The rest is addressed by SHA.
       headers: path ? apiHeaders(this.token) : freshHeaders(this.token),
       ...(data ? { body: JSON.stringify(data), contentType: "application/json" } : {}),
     });
-    if (method === "PATCH" && [409, 422].includes(response.status)) return null;
+    if (method === "PATCH" && [409, 422].includes(response.status)) return null as T;
     if (response.status !== (method === "POST" ? 201 : 200))
       throw new SyncError(`GitHub HTTP ${response.status}. Check the repository, main, Contents write permission and rate limits.`);
-    const value = JSON.parse(response.text);
+    const value = JSON.parse(response.text) as T;
     check(value && typeof value === "object");
     return value;
   }
 
   async identity() {
-    const meta = await this.request("");
+    const meta = await this.request<Repository>("");
     if (meta.private !== true || meta.archived !== false || meta.permissions?.push !== true ||
-        meta.full_name?.toLowerCase() !== this.name.toLowerCase() || !Number.isSafeInteger(meta.id) ||
+        typeof meta.full_name !== "string" || meta.full_name.toLowerCase() !== this.name.toLowerCase() ||
+        typeof meta.id !== "number" || !Number.isSafeInteger(meta.id) ||
         (this.id !== undefined && this.id !== meta.id))
       throw new SyncError("Expected the same writable private repository. Check access and repository identity.");
     this.id = meta.id;
   }
 
   private async listing(head: string): Promise<Listing> {
-    const commit = await this.request("/git/commits/" + head);
+    const commit = await this.request<Commit>("/git/commits/" + head);
     check(commit.sha === head);
-    const root = sha(commit.tree.sha);
-    const result = await this.request("/git/trees/" + root + "?recursive=1");
+    const root = sha(commit.tree?.sha);
+    const result = await this.request<Listed>("/git/trees/" + root + "?recursive=1");
     check(result.sha === root && result.truncated === false && Array.isArray(result.tree));
     const entries: RemoteEntry[] = [], leaves = new Map<string, string>(), seen = new Set<string>();
-    for (const { path, type, mode, sha: hash } of result.tree) {
+    for (const { path, type, mode, sha: value } of result.tree) {
       check(typeof path === "string" && !seen.has(path) && !path.includes("\uFFFD") &&
         path.split("/").every(p => p && p !== "." && p !== ".."));
       seen.add(path);
-      sha(hash);
+      const hash = sha(value);
       if (type === "tree" && mode === "040000") entries.push({ path, kind: "folder" });
       else {
+        check(typeof mode === "string");
         leaves.set(path, mode + hash);
         if (type === "blob" && (mode === "100644" || mode === "100755"))
           entries.push({ path, kind: "file", sha: hash });
@@ -130,8 +140,8 @@ export class GitHub implements Git {
   }
 
   async blob(hash: string) {
-    const result = await this.request("/git/blobs/" + sha(hash));
-    check(result.sha === hash && result.encoding === "base64");
+    const result = await this.request<Blob>("/git/blobs/" + sha(hash));
+    check(result.sha === hash && result.encoding === "base64" && typeof result.content === "string");
     const bytes = Uint8Array.from(atob(result.content), c => c.charCodeAt(0));
     check(bytes.length === result.size);
     return bytes; // reconcile checks the Git hash
@@ -139,9 +149,9 @@ export class GitHub implements Git {
 
   private async upload(bytes: Uint8Array, expectedSha?: string) {
     const expected = expectedSha ?? await blobSha(bytes);
-    const result = await this.request("/git/blobs", "POST", { encoding: "base64", content: encode(bytes) });
+    const result = await this.request<Blob>("/git/blobs", "POST", { encoding: "base64", content: encode(bytes) });
     check(result.sha === expected);
-    return result.sha as string;
+    return expected;
   }
 
   async prepare(parent: string, changes: Change[], message: string) {
@@ -172,9 +182,9 @@ export class GitHub implements Git {
     await runBounded([...uploads], MAX_BLOB_CONCURRENCY, async ([hash, bytes]) => {
       await this.upload(bytes, hash);
     });
-    const root = sha((await this.request("/git/trees", "POST", { base_tree: base.root, tree })).sha);
-    const result = await this.request("/git/commits", "POST", { message, tree: root, parents: [parent] });
-    check(result.parents.length === 1 && result.parents[0].sha === parent);
+    const root = sha((await this.request<Listed>("/git/trees", "POST", { base_tree: base.root, tree })).sha);
+    const result = await this.request<Commit>("/git/commits", "POST", { message, tree: root, parents: [parent] });
+    check(result.parents?.length === 1 && result.parents[0]?.sha === parent);
     const candidate = await this.listing(sha(result.sha));
     check(candidate.root === root && expected.size === candidate.leaves.size);
     for (const [path, value] of expected) check(candidate.leaves.get(path) === value);
@@ -183,16 +193,17 @@ export class GitHub implements Git {
 
   async publish(commit: string) {
     await this.identity();
-    const result = await this.request("/git/refs/heads/main", "PATCH", { sha: sha(commit), force: false });
+    const result = await this.request<Ref | null>("/git/refs/heads/main", "PATCH", { sha: sha(commit), force: false });
     if (!result) return false;
-    check(result.ref === "refs/heads/main" && result.object.sha === commit);
+    check(result.ref === "refs/heads/main" && result.object?.sha === commit);
     return true;
   }
 
   async contains(head: string, commit: string) {
     if (head === commit) return true;
-    const comparison = await this.request(`/compare/${sha(commit)}...${sha(head)}?per_page=1`);
-    check(comparison.base_commit.sha === commit && ["ahead", "behind", "diverged", "identical"].includes(comparison.status));
-    return sha(comparison.merge_base_commit.sha) === commit;
+    const comparison = await this.request<Comparison>(`/compare/${sha(commit)}...${sha(head)}?per_page=1`);
+    check(comparison.base_commit?.sha === commit && typeof comparison.status === "string" &&
+      ["ahead", "behind", "diverged", "identical"].includes(comparison.status));
+    return sha(comparison.merge_base_commit?.sha) === commit;
   }
 }

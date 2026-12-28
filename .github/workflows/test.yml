@@ -1,4 +1,4 @@
-# Runs typecheck, unit tests, native filesystem tests and probes, and the
+# Runs lint, typecheck, unit tests, native filesystem tests and probes, and the
 # production bundle on Linux and Windows on free GitHub-hosted runners, and waits for the
 # same on macOS (test-macos.yml). macOS tests that no Mac starts within 5 minutes count as
 # passing, with a warning. When this passes on main, release.yml publishes a new version.
@@ -37,6 +37,9 @@ jobs:
           cache: npm
 
       - run: npm ci
+
+      - name: Run lint
+        run: npm run lint
 
       - name: Run typecheck and tests
         run: npm test -- --reporter=default --reporter=github-actions --reporter=json "--outputFile=${{ runner.temp }}/vitest-report.json"

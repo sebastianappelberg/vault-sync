@@ -1,4 +1,3 @@
-declare function require(module: "fs"): { promises: NonNullable<ConstructorParameters<typeof Notes>[1]> };
 import { Modal, Notice, Platform, Setting, type TextComponent } from "obsidian";
 import { parseRepository } from "../github/http";
 import { syncKeyUrl } from "../github/keyTemplate";
@@ -6,6 +5,7 @@ import { replaceSyncKey } from "./connectionKey";
 import type VaultSyncPlugin from "../main";
 import type { Approval, PullReview } from "../engine";
 import { SyncError } from "./error";
+import { node } from "./node";
 import { connection, Journal, MissingJournal } from "./store";
 import type { LibraryReview, Selection } from "../library/sync";
 import { same } from "../engine/content";
@@ -13,6 +13,10 @@ import { historyMessage, names, onlyHeld, syncResult, type NoteReport, type Resu
 import { conflictSetting } from "./conflicts";
 import { Editors } from "./editors";
 import { Notes } from "./vault";
+
+const desktop: {
+  fs(): { promises: NonNullable<ConstructorParameters<typeof Notes>[1]> };
+} = node;
 
 async function shareCopy(filename: string, bytes: Uint8Array) {
   try {
@@ -108,7 +112,7 @@ function confirmation(
     render(modal.contentEl);
     new Setting(modal.contentEl)
       .addButton(b => b.setButtonText(cancel).onClick(() => modal.close()))
-      .addButton(b => b.setButtonText(approve).setWarning().onClick(() => {
+      .addButton(b => b.setButtonText(approve).setClass("mod-warning").onClick(() => {
         resolve(true);
         modal.close();
       }));
@@ -131,7 +135,7 @@ function confirmChanges(plugin: VaultSyncPlugin, repo: string, changes: Approval
         : change.direction === "push"
         ? "Delete on GitHub (main)" : "Replace or remove on this device" });
       for (const text of change.paths) {
-        content.createEl("div", { text });
+        content.createDiv({ text });
         if (change.direction === "rollback" || change.direction === "placement") {
           content.createEl("small", { text: `Local ${change.observed?.slice(0, 12) ?? "missing"} · expected ${change.expected?.slice(0, 12) ?? "absent"} · main ${change.head.slice(0, 12)}` });
           new Setting(content).addButton(b => b.setButtonText("Inspect recovery versions").onClick(() => recovery(plugin, text)));
@@ -157,9 +161,9 @@ function failure(error: unknown) {
 
 function preferences(plugin: VaultSyncPlugin, generation?: string) {
   const slot = "forge-vault-sync:library:" + generation;
-  const raw = plugin.app.loadLocalStorage(slot);
+  const raw = plugin.app.loadLocalStorage(slot) as { mode?: unknown; folders?: unknown } | null;
   const selection: Selection = { mode: raw?.mode === "all" || raw?.mode === "chosen" ? raw.mode : "none",
-    folders: Array.isArray(raw?.folders) ? raw.folders.filter((f: unknown) => typeof f === "string") : [] };
+    folders: Array.isArray(raw?.folders) ? raw.folders.filter((f: unknown): f is string => typeof f === "string") : [] };
   return { selection, save: () => plugin.app.saveLocalStorage(slot, selection) };
 }
 
@@ -182,7 +186,7 @@ function reviewLibraryChange(plugin: VaultSyncPlugin, change: LibraryReview) {
 function confirmRemoval(plugin: VaultSyncPlugin, paths: string[]) {
   return confirmation(plugin, "Remove missing library paths from main?", "Remove entries", content => {
     content.createEl("p", { text: "Approve only intentional moves or deletions. Release assets remain on GitHub." });
-    for (const text of paths) content.createEl("div", { text });
+    for (const text of paths) content.createDiv({ text });
   }, "Keep entries");
 }
 
@@ -212,7 +216,7 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
       } else new Notice("Checking vault and GitHub…");
       if (!(Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp)) throw new SyncError("Desktop, Android and iOS only.");
       const platform = Platform.isDesktopApp ? manualPulls ? "manual" : undefined : Platform.isIosApp ? "ios" : "android";
-      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? require("fs").promises : null, platform, new Editors(plugin.app));
+      const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? desktop.fs().promises : null, platform, new Editors(plugin.app));
 
       let notice: Notice | undefined;
       try {

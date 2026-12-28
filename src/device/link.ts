@@ -56,7 +56,7 @@ export async function unlock(link: string, code: string): Promise<Credentials> {
   const plain = await crypto.subtle.decrypt({
     name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData,
   }, aes, bytes.subarray(12));
-  const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plain));
+  const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plain)) as Record<string, unknown> | null;
   if (!data || Object.keys(data).length !== 3 || !Object.hasOwn(data, "id") || !Object.hasOwn(data, "key") || !Object.hasOwn(data, "name"))
     throw Error("Invalid setup data");
   const { name, id, key } = data;
