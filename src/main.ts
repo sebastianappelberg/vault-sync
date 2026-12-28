@@ -6,7 +6,7 @@ import { runSync, setup, showSyncStatus, syncNow } from "./sync/ui";
 import { apiVersion, Platform, Plugin, PluginSettingTab, requestUrl, Setting, type App } from "obsidian";
 import { httpOver, type Http } from "./github/http";
 import { DiagnosticsModal, PROTOCOL_ACTION } from "./diagnostics/modal";
-import type { DiagnosticsHost, DiagnosticsSecrets } from "./diagnostics/runner";
+import { classifyVaultStorage, type DiagnosticsHost, type DiagnosticsSecrets } from "./diagnostics/runner";
 import { DiagnosticsSession } from "./diagnostics/session";
 import { DEFAULT_SETTINGS, SECRET_IDS, type VaultSyncSettings } from "./settings";
 
@@ -142,6 +142,21 @@ export default class VaultSyncPlugin extends Plugin {
     this.secretStorage()?.setSecret(id, value);
   }
 
+  /** The kind of storage the vault is in, for the report. The path itself stays here. */
+  private vaultStorage(): NonNullable<DiagnosticsHost["vaultStorage"]> {
+    const adapter = this.app.vault.adapter as App["vault"]["adapter"] & { getFullPath?: (p: string) => string };
+    try {
+      const path = adapter.getFullPath?.("");
+      if (typeof path === "string") {
+        const { ok, label } = classifyVaultStorage(path, Platform);
+        return { ok, detail: label };
+      }
+    } catch {
+      // Not reported: the error could quote the path.
+    }
+    return { ok: false, detail: "getFullPath unavailable" };
+  }
+
   diagnosticsHost(progress: (text: string) => void): DiagnosticsHost {
     const adapter = this.app.vault.adapter;
     const memory = (performance as Performance & { memory?: { jsHeapSizeLimit: number } }).memory;
@@ -165,6 +180,70 @@ export default class VaultSyncPlugin extends Plugin {
         appendBinary: typeof adapter.appendBinary === "function" ? (p, d) => adapter.appendBinary(p, d) : undefined,
         remove: (p) => adapter.remove(p),
         mkdir: (p) => adapter.mkdir(p),
+        // Desktop sync reads files from disk, and its app:// URLs would fail the mobile check.
+        getResourcePath: !Platform.isDesktopApp && typeof adapter.getResourcePath === "function" ? (p) => adapter.getResourcePath(p) : undefined,
+      },
+      vaultStorage: this.vaultStorage(),
+      browserChecks: {
+        // The sync journal needs strict durability. This uses a database of its own.
+        indexedDbStrict: async () => {
+          if (typeof indexedDB === "undefined") return { ok: false, detail: "IndexedDB not available" };
+          const name = "forge-vault-sync-diagnostics-idb";
+          let db: IDBDatabase | undefined;
+          try {
+            const opened = await new Promise<IDBDatabase>((resolve, reject) => {
+              const open = indexedDB.open(name, 1);
+              open.onupgradeneeded = () => open.result.createObjectStore("check");
+              open.onerror = () => reject(open.error);
+              open.onsuccess = () => resolve(open.result);
+            });
+            db = opened;
+            return await new Promise<{ ok: boolean; detail: string }>((resolve, reject) => {
+              const tx = opened.transaction("check", "readwrite", { durability: "strict" });
+              const strict = tx.durability === "strict";
+              const marker = `check-${Date.now()}`;
+              const store = tx.objectStore("check");
+              store.put(marker, "marker");
+              const read = store.get("marker");
+              tx.oncomplete = () => {
+                const same = read.result === marker;
+                resolve({
+                  ok: strict && same,
+                  detail: !strict ? "strict durability not supported" : same ? "strict write and read back ok" : "read back a different value",
+                });
+              };
+              tx.onabort = () => reject(tx.error ?? new Error("transaction aborted"));
+            });
+          } finally {
+            db?.close();
+            await new Promise<void>((resolve) => {
+              try {
+                const removal = indexedDB.deleteDatabase(name);
+                removal.onsuccess = removal.onerror = removal.onblocked = () => resolve();
+              } catch {
+                resolve(); // best effort
+              }
+            });
+          }
+        },
+        webLocks: async () => {
+          if (typeof navigator?.locks?.request !== "function") return { ok: false, detail: "navigator.locks not available" };
+          const held = await navigator.locks.request("forge-vault-sync-diagnostics-lock", { ifAvailable: true }, async (lock) => lock !== null);
+          return held ? { ok: true, detail: "acquired and released a lock" } : { ok: false, detail: "the test lock is already held" };
+        },
+        storagePersisted: async () => {
+          const persisted = await navigator.storage?.persisted?.();
+          if (persisted === undefined) return { ok: null, detail: "navigator.storage.persisted not available" };
+          return persisted ? { ok: true, detail: "persisted" } : { ok: null, detail: "not persisted (OS may evict under storage pressure)" };
+        },
+        shareFile: () => {
+          if (typeof navigator?.share !== "function") return { ok: null, detail: "navigator.share not available" };
+          if (typeof File !== "function") return { ok: null, detail: "File not available" };
+          const file = new File([new Uint8Array(1)], "test.bin", { type: "application/octet-stream" });
+          return navigator.canShare?.({ files: [file] })
+            ? { ok: true, detail: "file sharing available (Share / Save copy supported)" }
+            : { ok: null, detail: "sharing files not supported" };
+        },
       },
       secrets: this.secretStorage(),
       scratchDir: `${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/diagnostics`,

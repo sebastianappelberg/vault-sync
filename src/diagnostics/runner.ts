@@ -21,6 +21,16 @@ export interface DiagnosticsFiles {
   appendBinary?: (path: string, data: ArrayBuffer) => Promise<void>;
   remove(path: string): Promise<void>;
   mkdir(path: string): Promise<void>;
+  /** The WebView's URL for a file. It holds the full path, so it never goes into a report. */
+  getResourcePath?: (path: string) => string;
+}
+
+/** Each may throw: the run reports that as the check's result. A null `ok` is informational. */
+export interface BrowserChecks {
+  indexedDbStrict?: () => Promise<{ ok: boolean; detail: string }>;
+  webLocks?: () => Promise<{ ok: boolean; detail: string }>;
+  storagePersisted?: () => Promise<{ ok: boolean | null; detail: string }>;
+  shareFile?: () => { ok: boolean | null; detail: string };
 }
 
 export interface DiagnosticsSecrets {
@@ -42,6 +52,9 @@ export interface DiagnosticsHost {
   environment: Record<string, string>;
   /** Whether the `obsidian://` handler was registered. */
   protocolRegistered: boolean;
+  /** Where the vault is stored, as a label from `classifyVaultStorage`, never a path. */
+  vaultStorage?: { ok: boolean | null; detail: string };
+  browserChecks?: BrowserChecks;
   now(): number;
   progress(text: string): void;
 }
@@ -99,6 +112,34 @@ export interface ReleaseRecord {
 /** "owner/repo: draft tagged … (release 123)", for the report and the dialog. */
 export function describeDraft(r: ReleaseRecord): string {
   return `${r.owner}/${r.repo}: draft "${DRAFT_NAME}" tagged ${r.tag} (${r.id === undefined ? "its id never arrived; it may not exist" : `release ${r.id}`})`;
+}
+
+/**
+ * Names the kind of storage the vault is in, by the same rules as the sync
+ * engine's guard. The label is fixed text: it never holds any of the path.
+ */
+export function classifyVaultStorage(
+  rawPath: string,
+  platform: { isDesktopApp?: boolean; isIosApp?: boolean; isAndroidApp?: boolean },
+): { ok: boolean | null; label: string } {
+  if (platform.isDesktopApp) return { ok: true, label: "desktop" };
+  const path = rawPath.replace(/^file:\/\//, "");
+  if (platform.isIosApp) {
+    const safe = !/(^|\/)\.\.(\/|$)/.test(path) && !/[\x00-\x1f]/.test(path);
+    if (safe && /^(?:\/private)?\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/Documents\/[^/]/.test(path)) {
+      return { ok: true, label: "iOS local (On My iPhone/iPad)" };
+    }
+    if (/\/Mobile Documents\//.test(path) || path.includes("iCloud~md~obsidian")) {
+      return { ok: false, label: "iOS iCloud Drive (unsupported — move vault to On My iPhone/iPad)" };
+    }
+    return { ok: false, label: "iOS other location (unsupported)" };
+  }
+  if (platform.isAndroidApp) {
+    return /^\/storage\/emulated\/\d+\//.test(path)
+      ? { ok: true, label: "Android internal shared storage" }
+      : { ok: false, label: "Android other location (unsupported)" };
+  }
+  return { ok: null, label: "unknown" };
 }
 
 const MB = 1024 * 1024;
@@ -181,6 +222,18 @@ const assetSeed = (sizeMB: number) => 1000 + sizeMB;
  */
 function errorText(error: unknown, secrets: readonly string[]): string {
   return safeText(error instanceof Error ? `${error.name}: ${error.message}` : String(error), secrets, 300);
+}
+
+/** The only error names `errorType` reports: anything else could be private text. */
+const STANDARD_ERRORS: ReadonlySet<string> = new Set([
+  "Error", "TypeError", "RangeError", "SyntaxError", "URIError", "AbortError", "NetworkError", "SecurityError", "NotAllowedError",
+  "NotFoundError", "NotReadableError", "NotSupportedError", "InvalidStateError", "QuotaExceededError", "DataError", "TimeoutError", "DOMException",
+]);
+
+/** An error's standard type only, for errors whose message or name may quote any part of a private path or URL. */
+function errorType(error: unknown): string {
+  const name = error instanceof Error ? error.name : "";
+  return STANDARD_ERRORS.has(name) ? name : "Error";
 }
 
 /** The status and GitHub's `message`, rather than the raw body. */
@@ -352,6 +405,7 @@ export class DiagnosticsRunner {
     this.checkSecrets();
     this.add("Protocol handler", "obsidian:// handler registered", this.host.protocolRegistered, this.host.protocolRegistered ? "tap the test link to confirm it opens" : "");
     const fileOk = await this.checkFiles(options.fileSizesMB ?? options.sizesMB.filter((s) => s <= 100));
+    await this.checkBrowser();
     await this.checkGitHub(options, report, fileOk);
 
     const drafts = await this.loadDrafts();
@@ -481,7 +535,89 @@ export class DiagnosticsRunner {
     } catch {
       // already gone
     }
+    await this.checkResource();
     return largest;
+  }
+
+  /**
+   * Whether the WebView serves a vault file over its local URL, which is how
+   * library files are hashed on mobile. The URL holds the vault's full path,
+   * so only its scheme and host are ever reported.
+   */
+  private async checkResource(): Promise<void> {
+    const { files, fetch: fetchFn } = this.host;
+    if (!files.getResourcePath || !fetchFn) return;
+    const s = "Files";
+    const name = "stream a 1 MB file from its resource URL";
+    const path = `${this.host.scratchDir}/resource-test.bin`;
+    await this.mark(name);
+    const data = testData(MB, 211);
+    let origin = "";
+    let step = "writing the file";
+    try {
+      const result = await this.timed(async (): Promise<string | null> => {
+        await files.writeBinary(path, exactBuffer(data));
+        step = "getting its URL";
+        const url = new URL(files.getResourcePath!(path));
+        origin = `${url.protocol}//${url.hostname}`;
+        // As in Notes.localHash: only the app's own resource handler is asked.
+        if (url.hostname !== "localhost" || !["http:", "https:", "capacitor:"].includes(url.protocol)) return "unsupported scheme or host";
+        step = "fetching it";
+        const response = await fetchFn(url, { redirect: "error", credentials: "omit", cache: "no-store" });
+        if (response.status !== 200 || !response.body) {
+          await response.body?.cancel().catch(() => {});
+          return `HTTP ${response.status}${response.body ? "" : ", no body stream"}`;
+        }
+        step = "reading the stream";
+        const reader = response.body.getReader();
+        const received = new Uint8Array(MB);
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (total + value.byteLength > MB) return `more than the expected ${MB} bytes`;
+            received.set(value, total);
+            total += value.byteLength;
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+        }
+        step = "comparing the content";
+        if (total !== MB) return `${total} bytes, expected ${MB}`;
+        return (await sha256Hex(received)) === (await sha256Hex(data)) ? null : "content differs";
+      });
+      const ok = result.value === null;
+      const outcome = "error" in result ? `${step} failed (${errorType(result.error)})` : (result.value ?? `${MB} bytes, content matches`);
+      this.add(s, name, ok, origin ? `${origin}: ${outcome}` : outcome, result.ms);
+    } finally {
+      try {
+        await files.remove(path);
+      } catch {
+        // already gone
+      }
+    }
+  }
+
+  // ---- storage and browser APIs --------------------------------------------
+
+  private async checkBrowser(): Promise<void> {
+    const s = "Storage and browser APIs";
+    const { vaultStorage, browserChecks: checks } = this.host;
+    if (vaultStorage) this.add(s, "vault location", vaultStorage.ok, vaultStorage.detail);
+    if (!checks) return;
+    /** `thrown` is the result if the check itself throws. */
+    const run = async (name: string, check: (() => { ok: boolean | null; detail: string } | Promise<{ ok: boolean | null; detail: string }>) | undefined, thrown: false | null = false) => {
+      if (!check) return;
+      await this.mark(name);
+      const result = await this.timed(async () => check());
+      if (result.value) this.add(s, name, result.value.ok, result.value.detail, result.ms);
+      else this.add(s, name, thrown, errorText(result.error, this.secrets), result.ms);
+    };
+    await run("IndexedDB strict durability", checks.indexedDbStrict);
+    await run("Web Locks", checks.webLocks);
+    await run("persistent storage", checks.storagePersisted);
+    await run("share a file", checks.shareFile, null); // informational: sync doesn't need it
   }
 
   // ---- GitHub ----------------------------------------------------------------

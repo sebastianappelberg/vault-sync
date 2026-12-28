@@ -1,12 +1,27 @@
-import { describe, expect, it } from "vitest";
-import { DiagnosticsRunner, formatReport, testData, TestDataStream, type DiagnosticsFiles, type DiagnosticsHost } from "../src/diagnostics/runner";
+import "fake-indexeddb/auto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { classifyVaultStorage, DiagnosticsRunner, formatReport, testData, TestDataStream, type DiagnosticsFiles, type DiagnosticsHost } from "../src/diagnostics/runner";
 import { DiagnosticsSession } from "../src/diagnostics/session";
 import type { Http } from "../src/github/http";
+import VaultSyncPlugin from "../src/main";
 import { respond } from "./fakeHttp";
+
+const platform = vi.hoisted(() => ({}) as { isDesktopApp?: boolean; isAndroidApp?: boolean; isIosApp?: boolean });
+vi.mock("obsidian", () => ({
+  Platform: platform,
+  apiVersion: "test",
+  requestUrl: vi.fn(),
+  Plugin: class { constructor(readonly app: unknown, readonly manifest: unknown) {} },
+  PluginSettingTab: class {},
+  Notice: class {},
+  Modal: class {},
+  Setting: class {},
+}));
 
 const MB = 1024 * 1024;
 
 class MemoryFiles implements DiagnosticsFiles {
+  getResourcePath?: (path: string) => string;
   files = new Map<string, Uint8Array>();
   async exists(p: string) {
     return this.files.has(p) || [...this.files.keys()].some((k) => k.startsWith(p + "/"));
@@ -729,5 +744,268 @@ describe("redirect evidence, ninth review", () => {
     };
     const report = await new DiagnosticsRunner(t.h).run(options);
     expect(report.checks.find((c) => c.name === "private asset through GitHub's redirect")).toMatchObject({ ok: true, detail: expect.stringContaining("x-amz-request-id") });
+  });
+});
+
+const UUID = "8F1C2D3E-0000-4000-8000-ABCDEF012345";
+const VAULT = "PrivateVaultName";
+const IOS_LOCAL = `/var/mobile/Containers/Data/Application/${UUID}/Documents/${VAULT}`;
+const IOS_ICLOUD = `/private/var/mobile/Library/Mobile Documents/iCloud~md~obsidian/Documents/${VAULT}`;
+
+function expectPrivate(text: string) {
+  for (const part of [UUID, VAULT, "/var/mobile", "_capacitor_file_", "/storage/emulated"]) expect(text).not.toContain(part);
+}
+
+describe("classifyVaultStorage", () => {
+  const ios = { isIosApp: true };
+  const android = { isAndroidApp: true };
+  const local = { ok: true, label: "iOS local (On My iPhone/iPad)" };
+  const icloud = { ok: false, label: "iOS iCloud Drive (unsupported — move vault to On My iPhone/iPad)" };
+  const other = { ok: false, label: "iOS other location (unsupported)" };
+  const shared = { ok: true, label: "Android internal shared storage" };
+  const otherAndroid = { ok: false, label: "Android other location (unsupported)" };
+
+  it.each([
+    ["iOS local", IOS_LOCAL, ios, local],
+    ["iOS /private", `/private${IOS_LOCAL}`, ios, local],
+    ["iOS file://", `file://${IOS_LOCAL}`, ios, local],
+    ["iOS iCloud Drive", IOS_ICLOUD, ios, icloud],
+    ["iOS iCloud Drive, encoded", `file://${IOS_ICLOUD.replace(" ", "%20")}`, ios, icloud],
+    ["iOS traversal", `/var/mobile/Containers/Data/Application/${UUID}/Documents/../${VAULT}`, ios, other],
+    ["iOS trailing traversal", `${IOS_LOCAL}/..`, ios, other],
+    ["iOS control character", `${IOS_LOCAL}\n`, ios, other],
+    ["iOS Documents itself", `/var/mobile/Containers/Data/Application/${UUID}/Documents/`, ios, other],
+    ["iOS other", `/var/mobile/Containers/Shared/AppGroup/${UUID}/${VAULT}`, ios, other],
+    ["Android internal", `/storage/emulated/0/${VAULT}`, android, shared],
+    ["Android file://", `file:///storage/emulated/10/${VAULT}`, android, shared],
+    ["Android SD card", `/storage/1234-ABCD/${VAULT}`, android, otherAndroid],
+    ["desktop", `/Users/someone/${VAULT}`, { isDesktopApp: true }, { ok: true, label: "desktop" }],
+    ["unknown", IOS_LOCAL, {}, { ok: null, label: "unknown" }],
+  ])("names %s without the path", async (_, path, on, expected) => {
+    const result = classifyVaultStorage(path, on);
+    expect(result).toEqual(expected);
+    const t = host(1);
+    t.h.vaultStorage = { ok: result.ok, detail: result.label };
+    const report = await new DiagnosticsRunner(t.h).run({ owner: "o", repo: "test", token: "FAKE_TOKEN_123", sizesMB: [] });
+    const text = formatReport(report, null);
+    expect(text).toContain(expected.label);
+    expectPrivate(result.label + text);
+    expect(text).not.toContain("someone");
+  });
+});
+
+describe("storage and browser API checks", () => {
+  const options = { owner: "o", repo: "test", token: "FAKE_TOKEN_123", sizesMB: [] };
+  const section = "Storage and browser APIs";
+
+  it("adds no section when the host has none of them", async () => {
+    const report = await new DiagnosticsRunner(host(1).h).run(options);
+    expect(report.checks.filter((c) => c.section === section)).toEqual([]);
+  });
+
+  it("records passes, failures and informational results before the GitHub checks", async () => {
+    const t = host(1);
+    t.h.vaultStorage = { ok: true, detail: "desktop" };
+    t.h.browserChecks = {
+      indexedDbStrict: async () => ({ ok: true, detail: "fine" }),
+      webLocks: async () => ({ ok: false, detail: "no locks" }),
+      storagePersisted: async () => ({ ok: null, detail: "not persisted" }),
+      shareFile: () => ({ ok: null, detail: "no sharing" }),
+    };
+    const report = await new DiagnosticsRunner(t.h).run(options);
+    expect(report.checks.filter((c) => c.section === section).map((c) => [c.name, c.ok, c.detail])).toEqual([
+      ["vault location", true, "desktop"],
+      ["IndexedDB strict durability", true, "fine"],
+      ["Web Locks", false, "no locks"],
+      ["persistent storage", null, "not persisted"],
+      ["share a file", null, "no sharing"],
+    ]);
+    const sections = report.checks.map((c) => c.section);
+    expect(sections.lastIndexOf(section)).toBeLessThan(sections.indexOf("GitHub"));
+  });
+
+  it("reports a check that throws, and carries on", async () => {
+    const t = host(1);
+    t.h.browserChecks = {
+      indexedDbStrict: async () => { throw new Error("denied FAKE_TOKEN_123"); },
+      webLocks: () => { throw new TypeError("broken"); },
+      shareFile: () => { throw new Error("no share"); },
+    };
+    const report = await new DiagnosticsRunner(t.h).run(options);
+    expect(report.checks.filter((c) => c.section === section).map((c) => [c.ok, c.detail])).toEqual([
+      [false, "Error: denied [key]"],
+      [false, "TypeError: broken"],
+      [null, "Error: no share"], // sharing never fails a run
+    ]);
+    expect(report.checks.some((c) => c.section === "GitHub")).toBe(true);
+  });
+});
+
+describe("the resource URL check", () => {
+  const name = "stream a 1 MB file from its resource URL";
+  const base = `capacitor://localhost/_capacitor_file_${IOS_LOCAL}/`;
+
+  async function check(serve: (data: Uint8Array<ArrayBuffer>, url: URL, init?: RequestInit) => Response, prefix = base) {
+    const t = host(1);
+    t.files.getResourcePath = (p) => `${prefix}${p}?name=${VAULT}`;
+    const github = t.h.fetch!;
+    const seen: URL[] = [];
+    t.h.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (!url.pathname.endsWith("/resource-test.bin")) return github(input, init);
+      seen.push(url);
+      return serve(t.files.files.get(`${t.h.scratchDir}/resource-test.bin`)!.slice(), url, init);
+    }) as typeof fetch;
+    const report = await new DiagnosticsRunner(t.h).run({ owner: "o", repo: "test", token: "FAKE_TOKEN_123", sizesMB: [] });
+    expect(t.files.files.has(`${t.h.scratchDir}/resource-test.bin`)).toBe(false);
+    expectPrivate(formatReport(report, null) + JSON.stringify(report) + t.progress.join());
+    return { result: report.checks.find((c) => c.name === name)!, seen };
+  }
+
+  it.each([base, `http://localhost/_capacitor_file_/storage/emulated/0/${VAULT}/`])("streams and compares the file", async (prefix) => {
+    let sent: RequestInit | undefined;
+    const { result, seen } = await check((data, _, init) => ((sent = init), new Response(data)), prefix);
+    expect(result).toMatchObject({ ok: true, detail: `${new URL(prefix).protocol}//localhost: ${MB} bytes, content matches` });
+    expect(seen).toHaveLength(1);
+    expect(sent).toEqual({ redirect: "error", credentials: "omit", cache: "no-store" });
+  });
+
+  it.each([
+    [`file://${IOS_LOCAL}/`, "file://"],
+    [`https://example.com${IOS_LOCAL}/`, "https://example.com"],
+    [`app://localhost${IOS_LOCAL}/`, "app://localhost"],
+  ])("never fetches an unsupported scheme or host", async (prefix, origin) => {
+    const { result, seen } = await check((data) => new Response(data), prefix);
+    expect(result).toMatchObject({ ok: false, detail: `${origin}: unsupported scheme or host` });
+    expect(seen).toEqual([]);
+  });
+
+  it.each([
+    ["different content", (d: Uint8Array<ArrayBuffer>) => ((d[MB - 1]! ^= 1), new Response(d)), "content differs"],
+    ["a short file", (d: Uint8Array<ArrayBuffer>) => new Response(d.slice(1)), `${MB - 1} bytes, expected ${MB}`],
+    ["a long file", () => new Response(new Uint8Array(MB + 1)), "more than the expected"],
+    ["an HTTP error", () => new Response("x", { status: 404 }), "HTTP 404"],
+    ["a partial answer", (d: Uint8Array<ArrayBuffer>) => new Response(d, { status: 206 }), "HTTP 206"],
+    ["a fetch error", () => { throw new TypeError("Load failed"); }, "fetching it failed (TypeError)"],
+    ["a fetch error that quotes the URL", (_: unknown, url: URL) => { throw new TypeError(`Failed to load ${url}`); }, "fetching it failed (TypeError)"],
+    ["a fetch error that quotes only the query", (_: unknown, url: URL) => { throw new Error(`Invalid query ${url.search}`); }, "fetching it failed (Error)"],
+    ["a fetch error that quotes only the vault's name", () => { throw new Error(`No access to ${VAULT}`); }, "fetching it failed (Error)"],
+    ["an error whose name holds private text", () => { throw Object.assign(new Error("x"), { name: `?name=${VAULT}` }); }, "fetching it failed (Error)"],
+    ["an error named after the vault", (_: unknown, url: URL) => { throw Object.assign(new Error("Invalid query " + url.search), { name: VAULT }); }, "fetching it failed (Error)"],
+    ["an aborted fetch", () => { throw new DOMException(VAULT, "AbortError"); }, "fetching it failed (AbortError)"],
+    ["a thrown string", () => { throw VAULT; }, "fetching it failed (Error)"],
+    ["a broken stream", () => new Response(new ReadableStream({ start: (c) => c.error(new Error(`cut off ${VAULT}`)) })), "reading the stream failed (Error)"],
+  ])("fails on %s", async (_, serve, detail) => {
+    const { result } = await check(serve);
+    expect(result).toMatchObject({ ok: false, detail: expect.stringContaining(detail) });
+    expect(result.detail).toMatch(/^capacitor:\/\/localhost: /);
+  });
+
+  it("reports an unusable resource path without quoting it", async () => {
+    const { result } = await check((data) => new Response(data), `${IOS_LOCAL}/`);
+    expect(result).toMatchObject({ ok: false, detail: "getting its URL failed (TypeError)" });
+  });
+
+  it("reports a failed write without quoting its error", async () => {
+    const t = host(1);
+    t.files.getResourcePath = (p) => base + p;
+    const write = t.files.writeBinary.bind(t.files);
+    t.files.writeBinary = async (p, d) => {
+      if (p.endsWith("/resource-test.bin")) throw new Error(`EACCES ${VAULT}`);
+      return write(p, d);
+    };
+    const report = await new DiagnosticsRunner(t.h).run({ owner: "o", repo: "test", token: "FAKE_TOKEN_123", sizesMB: [] });
+    expect(report.checks.find((c) => c.name === name)).toMatchObject({ ok: false, detail: "writing the file failed (Error)" });
+    expectPrivate(formatReport(report, null));
+  });
+});
+
+describe("the plugin's diagnostics host", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    for (const key of Object.keys(platform)) delete platform[key as keyof typeof platform];
+  });
+
+  function pluginHost(adapter: object, navigator: object = {}) {
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("navigator", { userAgent: "test", ...navigator });
+    const plugin = new VaultSyncPlugin({ vault: { configDir: ".obsidian", adapter } } as never, { id: "forge-vault-sync", version: "0" } as never);
+    return plugin.diagnosticsHost(() => {});
+  }
+
+  it("labels the vault's storage, and passes resource paths through", () => {
+    platform.isIosApp = true;
+    const h = pluginHost({ getFullPath: () => IOS_ICLOUD, getResourcePath: (p: string) => `capacitor://localhost/${p}` });
+    expect(h.vaultStorage).toMatchObject({ ok: false, detail: expect.stringContaining("iCloud Drive") });
+    expect(h.files.getResourcePath!("a")).toBe("capacitor://localhost/a");
+  });
+
+  it.each([
+    ["isDesktopApp", false],
+    ["isIosApp", true],
+    ["isAndroidApp", true],
+  ] as const)("wires the resource URL check only on mobile (%s: %s)", async (os, wired) => {
+    platform[os] = true;
+    const h = pluginHost({ getResourcePath: (p: string) => `${wired ? "capacitor://localhost" : "app://1a2b3c"}/${p}` });
+    expect(h.files.getResourcePath !== undefined).toBe(wired);
+    const t = host(1);
+    t.files.getResourcePath = h.files.getResourcePath;
+    const github = t.h.fetch!;
+    t.h.fetch = (async (input: string | URL, init?: RequestInit) =>
+      String(input).endsWith("/resource-test.bin")
+        ? new Response(t.files.files.get(`${t.h.scratchDir}/resource-test.bin`)!.slice() as Uint8Array<ArrayBuffer>)
+        : github(input, init)) as typeof fetch;
+    const report = await new DiagnosticsRunner(t.h).run({ owner: "o", repo: "test", token: "FAKE_TOKEN_123", sizesMB: [] });
+    expect(report.checks.filter((c) => c.name.includes("resource URL")).map((c) => c.ok)).toEqual(wired ? [true] : []);
+  });
+
+  it.each([{}, { getFullPath: () => { throw new Error(IOS_LOCAL); } }])("copes without getFullPath", (adapter) => {
+    platform.isIosApp = true;
+    const h = pluginHost(adapter);
+    expect(h.vaultStorage).toEqual({ ok: false, detail: "getFullPath unavailable" });
+    expect(h.files.getResourcePath).toBeUndefined();
+  });
+
+  it("checks strict IndexedDB durability and removes its database", async () => {
+    const checks = pluginHost({}).browserChecks!;
+    expect(await checks.indexedDbStrict!()).toMatchObject({ ok: true });
+    expect((await indexedDB.databases()).map((d) => d.name)).not.toContain("forge-vault-sync-diagnostics-idb");
+    vi.stubGlobal("indexedDB", undefined);
+    expect(await checks.indexedDbStrict!()).toEqual({ ok: false, detail: "IndexedDB not available" });
+  });
+
+  it("fails without strict durability, and still removes its database", async () => {
+    const transaction = IDBDatabase.prototype.transaction;
+    const spy = vi.spyOn(IDBDatabase.prototype, "transaction").mockImplementation(function (this: IDBDatabase, stores, mode) {
+      return transaction.call(this, stores, mode, { durability: "relaxed" });
+    });
+    try {
+      expect(await pluginHost({}).browserChecks!.indexedDbStrict!()).toEqual({ ok: false, detail: "strict durability not supported" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await indexedDB.databases()).map((d) => d.name)).not.toContain("forge-vault-sync-diagnostics-idb");
+  });
+
+  it("checks Web Locks, persistence and file sharing", async () => {
+    const request = vi.fn(async (_name: string, _options: object, use: (lock: object | null) => unknown) => use({}));
+    const all = pluginHost({}, { locks: { request }, storage: { persisted: async () => true }, share: () => {}, canShare: () => true }).browserChecks!;
+    expect(await all.webLocks!()).toMatchObject({ ok: true });
+    expect(request.mock.calls[0]!.slice(0, 2)).toEqual(["forge-vault-sync-diagnostics-lock", { ifAvailable: true }]);
+    expect(await all.storagePersisted!()).toEqual({ ok: true, detail: "persisted" });
+    expect(all.shareFile!()).toMatchObject({ ok: true });
+
+    const refused = pluginHost({}, {
+      locks: { request: async (_n: string, _o: object, use: (lock: null) => unknown) => use(null) },
+      storage: { persisted: async () => false }, share: () => {}, canShare: () => false,
+    }).browserChecks!;
+    expect(await refused.webLocks!()).toMatchObject({ ok: false });
+    expect(await refused.storagePersisted!()).toEqual({ ok: null, detail: "not persisted (OS may evict under storage pressure)" });
+    expect(refused.shareFile!()).toMatchObject({ ok: null });
+
+    const none = pluginHost({}).browserChecks!;
+    expect(await none.webLocks!()).toMatchObject({ ok: false });
+    expect(await none.storagePersisted!()).toEqual({ ok: null, detail: "navigator.storage.persisted not available" });
+    expect(none.shareFile!()).toMatchObject({ ok: null });
   });
 });
