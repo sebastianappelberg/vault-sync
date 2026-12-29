@@ -1,6 +1,6 @@
 {
   "name": "forge-vault-sync",
-  "version": "0.3.17",
+  "version": "0.3.18",
   "description": "Sync notes, attachments, and optional large library files across desktop, Android, and iOS through a private GitHub repository.",
   "private": true,
   "type": "module",
