@@ -2,7 +2,10 @@ import { verifiedTree } from "./history";
 import { blobSha, same } from "./content";
 import { note, parents, Slots, type PathRules } from "./paths";
 import { plan } from "./plan";
+import { intact, since } from "./settle";
 import type { Approval, Backup, Conflict, Git, LocalAction, LocalEntry, Options, Outcome, Ports, Publication, ReplaceOutcome, Rescue, SHA, State, Tracked, Tree } from "./types";
+
+type Effect = NonNullable<State["effects"]>[number];
 
 export const MAX_BLOB_CONCURRENCY = 5;
 
@@ -96,9 +99,11 @@ function archive(state: State, path: string, sha: SHA | null, bytes: Uint8Array 
   return { ...state, backups: [...(state.backups ?? []), { path, sha, bytes, source }] };
 }
 
-function remember(ports: Ports, state: State, path: string, current: SHA | null): State {
-  if (!ports.vault.buffered) return state;
-  return { ...state, effects: [...(state.effects ?? []).filter(e => e.path !== path), { path, current }] };
+// Only a write read back in this run may name it. Any other outcome is unknown.
+function remember({ vault }: Ports, state: State, path: string, current: SHA | null, readBack = false): State {
+  if (!vault.buffered) return state;
+  const effect = { path, current, ...(vault.run && (readBack ? { run: vault.run, ...since(vault) } : { run: null })) };
+  return { ...state, effects: [...(state.effects ?? []).filter(e => e.path !== path), effect] };
 }
 
 function forget(state: State, path: string): State {
@@ -109,8 +114,13 @@ function forget(state: State, path: string): State {
 // A flushed write needs no review later, not even of a conflict copy that goes
 // missing. Keep full rollback checks for buffered and interrupted writes.
 function written(ports: Ports, state: State, path: string, current: SHA | null): State {
-  return ports.vault.durableWrites ? forget(state, path) : remember(ports, state, path, current);
+  return ports.vault.durableWrites ? forget(state, path) : remember(ports, state, path, current, true);
 }
+
+// The owner's own content settles an older or interrupted write once GitHub has it: any difference
+// was made or reviewed by the owner, and the next one is a new edit. Only a desktop that leaves
+// pulls to the owner neither flushes nor names its runs, and goes on asking.
+const settles = ({ vault }: Ports) => !!(vault.durableWrites || vault.run);
 
 // Only a confirmed publication advances bases and releases its notices.
 function confirmed(ports: Ports, state: State, publication: Publication, rules: PathRules): State {
@@ -123,10 +133,7 @@ function confirmed(ports: Ports, state: State, publication: Publication, rules: 
     [path, sha, !source && sha && landed.get(path) === sha ? sha : source]);
   if (next.effects) next.effects = next.effects.flatMap(effect => {
     const current = landed.get(effect.path);
-    // Where our writes are flushed, a published edit or approved deletion
-    // settles an older or interrupted write: the owner has reviewed the
-    // difference, and the next one is a new edit.
-    if (ports.vault.durableWrites && current !== undefined && current !== effect.current) return [];
+    if (settles(ports) && current !== undefined && current !== effect.current) return [];
     return current === undefined ? effect : { ...effect, current };
   });
   for (const conflict of publication.reports ?? []) next = enqueue(next, { ...conflict, publishedFirst: true });
@@ -157,14 +164,31 @@ async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], re
       effects.set(path, offered);
     }
   }
-  for (const { path, current } of next.effects ?? []) {
+  const placed = new Set(state.notePlacements?.map(([path]) => path));
+  const keep = (effect: Effect) => { next = { ...next, effects: next.effects!.map(e => e.path === effect.path ? effect : e) }; };
+  for (const effect of next.effects ?? []) {
+    const { path, current } = effect;
     // The scan doesn't look there, as after a change of configuration folder. Nothing is missing.
     if (!note(path, options)) continue;
     const entry = entries.get(path);
     if (entry && entry.kind !== "file" && entry.kind !== "folder") continue;
     const bytes = entry?.kind === "file" ? entry.bytes : null;
     const observed = bytes && (hashes.get(path) ?? await blobSha(bytes));
-    if (observed === current) continue;
+    if (observed === current) {
+      const { seen, ...unedited } = effect;
+      const left = placed.has(path) ? unedited : intact(ports.vault, unedited);
+      if (!left) next = forget(next, path);
+      else if (left !== unedited || seen !== undefined) keep(left);
+      continue;
+    }
+    // The owner's change, seen in the run that made the write or still just as it was seen then.
+    // Remember it, as Obsidian may stop before it is published, and a power cut could then tear it.
+    if (effect.seen === observed) continue;
+    if (effect.run && effect.run === ports.vault.run) {
+      next = archive(next, path, observed, bytes, "Observed on device");
+      keep({ ...effect, seen: observed });
+      continue;
+    }
     // Unfamiliar bytes may be a genuine edit or a torn write of any shape.
     // Preserve both possibilities. A grant cannot follow a changed snapshot.
     next = archive(next, path, observed, bytes, "Observed on device");
@@ -173,7 +197,7 @@ async function reviewEffects(ports: Ports, state: State, local: LocalEntry[], re
       a.head === head && a.expected === current && a.observed === observed && a.paths.includes(path));
     if (!approved) approvals.push({ direction: "rollback", head, observed, expected: current, paths: [path] });
     else if ((upstream.get(path) ?? null) === observed)
-      next = ports.vault.durableWrites ? forget(next, path) : remember(ports, next, path, observed);
+      next = settles(ports) ? forget(next, path) : remember(ports, next, path, observed);
   }
   // An exported snapshot can be placed long after main changed or deleted it.
   // Never treat that exact old download as a fresh edit without review.

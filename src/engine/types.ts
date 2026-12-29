@@ -24,6 +24,12 @@ export interface Vault {
   buffered?: boolean;
   /** Automatic local writes flush file and parent directory before returning. */
   durableWrites?: boolean;
+  /** Names this run of Obsidian, where writes are not flushed. The same after only the plugin
+   * reloads, and never the name of another run. A power cut ends the run, so a write read back in
+   * this one can't turn out torn in it. Without a name, every difference is reviewed. */
+  readonly run?: string;
+  /** Milliseconds: the time of day, and a clock that never jumps but starts again with each run. */
+  clock?(): { wall: number; up: number };
   /** May replay an interrupted empty-slot CAS without exposing partial bytes. */
   atomicCreate?(path: string, bytes: Uint8Array): boolean;
   /** Reject unsupported operations before starting an intent or making copies. */
@@ -103,7 +109,18 @@ export interface State {
   /** Notes whose edit during an interrupted write may be gone, until reported. */
   losses?: string[];
   /** Up to 0.3.14, missingOnly marked a conflict copy whose deletion needed review. Now ignored. */
-  effects?: { path: string; current: SHA | null; missingOnly?: true }[];
+  effects?: {
+    path: string;
+    current: SHA | null;
+    missingOnly?: true;
+    /** The run that wrote this and read it back. Null if the outcome is unknown or the owner placed
+     * it. Absent up to 0.3.18, and where runs have no name. */
+    run?: string | null;
+    /** What the owner made of it in that run, until it is published. */
+    seen?: SHA | null;
+    /** Start of the time after which it counts as stored. See settle.ts. */
+    since?: { run: string; wall: number; up: number };
+  }[];
   backups?: Backup[];
   /** An unreported copy may not exist yet. Absent means its report was queued. */
   retained?: (Conflict & { bytes: Uint8Array; sha: SHA; unreported?: true })[];

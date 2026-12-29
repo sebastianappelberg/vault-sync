@@ -2,6 +2,7 @@ import type { Vault } from "obsidian";
 import type { Editors } from "../src/sync/editors";
 import { Notes } from "../src/sync/vault";
 import { obsidian } from "./obsidianTabs";
+import { newRun } from "./run";
 
 // Obsidian's page load. Saves and editors do not outlive it.
 let session = 1_700_000_000_000;
@@ -223,6 +224,7 @@ export class AndroidHost {
   /** Obsidian restarts on the same storage. */
   open() {
     session++;
+    newRun();
     this.queue = Promise.resolve();
     this.stale.clear();
     this.followed.clear();

@@ -13,6 +13,7 @@ import { sha256Hex } from "./hash";
 import { isSafePath } from "./pathSafety";
 import { SyncError } from "./error";
 import { node } from "./node";
+import { obsidianRun } from "./run";
 import type { Editors } from "./editors";
 
 export { linkHelpers, linkUnnamed } from "./linux";
@@ -435,6 +436,9 @@ export class Notes implements Vault {
   get durableWrites() {
     return this.disk !== null && ["linux", "darwin", "win32"].includes(this.platform);
   }
+  // Android and iOS only, where nothing confirms a flush.
+  get run() { return this.mobile ? obsidianRun() : undefined; }
+  clock() { return { wall: Date.now(), up: performance.now() }; }
   libraryPaths = new Set<string>();
 
   async inventory() {

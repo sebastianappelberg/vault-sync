@@ -3,7 +3,6 @@
 import { expect, it, vi } from "vitest";
 import { ANDROID_PATHS } from "./androidPaths";
 import type { Device } from "./app";
-import { REPOSITORY } from "./github";
 import { device, github } from "./scenario";
 
 const TEXT = "# Diary\n\nMorning\n\nNoon\n\nTyped:";
@@ -19,7 +18,6 @@ const rounds = (change: keyof typeof CALLS) => CALLS[change].flatMap((_, call) =
 async function writing(all: { note: string }[]) {
   const a = await device("A", ANDROID_PATHS);
   await a.connect();
-  // Made here, so that no later edit has to be confirmed first.
   await a.run(`for (const path of ${JSON.stringify(all.map(r => r.note))}) await app.vault.create(path, ${JSON.stringify(TEXT)})`);
   await a.sync();
   for (const { note } of all) expect(github.repo.read(note)).toBe(TEXT);
@@ -41,13 +39,10 @@ async function writing(all: { note: string }[]) {
   return a;
 }
 
-/** Runs Sync now to its end. Approves a note that a save made again as it was deleted. */
+/** Runs Sync now to its end. Nothing here needs a review, so one that opens is never answered and fails the test. */
 async function sync(a: Device) {
   await a.startSync();
-  const review = "Review changes on " + REPOSITORY;
   await a.until("the sync to finish", `
-    const dialog = [...document.querySelectorAll(".modal")].find(e => e.querySelector(".modal-title")?.textContent === "${review}");
-    [...dialog?.querySelectorAll("button") ?? []].find(e => e.textContent === "Approve listed changes")?.click();
     if (app.plugins.plugins["forge-vault-sync"].scheduler.snapshot().manualPending) return false;
     document.querySelectorAll(".modal-close-button").forEach(e => e.click());
     return true;`, 60000);
@@ -72,6 +67,52 @@ const saved = (a: Device, words: string) => vi.waitFor(() => {
 
 // Nothing here depends on the desktop, so one is enough.
 const linux = process.platform === "linux";
+
+it.runIf(linux)("Android code paths: automatic sync uploads edits of synced notes without asking", async () => {
+  const a = await device("A", ANDROID_PATHS), DIARY = "Diary.md", GONE = "Gone.md";
+  await github.repo.put(DIARY, TEXT);
+  await github.repo.put(GONE, TEXT);
+  await a.connect();
+  await a.turnOnAutomaticSync();
+  const wait = { timeout: 60000, interval: 100 };
+  const arrives = (path: string, text: string) => vi.waitFor(() => expect(github.repo.read(path)).toBe(text), wait);
+  const open = async (path: string) => {
+    await a.knows(path);
+    await a.run(`await app.workspace.getLeaf().openFile(app.vault.getFileByPath("${path}"), { state: { mode: "source" } })`);
+  };
+  const type = (words: string) => a.run(`const { editor } = app.workspace.activeEditor;
+    editor.replaceRange("${words}", editor.offsetToPos(editor.getValue().length));`);
+
+  // Updated from GitHub, then edited twice.
+  await vi.waitFor(() => expect([a.read(DIARY), a.read(GONE)]).toEqual([TEXT, TEXT]), wait);
+  const updated = TEXT.replace("Morning", "Morning from GitHub");
+  await github.repo.put(DIARY, updated);
+  await vi.waitFor(() => expect(a.read(DIARY)).toBe(updated), wait);
+  await open(DIARY);
+  await type(" one");
+  await arrives(DIARY, updated + " one");
+  await type(" two");
+  await arrives(DIARY, updated + " one two");
+
+  // Deleted on GitHub while typed in.
+  await open(GONE);
+  await type(" kept");
+  await github.repo.put(GONE, null);
+  await arrives(GONE, TEXT + " kept");
+  expect(a.read(GONE)).toBe(TEXT + " kept");
+
+  // Deleted here by a sync, and saved again under its name.
+  await github.repo.put(DIARY, null);
+  await vi.waitFor(() => expect(a.read(DIARY)).toBeNull(), wait);
+  await a.until("Obsidian to drop the note", `return !app.vault.getFileByPath("${DIARY}")`);
+  await a.run(`await app.vault.create("${DIARY}", "again")`);
+  await arrives(DIARY, "again");
+
+  expect(await a.run(`return [...document.querySelectorAll(".modal-title")].map(e => e.textContent)`)).toEqual([]);
+  expect(a.files()).toEqual(github.paths());
+  expect(a.files().filter(path => path.includes("(conflict"))).toEqual([]);
+  expect(github.errors).toEqual([]);
+});
 
 it.runIf(linux)("Android code paths: words typed at any moment of an update stay, and so does the update", async () => {
   const all = rounds("update"), a = await writing(all);

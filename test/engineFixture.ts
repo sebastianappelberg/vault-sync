@@ -35,6 +35,22 @@ export class Fixture {
     await this.setRemote("n.md", value);
     await this.run();
   }
+  private runs = 0;
+  now = { wall: Date.UTC(2026, 0, 2), up: 0 };
+  /** As on Android and iOS: writes are never confirmed as flushed, and runs of Obsidian have names. */
+  tablet() {
+    Object.assign(this.ports.vault, { buffered: true, run: "run 0", clock: () => ({ ...this.now }) });
+    return this;
+  }
+  wait(ms: number) {
+    this.now.wall += ms;
+    this.now.up += ms;
+  }
+  /** Obsidian starts again, as after a power cut. */
+  restart(ms = 1000) {
+    this.now = { wall: this.now.wall + ms, up: 0 };
+    Object.assign(this.ports.vault, { run: "run " + ++this.runs });
+  }
   run(extra: Partial<Options> = {}) {
     return reconcile(this.ports, { ...options, ...extra });
   }

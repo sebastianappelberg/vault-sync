@@ -10,6 +10,7 @@ import { syncResult } from "../src/sync/scheduler";
 import { connection, Journal } from "../src/sync/store";
 import { Notes } from "../src/sync/vault";
 import { bytes, decode, desktop, device, libraryDevice, libraryServer, server } from "./manualHarness";
+import { newRun } from "./run";
 
 test.each(["create","replacement","published copy"])("F7 holds rolled back %s across later sync", async kind => {
   const s = await server(), a = await device(s);
@@ -22,6 +23,7 @@ test.each(["create","replacement","published copy"])("F7 holds rolled back %s ac
   }
   await a.run();
   const before = s.head;
+  newRun();
   if (kind === "replacement") a.files.set(path, bytes("initial"));
   else a.files.delete(path);
   const result = await a.run();
@@ -37,6 +39,7 @@ test("F7 ordinary restart and remote advances sync normally, deliberate edits su
   await a.run();
   await b.run();
   const restart = async () => {
+    newRun();
     const reports: Outcome[] = [];
     await new Manual(a.app, s.http).run(a.vault, "fake", "A", o => reports.push(o), async () => false);
     return reports.at(-1)!;
@@ -68,6 +71,7 @@ test("F7 stale rollback grant cannot approve another version or remote head", as
   await a.run();
   await s.put("README.md", "new");
   await a.run();
+  newRun();
   a.files.delete("README.md");
   let prompts = 0;
   await a.manual.run(a.vault, "fake", "A", () => {}, async () => {

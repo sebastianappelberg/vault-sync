@@ -6,7 +6,7 @@ const mine = "mine\nmiddle\nend\n", incoming = "start\nmiddle\ntheirs\n", merged
 for (const boundary of ["intent", "written", "committed", "published"]) {
   test.each([null, "", "mine\nmid", "torn sectors", mine])(`F7 ${boundary} protects interrupted merge with %j`, async damaged => {
     const f = new Fixture();
-    f.ports.vault.buffered = true;
+    f.tablet();
     await f.seed("start\nmiddle\nend\n");
     f.local = [file("n.md", mine)];
     await f.setRemote("n.md", incoming);
@@ -31,6 +31,8 @@ for (const boundary of ["intent", "written", "committed", "published"]) {
     else await expect(f.run()).rejects.toThrow("stop");
     f.ports.store.save = save;
     f.ports.vault.replace = replace;
+    // Once read back and recorded, only a power cut can still tear the write. That ends the run.
+    if (boundary === "committed" || boundary === "published") f.restart();
     f.local = damaged === null ? [] : [file("n.md", damaged)];
     await f.setRemote("other.md", "concurrent");
     const head = f.remote.head;
@@ -114,9 +116,10 @@ test("F8 confirmed relocation is durable until the UI accepts the report", async
 
 test("F7 approval is scoped to the intended, observed and remote versions", async () => {
   const f = new Fixture();
-  f.ports.vault.buffered = true;
+  f.tablet();
   await f.setRemote("n.md", "first");
   await f.run();
+  f.restart();
   f.local = [file("n.md", "device")];
   const { approvals } = await f.run();
   expect(approvals[0]?.direction).toBe("rollback");

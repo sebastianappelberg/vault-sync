@@ -992,17 +992,21 @@ describe("durableWrites rollback policy", () => {
 
   describe.each(["older", "interrupted"])("an %s write whose change GitHub already has", origin => {
     it.each([
-      { change: "edit", next: "same edit", durable: true },
-      { change: "deletion", next: null, durable: true },
-      { change: "edit", next: "same edit", durable: false },
-      { change: "deletion", next: null, durable: false },
-    ])("settles an approved $change without publishing (flushed=$durable)", async ({ next, durable }) => {
+      { change: "edit", next: "same edit", on: "desktop" },
+      { change: "deletion", next: null, on: "desktop" },
+      { change: "edit", next: "same edit", on: "tablet" },
+      { change: "deletion", next: null, on: "tablet" },
+      { change: "edit", next: "same edit", on: "desktop with manual pulls" },
+      { change: "deletion", next: null, on: "desktop with manual pulls" },
+    ])("settles an approved $change without publishing ($on)", async ({ next, on }) => {
+      const setUp = (f: Fixture) => on === "tablet" ? f.tablet()
+        : Object.assign(f.ports.vault, { buffered: true, durableWrites: on === "desktop" });
       let f = new Fixture();
       f.ports.vault.buffered = true;
       await f.setRemote("n.md", "first");
       if (origin === "older") expect((await f.run()).status).toBe("synced");
       else {
-        f.ports.vault.durableWrites = durable;
+        setUp(f);
         const replace = f.ports.vault.replace;
         f.ports.vault.replace = async (...args) => { await replace(...args); throw Error("crash"); };
         await expect(f.run()).rejects.toThrow("crash");
@@ -1012,7 +1016,7 @@ describe("durableWrites rollback policy", () => {
       const restart = () => {
         const { local, remote, blobs, history, state } = f;
         f = Object.assign(new Fixture(), { local, remote, blobs, history, state: structuredClone(state) });
-        Object.assign(f.ports.vault, { buffered: true, durableWrites: durable });
+        setUp(f);
       };
       restart();
       f.local = next === null ? [] : [file("n.md", next)];
@@ -1027,7 +1031,8 @@ describe("durableWrites rollback policy", () => {
       f.ports.store.save = async state => { await save(state); throw Error("stopped"); };
       await expect(f.run({ approvals })).rejects.toThrow("stopped");
       const current = next === null ? null : await blobSha(bytes(next));
-      expect(f.state?.effects).toEqual(durable ? [] : [{ path: "n.md", current }]);
+      const asks = on === "desktop with manual pulls";
+      expect(f.state?.effects).toEqual(asks ? [{ path: "n.md", current }] : []);
       restart();
       expect((await f.run()).status).toBe("synced");
       expect(f.commits.size).toBe(0);
@@ -1036,22 +1041,22 @@ describe("durableWrites rollback policy", () => {
       restart();
       f.local = [file("n.md", "later edit")];
       const later = await f.run();
-      if (durable) {
+      if (!asks) {
         expect(later.status).toBe("synced");
         expect(f.get("n.md")).toBe("later edit");
       } else {
-        // Android cannot confirm a flush, so it keeps asking.
+        // It neither flushes nor names its runs, so it keeps asking.
         expect(later.approvals[0]?.direction).toBe("rollback");
         expect(f.get("n.md")).toBe(next ?? undefined);
       }
     });
   });
 
-  it("still requires rollback approval on non-durableWrites buffered vaults (Android)", async () => {
-    const f = new Fixture();
-    f.ports.vault.buffered = true;
+  it("still requires rollback approval on non-durableWrites buffered vaults (Android, after a restart)", async () => {
+    const f = new Fixture().tablet();
     await f.setRemote("n.md", "first");
     expect((await f.run()).status).toBe("synced");
+    f.restart();
     f.local = [file("n.md", "owner edit")];
     const edited = await f.run();
     expect(edited.status).toBe("approval");

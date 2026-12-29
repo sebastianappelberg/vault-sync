@@ -8,13 +8,14 @@ import type { Outcome } from "../src/engine";
 import { AndroidHost } from "./androidHost";
 import { bytes, copy, file, Fixture } from "./engineFixture";
 import { decode, desktop, device, server } from "./manualHarness";
+import { newRun } from "./run";
 
-/** Android: writes are not flushed, so a later change to a pulled note is reviewed. */
+/** Android: writes are not flushed, so a change to a pulled note first seen after a restart is reviewed. */
 async function tablet(paths: string[]) {
-  const f = new Fixture();
-  f.ports.vault.buffered = true;
+  const f = new Fixture().tablet();
   for (const path of paths) await f.setRemote(path, "text of " + path);
   await f.run();
+  f.restart();
   return f;
 }
 const without = (f: Fixture, path: string) => { f.local = f.local.filter(e => e.path !== path); };
@@ -194,10 +195,10 @@ describe("safeguards while a file waits", () => {
 
   it("lets one missing large note admit only one moved file, however often it syncs", async () => {
     const large = "x".repeat(20 * 1024 * 1024);
-    const f = new Fixture();
-    f.ports.vault.buffered = true;
+    const f = new Fixture().tablet();
     await f.setRemote("big.md", large);
     await f.run();
+    f.restart();
     const moved = file("moved-1.md", large);
     f.local = [moved, { ...moved, path: "moved-2.md" }];
     for (let i = 0; i < 2; i++) expect(onlyHeld(await f.run())).toBe(true);
@@ -257,6 +258,7 @@ describe("safeguards while a file waits", () => {
 test("idle polls stay cheap while a file waits, and edits elsewhere keep syncing", async () => {
   const s = await server(), a = await device(s);
   await a.run();
+  newRun();
   a.files.delete("README.md");
   a.files.set("Other.md", bytes("one"));
   const manual = new Manual(a.app, s.http);

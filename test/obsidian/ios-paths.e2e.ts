@@ -4,7 +4,6 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { Device } from "./app";
-import { REPOSITORY } from "./github";
 import { IOS_ICLOUD_PATHS, IOS_PATHS } from "./iosPaths";
 import { device, github } from "./scenario";
 
@@ -21,7 +20,6 @@ const rounds = (change: keyof typeof CALLS) => CALLS[change].flatMap((_, call) =
 async function writing(all: { note: string }[]) {
   const a = await device("A", IOS_PATHS);
   await a.connect();
-  // Made here, so that no later edit has to be confirmed first.
   await a.run(`for (const path of ${JSON.stringify(all.map(r => r.note))}) await app.vault.create(path, ${JSON.stringify(TEXT)})`);
   await a.sync();
   for (const { note } of all) expect(github.repo.read(note)).toBe(TEXT);
@@ -43,13 +41,10 @@ async function writing(all: { note: string }[]) {
   return a;
 }
 
-/** Runs Sync now to its end. Approves a note that a save made again as it was deleted. */
+/** Runs Sync now to its end. Nothing here needs a review, so one that opens is never answered and fails the test. */
 async function sync(a: Device) {
   await a.startSync();
-  const review = "Review changes on " + REPOSITORY;
   await a.until("the sync to finish", `
-    const dialog = [...document.querySelectorAll(".modal")].find(e => e.querySelector(".modal-title")?.textContent === "${review}");
-    [...dialog?.querySelectorAll("button") ?? []].find(e => e.textContent === "Approve listed changes")?.click();
     if (app.plugins.plugins["forge-vault-sync"].scheduler.snapshot().manualPending) return false;
     document.querySelectorAll(".modal-close-button").forEach(e => e.click());
     return true;`, 60000);
