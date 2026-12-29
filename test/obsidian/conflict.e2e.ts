@@ -1,6 +1,7 @@
 import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { ANDROID_PATHS } from "./androidPaths";
 import { REPOSITORY } from "./github";
 import type { Device } from "./app";
 import { device, github } from "./scenario";
@@ -130,6 +131,33 @@ it("the same line edited on two devices keeps both versions", async () => {
   expect(await a.sync()).toBe(SYNCED);
   bothKept(a);
   bothKept(b);
+  expect(github.repo.head).toBe(head);
+  expect(github.errors).toEqual([]);
+});
+
+it("neighbouring lines edited on this device and on GitHub end up in one note", async () => {
+  const path = "Short.md";
+  // Linux desktops leave updates to the owner. There, the Android code paths place the merged note.
+  const a = await device("A", process.platform === "linux" ? ANDROID_PATHS : undefined);
+  await a.connect();
+  await a.run(`await app.vault.create("${path}", "first\\nlast")`);
+  expect(await a.sync()).toBe(SYNCED);
+  expect(github.repo.read(path)).toBe("first\nlast");
+
+  await edit(a, path, "first\nlast my words");
+  await github.repo.put(path, "NEW\nlast");
+  expect(await a.sync()).toBe(SYNCED);
+  const both = "NEW\nlast my words";
+  expect(a.read(path)).toBe(both);
+  expect(github.repo.read(path)).toBe(both);
+  expect(a.files()).toEqual(["README.md", path]);
+  expect(github.paths()).toEqual(["README.md", path]);
+  await a.clickSetting("Note conflicts", "Review");
+  expect(await a.dialog(REPORTS_DIALOG)).toBe("No conflicts awaiting review on this device.");
+  await a.closeSettings();
+
+  const { head } = github.repo;
+  expect(await a.sync()).toBe(SYNCED);
   expect(github.repo.head).toBe(head);
   expect(github.errors).toEqual([]);
 });

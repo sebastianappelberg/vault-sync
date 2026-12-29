@@ -68,6 +68,7 @@ These are how the platforms meet the five rules today. Don't weaken them.
 ## Guarantees
 
 - **No silent loss of a note's content.** When it's unclear which version is right, keep both: GitHub's at the path, and this device's as a conflict copy. An extra conflict copy is acceptable noise; a lost edit is not.
+  - Changes to different lines are merged into one note. For neighbouring lines that holds only in prose (`.md`, `.markdown`, `.txt`), not when both sides changed the frontmatter or fenced code, and only when the order of the result is clear. Changes to the same line, or lines added on both sides of one place, stay a conflict.
 - An edit beats a deletion, in both directions.
 - Local files change only through compare-and-swap or, where the platform has none, under the five rules above. Pushes never force.
 - A rename syncs as a deletion plus an addition. There is no rename tracking: a remote edit to a note renamed or deleted here comes back at its old path.
