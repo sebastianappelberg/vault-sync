@@ -1,7 +1,7 @@
 import { KeyExpiry } from "../github/keyExpiry";
 import { Assets } from "../library/assets";
 import { syncLibrary, type Library } from "../library/sync";
-import { reconcile, type Approval, type Outcome, type Vault } from "../engine";
+import { due, reconcile, type Approval, type Outcome, type Vault } from "../engine";
 import { GitHub, type MainRef } from "../github/git";
 import type { Http } from "../github/http";
 import { SyncError } from "./error";
@@ -11,12 +11,13 @@ import type { App } from "obsidian";
 
 export class Manual {
   expiry = new KeyExpiry();
-  private checked?: { generation: string; ref: MainRef };
+  private checked?: { generation: string; ref: MainRef; due?: number };
 
   async unchanged(key: string) {
     const target = connection(this.app);
     const last = this.checked;
     if (!target || !last || last.generation !== target.generation ||
+        last.due !== undefined && performance.now() >= last.due ||
         await new Journal(target).needsRecovery()) return false;
     const ref = await GitHub.poll(this.expiry.observe(this.http), target.name, key, last.ref);
     if (ref.head !== last.ref.head) return false;
@@ -81,6 +82,7 @@ export class Manual {
     const date = new Date().toISOString().slice(0, 10);
     let approvals: Approval[] = [];
     while (true) {
+      const started = vault.run && vault.clock?.();
       const result = await reconcile({ git, vault, store }, { device, date, approvals, visibleOnly: true, configDir: vault.configDir,
         onConflict: async conflict => {
           // Deliver the notice even if storage fails. Reconcile awaits both
@@ -102,7 +104,8 @@ export class Manual {
       }
       // Use the ref verified by reconcile, never a later, unprocessed head.
       if ((result.status === "synced" || onlyHeld(result) && !result.partial) && verified)
-        this.checked = { generation: target.generation, ref: verified };
+        this.checked = { generation: target.generation, ref: verified,
+          due: started ? due(vault, await store.load(), started, result.approvals.flatMap(a => a.paths)) : undefined };
       if (result.status !== "approval") return;
       if (!await approve(target.name, result.approvals)) return;
       approvals = [...approvals, ...result.approvals];
