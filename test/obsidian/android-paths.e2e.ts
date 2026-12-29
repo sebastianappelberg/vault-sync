@@ -1,9 +1,56 @@
 // The plugin's Android code paths, in Obsidian on a desktop with its mobile adapter. This is not
 // Android: see androidPaths.ts. What Android itself does shows only on a device.
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ANDROID_PATHS } from "./androidPaths";
 import type { Device } from "./app";
 import { device, github } from "./scenario";
+
+function makeLargePdf(targetSize: number): Buffer {
+  const header = "%PDF-1.4\n";
+  const obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+  const obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+  const obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n";
+  const obj4End = "\nendstream\nendobj\n";
+  const xrefTemplate = [
+    "xref", "0 5",
+    "0000000000 65535 f ",
+    "0000000000 00000 n ",
+    "0000000000 00000 n ",
+    "0000000000 00000 n ",
+    "0000000000 00000 n ",
+    "trailer", "<< /Size 5 /Root 1 0 R >>",
+    "startxref", "0000000000", "%%EOF", "",
+  ].join("\n");
+  const prefix = header + obj1 + obj2 + obj3;
+  let len = targetSize - prefix.length - "4 0 obj\n<< /Length 00000000 >>\nstream\n".length - obj4End.length - xrefTemplate.length;
+  for (let i = 0; i < 4; i++) {
+    const obj4Start = `4 0 obj\n<< /Length ${len} >>\nstream\n`;
+    len = targetSize - prefix.length - obj4Start.length - obj4End.length - xrefTemplate.length;
+  }
+  const obj4Start = `4 0 obj\n<< /Length ${len} >>\nstream\n`;
+  const offsets = [
+    header.length,
+    header.length + obj1.length,
+    header.length + obj1.length + obj2.length,
+    prefix.length,
+  ];
+  const xrefOffset = prefix.length + obj4Start.length + len + obj4End.length;
+  const xref = [
+    "xref", "0 5",
+    "0000000000 65535 f ",
+    ...offsets.map(o => String(o).padStart(10, "0") + " 00000 n "),
+    "trailer", "<< /Size 5 /Root 1 0 R >>",
+    "startxref", String(xrefOffset).padStart(10, "0"), "%%EOF", "",
+  ].join("\n");
+  return Buffer.concat([
+    Buffer.from(prefix + obj4Start, "ascii"),
+    Buffer.alloc(len, 0x20),
+    Buffer.from(obj4End + xref, "ascii"),
+  ]);
+}
 
 const TEXT = "# Diary\n\nMorning\n\nNoon\n\nTyped:";
 // The calls that change an open note, after one that looks whether it is at rest.
@@ -158,3 +205,57 @@ it.runIf(linux)("Android code paths: words typed at any moment of a deletion sta
   expect(copies).not.toEqual([]); // typed after it
   expect(github.errors).toEqual([]);
 });
+
+it.runIf(linux)("Android code paths: large library PDF over 20 MiB lands at its own path, opens in Obsidian, and leaves no .part", async () => {
+  const path = "Books/Large.pdf";
+  const targetSize = 20 * 1024 * 1024 + 4096;
+  const pdf = makeLargePdf(targetSize);
+  expect(pdf.length).toBe(targetSize);
+  const expectedSha = createHash("sha256").update(pdf).digest("hex");
+  await github.putLibrary(path, pdf);
+
+  const a = await device("A", ANDROID_PATHS);
+  await a.connect();
+  await a.until("local resource server to listen", `return app.vault.adapter.getResourcePath("x").startsWith("http://localhost:")`);
+  await a.openSettings();
+  await a.run(`
+    const setting = name => [...app.setting.activeTab.containerEl.querySelectorAll(".setting-item")]
+      .find(e => e.querySelector(".setting-item-name")?.textContent === name);
+    const select = setting("Library on this device").querySelector("select");
+    select.value = "chosen";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    const area = setting("Chosen folders").querySelector("textarea");
+    area.value = "Books";
+    area.dispatchEvent(new Event("input", { bubbles: true }));`);
+  await a.closeSettings();
+
+  await a.startSync();
+  expect(await a.dialog("Forge Vault Sync")).toBe("Notes and library synced.");
+  await a.run(`document.querySelectorAll(".modal-header-button, .modal-close-button").forEach(e => e.click())`);
+  await a.until("the sync modal to close", `return !document.querySelector(".modal:not(.mod-settings)")`);
+  await a.until("the first sync to finish", `return !app.plugins.plugins["forge-vault-sync"].scheduler.snapshot().manualPending`, 60000);
+  expect(readdirSync(a.vault).filter(name => name.endsWith(".part"))).toEqual([]);
+  const localPath = join(a.vault, path);
+  expect(existsSync(localPath)).toBe(true);
+  const landed = readFileSync(localPath);
+  expect(landed.length).toBe(targetSize);
+  expect(createHash("sha256").update(landed).digest("hex")).toBe(expectedSha);
+  expect(await a.run(`return !!app.vault.getFileByPath(${JSON.stringify(path)})`)).toBe(true);
+
+  await a.run(`
+    const file = app.vault.getFileByPath(${JSON.stringify(path)});
+    await app.workspace.getLeaf().openFile(file);`);
+  await a.until("the PDF view to load page 1", `
+    const view = app.workspace.getLeavesOfType("pdf")[0]?.view;
+    return view?.getViewType() === "pdf" && view.file?.path === ${JSON.stringify(path)} &&
+      (view.viewer?.child?.pdfViewer?.pdfViewer?.pagesCount === 1 || view.viewer?.child?.pdfViewer?.pdfDocument?.numPages === 1);`, 30000);
+
+  const assetRequests = () => github.requests.filter(r => r.includes("/releases/assets/")).length;
+  const downloads = assetRequests();
+  expect(downloads).toBe(5);
+  await a.startSync();
+  expect(await a.dialog("Forge Vault Sync")).toBe("Notes and library synced.");
+  await a.until("the second sync to finish", `return !app.plugins.plugins["forge-vault-sync"].scheduler.snapshot().manualPending`, 60000);
+  expect(assetRequests()).toBe(downloads);
+  expect(github.errors).toEqual([]);
+}, 120000);

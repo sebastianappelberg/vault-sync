@@ -103,7 +103,7 @@ export class Device {
       "--user-data-dir=" + this.profile,
       "--remote-debugging-port=0",
       // Nothing but the fake GitHub is reachable.
-      `--host-resolver-rules=MAP api.github.com ${github},MAP uploads.github.com ${github},MAP * ~NOTFOUND`,
+      `--host-resolver-rules=MAP api.github.com ${github},MAP uploads.github.com ${github},MAP localhost 127.0.0.1,MAP * ~NOTFOUND`,
       // Ignoring every certificate error would also turn off the HTTP cache, which has caused real bugs.
       "--ignore-certificate-errors-spki-list=" + this.github.certificate,
       // The windows cover each other, and must not slow down for it.

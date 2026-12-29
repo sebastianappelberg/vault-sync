@@ -5,8 +5,35 @@
  */
 export const ANDROID_PATHS = `
 require = (real => {
-  const obsidian = real("obsidian"), { promises: fs } = real("fs"), { vault } = app, desktop = vault.adapter;
+  const obsidian = real("obsidian"), fsSync = real("fs"), { promises: fs } = fsSync, http = real("http"), pathMod = real("path");
+  const { vault } = app, desktop = vault.adapter;
   const base = "/storage/emulated/0/Vault", at = path => desktop.basePath + path.slice(base.length);
+  const rootResolved = pathMod.resolve(desktop.basePath);
+  let resourceOrigin = "";
+  const server = http.createServer((req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    if (req.method === "OPTIONS") { res.writeHead(204).end(); return; }
+    let rel;
+    try { rel = decodeURIComponent((req.url || "/").split("?")[0]); }
+    catch { res.writeHead(400).end(); return; }
+    const filePath = pathMod.resolve(rootResolved, "." + rel);
+    if (!filePath.startsWith(rootResolved + pathMod.sep)) { res.writeHead(403).end(); return; }
+    fsSync.stat(filePath, (err, s) => {
+      if (err || !s.isFile()) { res.writeHead(404).end(); return; }
+      const type = filePath.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream";
+      res.writeHead(200, { "Content-Type": type, "Content-Length": String(s.size) });
+      if (req.method === "HEAD") { res.end(); return; }
+      const stream = fsSync.createReadStream(filePath);
+      req.on("close", () => stream.destroy());
+      stream.pipe(res);
+    });
+  });
+  server.listen(0, "127.0.0.1", () => {
+    const addr = server.address();
+    if (addr && typeof addr === "object") resourceOrigin = "http://localhost:" + addr.port;
+  });
+  server.unref();
   const pause = () => new Promise(resolve => setTimeout(resolve, 5));
   const stat = async path => {
     const s = await fs.stat(at(path)), whole = ms => Math.floor(ms / 1000) * 1000;
@@ -42,7 +69,10 @@ require = (real => {
       }
       return { folders: JSON.stringify(folders), files: JSON.stringify(files) };
     }),
-    setTimes: async () => {}, getUri: path => desktop.getResourcePath(path.slice(base.length + 1)),
+    setTimes: async () => {}, getUri: path => {
+      const rel = path.slice(base.length + 1);
+      return resourceOrigin ? resourceOrigin + "/" + rel.split("/").map(encodeURIComponent).join("/") : desktop.getResourcePath(rel);
+    },
   });
   // As its own, without Android's listener.
   mobile.watch = handler => {

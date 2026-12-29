@@ -197,7 +197,7 @@ test("partial Android publication after restart cannot overwrite the indexed boo
   expect(decode(b.files.get("book.pdf"))).toBe("part");
 });
 
-test("Android resumes after offline restart, preserves changed staging and recognizes manual placement", async () => {
+test("Android resumes after offline restart, preserves changed staging and places verified download", async () => {
   const { s, assets, index, count } = await libraryServer();
   const a = await libraryDevice(s);
   a.files.set("seed.pdf", bytes("seed"));
@@ -221,16 +221,26 @@ test("Android resumes after offline restart, preserves changed staging and recog
   };
   Object.assign(d.adapter, {
     getResourcePath: (p: string) => "https://localhost/" + p,
+    stat: async (p: string) => d.files.has(p) ? { type: "file", size: d.files.get(p)!.length } : null,
     writeBinary: async (p: string) => d.files.set(p, new Uint8Array()),
     appendBinary: async (p: string, buf: ArrayBuffer) => {
+      if (!buf.byteLength) return;
       const old = d.files.get(p)!;
       const next = new Uint8Array(old.length + buf.byteLength);
       next.set(old);
       next.set(new Uint8Array(buf), old.length);
       d.files.set(p, next);
     },
+    rename: async (from: string, to: string) => {
+      if (d.files.has(to)) throw new Error("Destination file already exists!");
+      d.files.set(to, d.files.get(from)!);
+      d.files.delete(from);
+    },
   });
+  Object.assign(d.host, { getFileByPath: (p: string) => d.files.has(p) ? { path: p } : null });
+  let unreadable = false;
   vi.stubGlobal("fetch", async (url: URL) => {
+    if (unreadable) return new Response(null, { status: 404 });
     const file = d.files.get(url.pathname.slice(1))!;
     let offset = 0;
     return new Response(new ReadableStream({
@@ -255,6 +265,7 @@ test("Android resumes after offline restart, preserves changed staging and recog
     const partial = stages()[0]!;
     d.files.set(partial, bytes("owner edit"));
     offline = false;
+    unreadable = true;
     await run();
     expect(starts).toEqual([0, CHUNK, 2*CHUNK, 2*CHUNK, 3*CHUNK, 4*CHUNK]);
     expect(decode(d.files.get(partial))).toBe("owner edit");
@@ -262,12 +273,11 @@ test("Android resumes after offline restart, preserves changed staging and recog
     expect(pending.join()).toContain(completed);
     expect(pending.join()).toContain(path);
     d.files.get(completed)![0] = 42;
+    unreadable = false;
     await run();
     expect(d.files.get(completed)![0]).toBe(42);
-    const valid = stages()[2]!;
-    expect(digest(d.files.get(valid)!)).toBe(sha256);
-    d.files.set(path, d.files.get(valid)!);
-    d.files.delete(valid);
+    expect(digest(d.files.get(path)!)).toBe(sha256);
+    expect(stages()).toEqual([partial, completed]);
     starts.length = 0;
     await run();
     expect(starts).toEqual([]);

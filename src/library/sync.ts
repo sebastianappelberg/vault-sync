@@ -23,7 +23,7 @@ export interface LibraryReview {
 }
 export interface Library {
   selection: Selection;
-  vault: Pick<Notes, "configDir" | "canPublish" | "publishBook" | "root" | "inventory" | "libraryBytes" | "absent" | "createLibrary" | "mobile" | "durableWrites" | "stage" | "stageDesktop" | "staged" | "localHash">;
+  vault: Pick<Notes, "configDir" | "canPublish" | "publishBook" | "root" | "inventory" | "libraryBytes" | "absent" | "createLibrary" | "mobile" | "durableWrites" | "stage" | "stageDesktop" | "staged" | "placeStage" | "indexFile" | "localHash">;
   progress(message: string): void;
   pending(message: string): void;
   review?(change: LibraryReview): Promise<boolean>;
@@ -72,6 +72,11 @@ function hasStagedCopy(session: SyncSession, path: string, hash: string) {
 function skipPath(ctx: AttemptContext, path: string, message: string) {
   ctx.blockers.add(path);
   ctx.session.ui.pending(message);
+}
+
+// The write intent stays in the journal, so the next sync tries again.
+function skipUnlisted(ctx: AttemptContext, path: string) {
+  skipPath(ctx, path, "Downloaded " + path + ", but Obsidian does not list it yet. Sync again, or restart Obsidian first if this repeats.");
 }
 
 // Commit only this observed download. Other planned index updates may
@@ -140,8 +145,14 @@ async function settlePendingPushes(git: Git, state: JournalState, head: string, 
   return next;
 }
 
-async function stageRemoteFile(ctx: AttemptContext, path: string, remote: RecordEntry, cache: Chunks, transfer: Transfer) {
-  const { session } = ctx;
+async function stageRemoteFile(
+  ctx: AttemptContext,
+  path: string,
+  remote: RecordEntry,
+  cache: Chunks,
+  transfer: Transfer,
+): Promise<"continue" | "retry"> {
+  const { session, tree, writes } = ctx;
   const { vault } = session.ui;
   let temp = session.stages.get(cache.binding);
   const verify = async (file: string) => {
@@ -160,20 +171,64 @@ async function stageRemoteFile(ctx: AttemptContext, path: string, remote: Record
     verified = await verify(temp);
   }
   if (!verified) {
-    skipPath(ctx, path, "Cannot verify " + temp + " for " + path + ". Check SHA-256 " + remote.sha256 +
-      " independently before placement. Preserve any changed copy.");
-    return;
+    skipPath(ctx, path, vault.mobile && verified === undefined
+      ? "Cannot verify " + temp + " for " + path + " on this device, so it was not moved into place. Check SHA-256 " +
+        remote.sha256 + " independently before moving it manually to an empty destination. Preserve any changed copy."
+      : "Cannot verify " + temp + " for " + path + ". Check SHA-256 " + remote.sha256 +
+        " independently before placement. Preserve any changed copy.");
+    return "continue";
   }
-  // A named stage can be swapped. Never link or unlink it by path.
-  if (!hasStagedCopy(session, path, remote.sha256)) {
-    session.placements.push([path, remote.sha256]);
-    session.state = { ...session.state, libraryPlacements: session.placements };
-    await session.save(session.state);
+  if (!vault.mobile) {
+    // A named stage can be swapped. Never link or unlink it by path.
+    if (!hasStagedCopy(session, path, remote.sha256)) {
+      session.placements.push([path, remote.sha256]);
+      session.state = { ...session.state, libraryPlacements: session.placements };
+      await session.save(session.state);
+    }
+    await cache.clear();
+    // A verified remote download at a confirmed empty destination
+    // cannot be the unuploaded local side of a move.
+    session.ui.pending("Verified " + temp + " (SHA-256 " + remote.sha256 + "). Move manually to an empty destination only: " + path);
+    return "continue";
   }
+  if ((await session.git.tree()).head !== tree.head) return "retry";
+  const hadWrite = writes.has(path), prevWrite = writes.get(path);
+  const hadProtected = session.protectedWrites.has(path), prevProtected = session.protectedWrites.get(path);
+  const headMoved = new Error("Library changed");
+  let savedIntent = false;
+  let result: Awaited<ReturnType<typeof vault.placeStage>>;
+  try {
+    result = await vault.placeStage(temp, path, remote.size, remote.sha256, async () => {
+      if ((await session.git.tree()).head !== tree.head) throw headMoved;
+      writes.set(path, remote.sha256);
+      session.protectedWrites.set(path, remote.sha256);
+      session.state = { ...session.state, libraryWrites: [...writes], libraryProtected: [...session.protectedWrites] };
+      await session.save(session.state);
+      savedIntent = true;
+    });
+  } catch (error) {
+    if (error === headMoved) return "retry";
+    throw error;
+  }
+  if (result === "occupied") {
+    if (savedIntent) {
+      if (hadWrite) writes.set(path, prevWrite!);
+      else writes.delete(path);
+      if (hadProtected) session.protectedWrites.set(path, prevProtected!);
+      else session.protectedWrites.delete(path);
+      session.state = { ...session.state, libraryWrites: [...writes], libraryProtected: [...session.protectedWrites] };
+      await session.save(session.state);
+    }
+    skipPath(ctx, path, "Destination already exists: " + path + ". Move the existing file aside and retry sync. Verified download kept as " + temp + ".");
+    return "continue";
+  }
+  if (result === "unlisted") { skipUnlisted(ctx, path); return "continue"; }
+  // Settling drops the last trace of this download, so clear its ranges first.
   await cache.clear();
-  // A verified remote download at a confirmed empty destination
-  // cannot be the unuploaded local side of a move.
-  session.ui.pending("Verified " + temp + " (SHA-256 " + remote.sha256 + "). Move manually to an empty destination only: " + path);
+  session.stages.delete(cache.binding);
+  session.state = { ...session.state, stages: [...session.stages] };
+  await settleDownload(ctx, path, remote.sha256);
+  return "continue";
 }
 
 async function reconcileMissingFile(
@@ -207,8 +262,7 @@ async function reconcileMissingFile(
     return "continue";
   }
   if (!vault.mobile || remote.size > LIMIT) {
-    await stageRemoteFile(ctx, path, remote, cache, transfer);
-    return "continue";
+    return stageRemoteFile(ctx, path, remote, cache, transfer);
   }
   const buffer = new Uint8Array(remote.size);
   let offset = 0;
@@ -240,6 +294,9 @@ async function reconcileExistingFile(
     skipPath(ctx, path, "Unsupported library size or type change: " + path);
     return;
   }
+  // Finish an interrupted placement before reading the bytes, so that what
+  // is settled below was verified after indexing.
+  const listed = !vault.mobile || item.size <= LIMIT || !writes.has(path) || await vault.indexFile(path, item.size);
   if (remote?.size === item.size && (!vault.mobile || item.size > LIMIT)) {
     let localHash: string;
     try { localHash = await vault.localHash(path, item.size); }
@@ -248,6 +305,7 @@ async function reconcileExistingFile(
       return;
     }
     if (localHash === remote.sha256) {
+      if (!listed) { skipUnlisted(ctx, path); return; }
       const cache = new Chunks(session.target, vault.root, path, remote, await session.assets.verify(remote));
       // An automatic publication may have landed just before a crash.
       // It has a journal entry but no named stage to trigger cleanup.
@@ -260,6 +318,20 @@ async function reconcileExistingFile(
     }
   }
   if (vault.mobile && item.size > LIMIT) {
+    const written = writes.get(path);
+    if (written) {
+      let localHash: string | undefined;
+      try { localHash = await vault.localHash(path, item.size); } catch { /* unreadable */ }
+      if (localHash === written) {
+        if (!listed) { skipUnlisted(ctx, path); return; }
+        // Ranges are cleared by path, so the asset they came from doesn't matter.
+        await new Chunks(session.target, vault.root, path, { sha256: written, size: item.size, asset: "" }, 0).clear();
+        await settleDownload(ctx, path, localHash);
+        skipPath(ctx, path, (remote ? "Remote update. Back up and move local copy aside, then retry: " :
+          "Removed remotely. Review and move local copy outside vault: ") + path);
+        return;
+      }
+    }
     skipPath(ctx, path, remote ? "Existing file differs from the indexed book. Preserve both versions and compare on a computer: " + path :
       "Over 20 MiB. Upload from a computer: " + path);
     return;

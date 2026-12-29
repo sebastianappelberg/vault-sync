@@ -254,7 +254,7 @@ test.each([201, 422])("reports a pending upload when the final release is listed
   expect(posts.slice(6)).toEqual(["upload"]);
 });
 
-test("selected EPUB resumes a saved final range and waits for verified manual placement", async () => {
+test("selected EPUB resumes a saved final range and places automatically once verifiable", async () => {
   const path = "Books/Work/atlas.epub", sibling = "Bookshelf/atlas.epub";
   const size = 4 * CHUNK + 37;
   const block = (start: number) => new Uint8Array(Math.min(CHUNK, size - start)).fill(start / CHUNK + 1);
@@ -273,11 +273,24 @@ test("selected EPUB resumes a saved final range and waits for verified manual pl
   let state: JournalState = { tracked: [] };
   // Keep the actual appends as separate buffers so readback detects wrong order or bytes.
   const files = new Map<string, ArrayBuffer[]>();
+  const folders = new Set<string>();
+  const indexed = new Set<string>();
   let interrupt = true;
   const adapter = {
     getFullPath: () => "/storage/emulated/0/tablet", getResourcePath: (p: string) => "https://localhost/" + p,
-    exists: async (p: string) => files.has(p),
-    stat: async (p: string) => ({ size: files.get(p)?.reduce((n, b) => n + b.byteLength, 0) }),
+    exists: async (p: string) => files.has(p) || folders.has(p),
+    list: async (dir: string) => {
+      const prefix = dir && dir !== "/" ? dir + "/" : "";
+      return {
+        files: [...files.keys()].filter(p => p.startsWith(prefix) && !p.slice(prefix.length).includes("/")),
+        folders: [...folders].filter(p => p.startsWith(prefix) && !p.slice(prefix.length).includes("/")),
+      };
+    },
+    stat: async (p: string) => {
+      if (folders.has(p)) return { type: "folder", size: 0 };
+      const chunks = files.get(p);
+      return chunks ? { type: "file", size: chunks.reduce((n, b) => n + b.byteLength, 0) } : null;
+    },
     writeBinary: async (p: string, data: ArrayBuffer) => {
       expect(data.byteLength).toBe(0);
       files.set(p, []);
@@ -285,14 +298,25 @@ test("selected EPUB resumes a saved final range and waits for verified manual pl
     appendBinary: async (p: string, data: ArrayBuffer) => {
       expect(data.byteLength).toBeLessThanOrEqual(CHUNK);
       if (interrupt && data.byteLength === 37) throw new Error("interrupted before tail append");
-      files.get(p)!.push(data);
+      if (data.byteLength) files.get(p)!.push(data);
+      if (!p.startsWith(".")) indexed.add(p);
+    },
+    rename: async (from: string, to: string) => {
+      if (files.has(to) || folders.has(to)) throw new Error("Destination file already exists!");
+      files.set(to, files.get(from)!);
+      files.delete(from);
     },
   };
+  const createFolder = async (dir: string) => {
+    const parts = dir.split("/");
+    for (let i = 1; i <= parts.length; i++) folders.add(parts.slice(0, i).join("/"));
+  };
+  const getFileByPath = (p: string) => indexed.has(p) ? { path: p } : null;
   const run = (folder = "Books") => {
     pending.length = 0;
-    const vault = new Notes({ adapter, configDir: ".obsidian" } as unknown as Vault, null);
+    const vault = new Notes({ adapter, configDir: ".obsidian", createFolder, getFileByPath } as unknown as Vault, null);
     vault.inventory = async () => files.has(path) ? [{ path, kind: "file", size }] : [];
-    vault.absent = async p => !files.has(p);
+    vault.absent = async p => !files.has(p) && !folders.has(p);
     const assets = new Assets(async req => {
       const range = req.headers?.Range;
       if (!range) return respond(200, req.url.includes("/assets") ?
@@ -329,6 +353,7 @@ test("selected EPUB resumes a saved final range and waits for verified manual pl
     expect(pending).toContain("Outside library selection: " + path);
     await run();
     expect(pending.join()).toContain("Cannot verify");
+    expect(pending.join()).toContain("not moved into place");
     expect(state.libraryPlacements).toBeUndefined();
     const stage = state.stages![0]![1];
     expect(files.get(stage)?.map(b => b.byteLength)).toEqual([CHUNK, CHUNK, CHUNK, CHUNK, 37]);
@@ -338,14 +363,13 @@ test("selected EPUB resumes a saved final range and waits for verified manual pl
 
     readable = true;
     await run();
-    expect(pending.join()).toContain("Verified " + stage);
-    expect(pending.join()).toContain("empty destination only: " + path);
-    expect(state.libraryPlacements).toEqual([[path, sha256]]);
-    expect(state.library).toEqual([]);
+    expect(files.has(stage)).toBe(false);
+    expect(files.has(path)).toBe(true);
+    expect(indexed.has(path)).toBe(true);
+    expect(state.library).toEqual([[path, sha256]]);
+    expect(state.stages).toEqual([]);
     expect(await cache.read(4 * CHUNK, 37)).toBeUndefined();
-    expect(files.has(path)).toBe(false);
-    files.set(path, files.get(stage)!);
-    files.delete(stage);
+    expect(pending).toEqual(["Outside library selection: " + sibling]);
     await run();
     expect(state.library).toEqual([[path, sha256]]);
     expect(state.stages).toEqual([]);
@@ -454,6 +478,7 @@ test("syncLibrary preserves ui receiver binding for progress and pending", async
     progress("Staging chunk");
     return stageFile;
   };
+  vault.placeStage = async () => "occupied";
 
   const progressCalls: [unknown, string][] = [];
   const pendingCalls: [unknown, string][] = [];
@@ -490,7 +515,7 @@ test("syncLibrary preserves ui receiver binding for progress and pending", async
   ]);
   expect(pendingCalls.map(([, m]) => m)).toEqual([
     "Changed or missing staging file .stale.part. Check any remaining copy separately.",
-    "Verified " + stageFile + " (SHA-256 " + sha256 + "). Move manually to an empty destination only: " + path,
+    "Destination already exists: " + path + ". Move the existing file aside and retry sync. Verified download kept as " + stageFile + ".",
     "Outside library selection: " + skippedPath,
   ]);
   for (const [selection] of [...progressCalls, ...pendingCalls]) {

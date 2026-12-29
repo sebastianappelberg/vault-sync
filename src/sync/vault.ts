@@ -511,7 +511,7 @@ export class Notes implements Vault {
     return temp;
   }
 
-  // Mobile exposes no conditional rename. Stage outside the synced namespace.
+  // Stage outside the synced namespace before verifying and placing the file.
   // Replay durable chunks into a new file, leaving any interrupted output alone.
   async stage(size: number, transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
     progress: (message: string) => void) {
@@ -536,7 +536,103 @@ export class Notes implements Vault {
   async staged(path: string, size: number) {
     if (!/^\.forge-vault-sync-[a-f0-9-]+\.part$/.test(path)) return false;
     if (this.disk) return (await this.list("")).some(i => i.path === path && i.kind === "file" && i.size === size);
-    return (await this.host.adapter.stat(path))?.size === size;
+    const stat = await this.host.adapter.stat(path);
+    return stat?.type === "file" && stat.size === size && await this.host.adapter.exists(path, true);
+  }
+
+  // CapacitorAdapter.rename skips indexing when the source is a hidden dot-file.
+  // An append of nothing has Obsidian look at the path. Returns whether it lists the file.
+  async indexFile(path: string, size: number) {
+    const listed = () => !!this.host.getFileByPath(path);
+    if (listed()) return true;
+    const { adapter } = this.host;
+    if (typeof adapter.appendBinary !== "function") return false;
+    const stat = await adapter.stat(path);
+    if (stat?.type !== "file" || stat.size !== size) return false;
+    // Asked for in one step, these run back to back in Obsidian's queue. So an empty
+    // file with nothing there before came from the append: the owner had just moved or
+    // deleted the book. Any other file is the owner's.
+    const [before, , after] = await Promise.all([
+      adapter.stat(path),
+      adapter.appendBinary(path, new ArrayBuffer(0)).catch(() => { /* checked below */ }),
+      adapter.stat(path),
+    ]);
+    if (!before) {
+      if (after?.type === "file" && !after.size) await this.removeEmpty(path, after.mtime);
+      return false;
+    }
+    for (let i = 0; i < 40 && !listed(); i++) await new Promise(resolve => window.setTimeout(resolve, 50));
+    return listed();
+  }
+
+  // By a move, in case something else took the name since.
+  private async removeEmpty(path: string, mtime: number) {
+    const { adapter } = this.host;
+    const aside = ".forge-vault-sync-" + crypto.randomUUID() + ".part";
+    await adapter.rename(path, aside);
+    const moved = await adapter.stat(aside);
+    if (moved?.size === 0 && moved.mtime === mtime) await adapter.remove(aside);
+    else await adapter.rename(aside, path);
+  }
+
+  private async verifyPlacedFile(temp: string, path: string, size: number, sha256: string) {
+    if (await this.host.adapter.exists(temp, true)) throw incomplete();
+    let dir = "";
+    for (const part of [...parents(path), path]) {
+      const matches = (await this.list(dir)).filter(i => this.pathKey(i.path) === this.pathKey(part));
+      if (matches.length !== 1 || matches[0]!.path !== part) throw incomplete();
+      const item = matches[0]!;
+      if (part === path) {
+        if (item.kind !== "file" || item.size !== size) throw incomplete();
+      } else {
+        if (item.kind !== "folder") throw incomplete();
+        dir = part;
+      }
+    }
+    const stat = await this.host.adapter.stat(path);
+    if (!stat || stat.type !== "file" || stat.size !== size) throw incomplete();
+    if (await this.localHash(path, size) !== sha256) throw incomplete();
+  }
+
+  async placeStage(
+    temp: string,
+    path: string,
+    size: number,
+    sha256: string,
+    beforeMove: () => Promise<void>,
+  ): Promise<"placed" | "occupied" | "unlisted"> {
+    if (this.disk || !safe(path) || this.obstructsConfig(path) ||
+        !/^\.forge-vault-sync-[a-f0-9-]+\.part$/.test(temp)) throw incomplete();
+    if (!await this.staged(temp, size)) throw incomplete();
+    if (!await this.absent(path)) return "occupied";
+    for (const dir of parents(path)) {
+      if (await this.host.adapter.exists(dir, true)) continue;
+      try {
+        await this.host.createFolder(dir);
+      } catch (error) {
+        if (!await this.absent(path)) return "occupied";
+        if (!await this.host.adapter.exists(dir, true)) throw error;
+      }
+    }
+    if (!await this.absent(path)) return "occupied";
+    if (!await this.staged(temp, size)) throw incomplete();
+    await beforeMove();
+    // Nothing slow may follow this last look at the bytes. The times show a change
+    // during the listing, and rename itself refuses an occupied destination.
+    const before = await this.host.adapter.stat(temp);
+    if (await this.localHash(temp, size) !== sha256) throw incomplete();
+    if (!await this.absent(path)) return "occupied";
+    const now = await this.host.adapter.stat(temp);
+    if (now?.type !== "file" || now.size !== size || now.mtime !== before?.mtime || now.ctime !== before.ctime) throw incomplete();
+    try {
+      await this.host.adapter.rename(temp, path);
+    } catch (error) {
+      if (await this.staged(temp, size) && !await this.absent(path)) return "occupied";
+      throw error;
+    }
+    const listed = await this.indexFile(path, size);
+    await this.verifyPlacedFile(temp, path, size, sha256);
+    return listed ? "placed" : "unlisted";
   }
 
   private async hashFile(file: Awaited<ReturnType<Disk["open"]>>, size: number) {

@@ -45,7 +45,7 @@ Keep an independent backup before connecting an existing vault, upgrading or app
 
 PDFs, EPUBs and new attachments of at least 20 MiB go to private releases tagged `library-0001`, `library-0002` and so on. Already tracked notes stay in Git. The Git file `.library/index.json` maps each path to `{sha256, size, asset}`, where size is in bytes and asset is `library-0001/<sha256>.pdf` or similar. Identical bytes with the same extension share an asset. Moving a file normally changes just the index. Review missing paths before approving removals. **Assets remain on GitHub**, including after index removal.
 
-Android, iPhone and iPad upload and download PDFs and EPUBs up to 20 MiB. Larger files must be uploaded from a computer, and larger downloads there need manual placement. Supported Macs and Windows PCs can place new PDFs and EPUBs even in subfolders. Linux can place them at the vault root. See [library recovery](docs/manual-sync.md#library-recovery) for interrupted transfers and verification.
+Android, iPhone and iPad upload PDFs and EPUBs up to 20 MiB. Larger files must be uploaded from a computer. Downloads over 20 MiB are staged, verified by SHA-256 on the device, and moved into place automatically when the device can stream the stage back for verification; otherwise they stay pending for manual verification and placement. Supported Macs and Windows PCs can place new PDFs and EPUBs even in subfolders. Linux can place them at the vault root. See [library recovery](docs/manual-sync.md#library-recovery) for interrupted transfers and verification.
 
 ## Network and privacy
 
