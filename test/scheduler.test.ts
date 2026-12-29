@@ -450,3 +450,204 @@ test("an open note that waits is looked at after the next edit, or as often as G
   expect(run).toHaveBeenCalledTimes(5);
   expect(scheduler.snapshot()).toMatchObject({ state: "Idle", lastRetry: { resolved: true } });
 });
+
+test("check() runs one conditional poll after 5s and resets the 20s idle cadence", async () => {
+  const { scheduler, run } = fixture();
+  scheduler.enable(true);
+  await tick(0);
+  expect(run.mock.calls).toEqual([[false]]);
+
+  // Idle cadence remains strictly every 20s (conditional poll = true).
+  await tick(60000);
+  expect(run.mock.calls).toEqual([[false], [true], [true], [true]]);
+
+  // check() within 5s of the last run does nothing.
+  await tick(4999);
+  scheduler.check();
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(4);
+
+  // check() at 5s triggers one conditional poll immediately and pushes the next idle poll 20s out.
+  await tick(1);
+  scheduler.check();
+  scheduler.check(); // duplicate queued check is ignored
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(5);
+  expect(run.mock.calls[4]).toEqual([true]);
+
+  await tick(19999);
+  expect(run).toHaveBeenCalledTimes(5);
+  await tick(1);
+  expect(run).toHaveBeenCalledTimes(6);
+  expect(run.mock.calls[5]).toEqual([true]);
+
+  // Also suppressed within 5s of a manual run.
+  await scheduler.manual(async () => "done");
+  await tick(4999);
+  scheduler.check();
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(6);
+});
+
+test("check() is ignored while busy, waiting on edit/open/retry, paused, offline, disabled, inactive or stopped", async () => {
+  const { scheduler, run } = fixture();
+  // Disabled
+  scheduler.check();
+  await tick(0);
+  expect(run).not.toHaveBeenCalled();
+
+  // In progress
+  let finish!: (value: Result) => void;
+  run.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  scheduler.enable(true);
+  await tick(0);
+  scheduler.check();
+  finish("done");
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(1);
+
+  // Edit debounce pending (due != 0)
+  await tick(6000);
+  scheduler.edit();
+  scheduler.check();
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(1);
+  await tick(2000);
+  expect(run).toHaveBeenCalledTimes(2);
+
+  // Open note waiting (due != 0)
+  run.mockResolvedValueOnce({ schedule: "open", reason: "Waits for a.md" });
+  await tick(20000);
+  await tick(6000);
+  scheduler.check();
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(3);
+
+  // Retry backoff (retryAt != 0): second consecutive retry backs off to 10s,
+  // so advancing past the 5s check cooldown leaves retryAt still in the future.
+  run.mockResolvedValueOnce("retry");
+  await tick(14000);
+  await tick(5000);
+  expect(scheduler.snapshot().state).toBe("Idle");
+  run.mockResolvedValueOnce("retry").mockResolvedValueOnce("retry");
+  scheduler.edit();
+  await tick(2000);
+  expect(scheduler.snapshot().nextRetry).toBe(Date.now() + 5000);
+  await tick(5000);
+  const nextRetry = Date.now() + 10000;
+  expect(scheduler.snapshot().nextRetry).toBe(nextRetry);
+  const countBeforeRetryCheck = run.mock.calls.length;
+  await tick(6000);
+  scheduler.check();
+  expect(scheduler.snapshot().nextRetry).toBe(nextRetry);
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(countBeforeRetryCheck);
+
+  // Paused for approval
+  scheduler.enable(true);
+  run.mockResolvedValueOnce("approval");
+  await tick(0);
+  await tick(6000);
+  const countBeforeApprovalCheck = run.mock.calls.length;
+  scheduler.check();
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(countBeforeApprovalCheck);
+
+  // Offline / inactive / stopped
+  scheduler.enable(true);
+  await tick(0);
+  await tick(6000);
+  scheduler.network(false);
+  const countBeforeOfflineCheck = run.mock.calls.length;
+  scheduler.check();
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(countBeforeOfflineCheck);
+
+  scheduler.network(true);
+  await tick(0);
+  await tick(6000);
+  scheduler.foreground(false);
+  const countBeforeInactiveCheck = run.mock.calls.length;
+  scheduler.check();
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(countBeforeInactiveCheck);
+
+  scheduler.foreground(true);
+  await tick(0);
+  await tick(6000);
+  scheduler.stop();
+  const countBeforeStoppedCheck = run.mock.calls.length;
+  scheduler.check();
+  await tick(0);
+  expect(run).toHaveBeenCalledTimes(countBeforeStoppedCheck);
+});
+
+test("throttled timers in hidden windows never cause catch-up bursts", async () => {
+  vi.useFakeTimers();
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let nextId = 1;
+  const scheduled = new Map<number, { fn: () => void; fireAt: number }>();
+  const run = vi.fn(async (_poll: boolean): Promise<RunResult> => "done");
+
+  try {
+    // Wrap timers so we can simulate Chromium delaying a 20s timer to 60s.
+    globalThis.setTimeout = ((fn: () => void, ms = 0) => {
+      const id = nextId++;
+      scheduled.set(id, { fn, fireAt: Date.now() + ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (id !== undefined) scheduled.delete(Number(id));
+    }) as typeof clearTimeout;
+
+    const fireDue = async (now: number) => {
+      vi.setSystemTime(now);
+      for (const [id, entry] of [...scheduled]) {
+        if (entry.fireAt <= now && scheduled.has(id)) {
+          scheduled.delete(id);
+          entry.fn();
+          await Promise.resolve();
+          await Promise.resolve();
+        }
+      }
+    };
+
+    const scheduler = new Scheduler(run);
+    scheduler.foreground(true);
+    scheduler.enable(true);
+    await fireDue(Date.now());
+    expect(run).toHaveBeenCalledTimes(1);
+
+    // Case A: The 20s poll timer is delayed to +60s. Only ONE poll fires (no 3x catch-up burst).
+    const base = Date.now();
+    await fireDue(base + 60000);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[1]).toEqual([true]);
+
+    // Immediate check() calls right after completion do not trigger another run.
+    scheduler.check();
+    scheduler.check();
+    expect(scheduled.size).toBe(1);
+    expect([...scheduled.values()][0]!.fireAt).toBe(base + 80000);
+    await fireDue(base + 60000);
+    expect(run).toHaveBeenCalledTimes(2);
+
+    // Case B: At +105s (45s after last run), check() cancels the delayed +80s timer (suppose throttled to +120s)
+    // and runs ONCE; the cancelled timer cannot fire afterwards.
+    const delayed = [...scheduled.values()][0]!;
+    delayed.fireAt = base + 120000;
+    vi.setSystemTime(base + 105000);
+    scheduler.check();
+    await fireDue(base + 105000);
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(run.mock.calls[2]).toEqual([true]);
+    await fireDue(base + 120000);
+    expect(run).toHaveBeenCalledTimes(3);
+    expect([...scheduled.values()][0]!.fireAt).toBe(base + 125000);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    vi.useRealTimers();
+  }
+});

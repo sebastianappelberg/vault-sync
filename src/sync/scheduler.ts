@@ -66,6 +66,8 @@ export class Scheduler {
   private paused = false;
   private generation = 0;
   private due = 0;
+  private checkNow = false;
+  private lastRun?: number;
   private retryAt = 0;
   private delay = 0;
 
@@ -111,6 +113,7 @@ export class Scheduler {
     if (this.connectionId !== connectionId) {
       this.connectionId = connectionId;
       this.lastSuccess = undefined;
+      this.lastRun = undefined;
       this.lastRetry = undefined;
       this.attention = "";
       this.detail = "";
@@ -132,14 +135,24 @@ export class Scheduler {
     this.wake();
   }
 
+  check() {
+    if (this.stopped || !this.enabled || !this.active || !this.online || this.paused ||
+        this.running || this.manualPending || this.due || this.retryAt || this.checkNow) return;
+    if (this.lastRun !== undefined && Date.now() - this.lastRun < 5000) return;
+    this.checkNow = true;
+    this.schedule();
+  }
+
   private wake() {
     this.retryAt = this.delay = 0;
+    this.checkNow = false;
     this.due = Date.now();
     this.schedule();
   }
 
   edit() {
     if (!this.enabled || this.stopped) return;
+    this.checkNow = false;
     this.due = Date.now() + 2000;
     this.schedule();
   }
@@ -147,6 +160,7 @@ export class Scheduler {
   stop() {
     if (this.stopped) return;
     this.stopped = true;
+    this.checkNow = false;
     this.cancelTimer();
     this.notify();
   }
@@ -160,7 +174,7 @@ export class Scheduler {
     this.cancelTimer();
     if (!this.stopped && this.enabled && !this.running && !this.manualPending &&
         !this.paused && this.online && this.active) {
-      const at = Math.max(this.retryAt, this.due || Date.now() + 20000);
+      const at = Math.max(this.retryAt, this.due || (this.checkNow ? Date.now() : Date.now() + 20000));
       if (this.retryAt) this.nextRetry = at;
       this.timer = window.setTimeout(() => {
         this.nextRetry = undefined;
@@ -196,6 +210,7 @@ export class Scheduler {
     const generation = this.generation;
     const connectionId = this.connectionId;
     this.due = 0;
+    this.checkNow = false;
     this.activity = poll ? "Checking GitHub" : "Syncing";
     this.notify();
     if (this.stopped) {
@@ -215,6 +230,7 @@ export class Scheduler {
 
       // A scheduling change can cancel future work while this pass finishes.
       const finished = Date.now();
+      this.lastRun = finished;
       this.detail = result === "unchanged" ? "Last check found no change on main. No full sync ran."
         : schedule === "retry" && notes ? "Manual sync stopped after checking notes. Automatic retries exclude library transfers."
         : "";

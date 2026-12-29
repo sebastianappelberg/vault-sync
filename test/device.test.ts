@@ -133,6 +133,7 @@ test("the settings button shares the command guard and refreshes after import", 
     ...h.plugin,
     app: { ...h.plugin.app, workspace: { onLayoutReady: vi.fn() } },
     loadSettings: vi.fn(),
+    refreshVisibility: vi.fn(),
     addSettingTab(value: typeof tab) { tab = value; },
   };
   plugin.manual.setup.mockImplementation(async (_name, _key, save) => {

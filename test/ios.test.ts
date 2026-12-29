@@ -378,7 +378,7 @@ describe("Platform.isIosApp", () => {
     try {
       plugin["startAuto"]();
       expect(host.vault.on).toHaveBeenCalledTimes(ios ? 4 : 0);
-      expect(registerDomEvent.mock.calls.map(c => c[1])).toEqual(ios ? ["visibilitychange", "online", "offline"] : []);
+      expect(registerDomEvent.mock.calls.map(c => c[1])).toEqual(ios ? ["visibilitychange", "focus", "online", "offline"] : []);
       expect(refresh).toHaveBeenCalledTimes(ios ? 1 : 0);
     } finally { plugin.scheduler.stop(); }
   });

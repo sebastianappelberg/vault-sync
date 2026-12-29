@@ -191,6 +191,7 @@ function confirmRemoval(plugin: VaultSyncPlugin, paths: string[]) {
 }
 
 export function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
+  plugin.refreshVisibility?.();
   return plugin.scheduler.manual(() => runSync(plugin, manualPulls));
 }
 
@@ -396,6 +397,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
 }
 
 export function showSyncStatus(plugin: VaultSyncPlugin) {
+  plugin.refreshVisibility?.();
   const modal = new Modal(plugin.app);
   modal.setTitle("Note sync status");
   const content = modal.contentEl;

@@ -42,26 +42,52 @@ export default class VaultSyncPlugin extends Plugin {
   }
 
   refreshAuto() {
+    this.refreshVisibility();
     const { enabled, generation } = this.autoState();
     this.scheduler.enable(enabled, generation);
+  }
+
+  refreshVisibility() {
+    if (this.disposed) return;
+    if (Platform.isDesktopApp) {
+      this.scheduler.foreground(true);
+      return;
+    }
+    if (!(Platform.isAndroidApp || Platform.isIosApp) || typeof window === "undefined" || !window.document) return;
+    this.scheduler.foreground(!window.document.hidden);
   }
 
   private startAuto() {
     if (this.disposed || !(Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp)) return;
     const vault = this.app.vault;
     const changed = (file: { path: string }, old?: string) => {
-      if (visible(file.path, vault.configDir) || (old && visible(old, vault.configDir))) this.scheduler.edit();
+      if (visible(file.path, vault.configDir) || (old && visible(old, vault.configDir))) {
+        this.refreshVisibility();
+        this.scheduler.edit();
+      }
     };
     this.registerEvent(vault.on("create", changed));
     this.registerEvent(vault.on("modify", changed));
     this.registerEvent(vault.on("delete", changed));
     this.registerEvent(vault.on("rename", changed));
-    const foreground = () => this.scheduler.foreground(!window.document.hidden);
-    this.registerDomEvent(window.document, "visibilitychange", foreground);
-    this.registerDomEvent(window, "online", () => this.scheduler.network(true));
+    if (Platform.isDesktopApp) {
+      this.registerDomEvent(window.document, "visibilitychange", () => {
+        if (!window.document.hidden) this.scheduler.check();
+      });
+      this.registerDomEvent(window, "focus", () => this.scheduler.check());
+      this.scheduler.foreground(true);
+    } else {
+      const foreground = () => this.refreshVisibility();
+      this.registerDomEvent(window.document, "visibilitychange", foreground);
+      this.registerDomEvent(window, "focus", foreground);
+      foreground();
+    }
+    this.registerDomEvent(window, "online", () => {
+      this.refreshVisibility();
+      this.scheduler.network(true);
+    });
     this.registerDomEvent(window, "offline", () => this.scheduler.network(false));
     this.scheduler.network(navigator.onLine);
-    foreground();
     this.refreshAuto();
   }
 
@@ -272,6 +298,7 @@ class VaultSyncSettingTab extends PluginSettingTab {
   }
 
   override display(): void {
+    this.plugin.refreshVisibility();
     const { containerEl } = this;
     containerEl.empty();
     const open = this.openDeviceSetup;

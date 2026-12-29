@@ -4,7 +4,7 @@ An Obsidian plugin for syncing notes and optional library files through a privat
 
 **Keep an independent backup** of your vault, made before you connect an existing vault and before you approve any removals. Sync is not a backup.
 
-Note sync includes visible notes, small attachments and deletions. Paths that start with a dot and the vault's Obsidian configuration folder (`.obsidian` or a custom one) stay out. **Automatic note sync on this device** starts off. Enable it for startup, foreground return, reconnect, settled edits and periodic checks. **Show sync status** opens a live view on demand. Use **Sync now** for reviews and library transfers.
+Note sync includes visible notes, small attachments and deletions. Paths that start with a dot and the vault's Obsidian configuration folder (`.obsidian` or a custom one) stay out. **Automatic note sync on this device** starts off. Enable it for startup, reconnect, settled edits and periodic checks. Desktop keeps syncing while Obsidian is in the background; Android and iOS pause in the background and resume on return. **Show sync status** opens a live view on demand. Use **Sync now** for reviews and library transfers.
 
 **If your configuration folder's name doesn't start with a dot,** such as `obsidian-config`, and you later switch Obsidian to another one, move the old folder out of the vault or delete it before the next sync. It is an ordinary visible folder from then on, so its contents, including plugin settings, would sync to GitHub.
 
