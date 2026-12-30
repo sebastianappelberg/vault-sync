@@ -24,7 +24,7 @@ beforeEach(() => {
   vi.spyOn(Date, "now").mockImplementation(() => wall() + passed);
   vi.spyOn(performance, "now").mockImplementation(() => up() + passed);
 });
-afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 /** A tablet that has just written a note from GitHub. */
 async function pulled() {
@@ -151,6 +151,8 @@ it("settles others next to a file under review, which causes no passes and keeps
 
 it("settles through automatic sync, without an edit or a change on GitHub", async () => {
   const { d, effects } = await pulled();
+  // Obsidian has locks, Node only since version 24. Without them every sync fails.
+  vi.stubGlobal("navigator", { locks: { request: (_name: string, _options: unknown, task: (lock: object) => unknown) => task({}) } });
   const plugin = { manual: d.manual, getSecret: () => "fake", autoEnabled: () => true, settings: { deviceName: "Tablet" },
     app: { ...d.app, vault: d.host, workspace: { iterateAllLeaves: () => {} } } } as unknown as VaultSyncPlugin;
   const results: unknown[] = [];
