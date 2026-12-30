@@ -230,6 +230,54 @@ test.skipIf(process.platform !== "linux")("Linux rejects corrupt books and occup
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform !== "linux")("Linux links no book when the run is cancelled during its last flush, and drops the intent", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "book-cancelled-"));
+  try {
+    const { s } = await libraryServer(), a = await libraryDevice(s);
+    a.files.set("Book.pdf", bytes("verified"));
+    await a.sync();
+    const d = await desktop(s, root, "linux");
+    await fs.writeFile(join(root, "README.md"), "initial");
+    const probe = await fs.open(join(root, "README.md"));
+    const proto = Object.getPrototypeOf(probe) as typeof probe, sync = proto.sync;
+    await probe.close();
+    let recorded = false, cancelled = false;
+    const save = Journal.prototype.save;
+    const saves = vi.spyOn(Journal.prototype, "save").mockImplementation(async function (this: Journal, state) {
+      await save.call(this, state);
+      recorded ||= Boolean(state.libraryWrites?.length);
+    });
+    const flushes = vi.spyOn(proto, "sync").mockImplementation(async function (this: typeof probe) {
+      await sync.call(this);
+      if (recorded) cancelled = true;
+    });
+    try { await d.run(false, true, { cancelled: () => cancelled }); }
+    finally { saves.mockRestore(); flushes.mockRestore(); }
+    expect(cancelled).toBe(true);
+    expect(await fs.readdir(root)).toEqual(["README.md"]);
+    const state = await new Journal(connection(d.app)!).load();
+    expect(state.libraryWrites ?? []).toEqual([]);
+    expect(state.libraryProtected ?? []).toEqual([]);
+    await d.run(false, true);
+    expect(await fs.readFile(join(root, "Book.pdf"), "utf8")).toBe("verified");
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux")("a link cancelled after a missing helper does not go on to the next one", async () => {
+  const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "link-cancelled-"));
+  try {
+    await fs.writeFile(join(root, "source"), "x");
+    const file = await fs.open(join(root, "source"));
+    let checks = 0;
+    try {
+      await expect(linkUnnamed(root, "book.pdf", file.fd, [["/nonexistent/gnuln", []], ["/usr/bin/touch", [join(root, "book.pdf")]]],
+        () => { if (++checks === 2) throw new Error("cancelled"); })).rejects.toThrow("cancelled");
+    } finally { await file.close(); }
+    expect(checks).toBe(2);
+    expect(await fs.readdir(root)).toEqual(["source"]);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
 test.skipIf(!["linux", "win32", "darwin"].includes(process.platform)).each(["before", "after"])(
   "desktop book recovery %s publication reuses the saved download", async boundary => {
     const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "book-recovery-"));

@@ -158,9 +158,11 @@ test.each([
     expect(scheduler.snapshot()).toMatchObject({
       lastSuccess: skipped ? undefined : noteTime,
       attention: skipped ? expect.stringContaining("Paths skipped") : "",
-      detail: expect.stringContaining("Automatic retries exclude library transfers"),
+      detail: "Notes synced. Library transfer did not finish.",
       lastRetry: enabled ? undefined : { at: noteTime - 1000, reason: expect.stringContaining("last recorded commit") },
-      nextRetry: enabled ? noteTime + 35000 : undefined,
+      nextRetry: undefined,
+      libraryRetry: { at: noteTime + 30000, reason: expect.stringContaining("Sync stopped") },
+      libraryNextRetry: enabled ? noteTime + 35000 : undefined,
     });
     expect(JSON.stringify(scheduler.snapshot())).not.toContain("private");
     await vi.advanceTimersByTimeAsync(5000);
@@ -199,4 +201,29 @@ test("manual history retry queued behind automatic sync explains the same failur
     expect(scheduler.snapshot().lastSuccess).toBeUndefined();
     scheduler.stop();
   } finally { vi.useRealTimers(); }
+});
+
+test("status names every library file that waits or failed, with its own reason", async () => {
+  vi.useFakeTimers();
+  try {
+    const waiting = ["a", "b", "c", "d", "e"].map(n => `Books/${n}.pdf`);
+    const failed = ["v", "w", "x", "y", "z"].map(n => ({ path: `Books/${n}.pdf`, reason: `Reason ${n}.` }));
+    const results = [{ attention: waiting, failed, retrying: true, retryReason: failed[0]!.reason }, { attention: [], failed: [], ok: true }];
+    const scheduler = new Scheduler(async () => ({ schedule: "done", library: results.shift() }));
+    const before = elements.length;
+    const text = () => elements.slice(before).map(el => el.textContent).join("\n");
+    showSyncStatus({ scheduler } as VaultSyncPlugin);
+    scheduler.foreground(true);
+    scheduler.enable(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scheduler.snapshot().attention).toBe("Library needs Sync now");
+    for (const path of waiting) expect(text()).toContain("\n" + path + "\n");
+    for (const { path, reason } of failed) expect(text()).toContain("\n" + path + " · " + reason + "\n");
+    scheduler.edit();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(text()).not.toContain("Books/");
+    scheduler.stop();
+  } finally {
+    vi.useRealTimers();
+  }
 });

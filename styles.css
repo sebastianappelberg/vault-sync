@@ -21,3 +21,9 @@
 .forge-vault-sync-diagnostics .setting-item-description {
   white-space: pre-line;
 }
+
+/* The library files in the sync status, one per line. */
+.forge-vault-sync-list {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}

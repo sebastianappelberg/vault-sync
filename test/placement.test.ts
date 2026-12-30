@@ -975,6 +975,21 @@ test.each(["stdin", "stdout"] as const)(
   },
 );
 
+test.each([false, true])("a creation asks for permission right before its commit (refused: %s)", async refused => {
+  const events = new EventEmitter(), stdout = new EventEmitter();
+  const order: string[] = [];
+  const end = vi.fn((commit?: Uint8Array) => { order.push(commit ? "commit" : "end"); events.emit("close", commit ? 0 : 1); });
+  const child = Object.assign(events, { stdout, stdin: Object.assign(new EventEmitter(), { write: vi.fn(), end }) });
+  const run = sendVerified(child, 0, digest(new Uint8Array(0)), async () => {}, async () => { order.push("prepared"); }, undefined, () => {
+    order.push("start");
+    if (refused) throw new Error("cancelled");
+  });
+  stdout.emit("data", Uint8Array.of(1, 2));
+  if (refused) await expect(run).rejects.toThrow("cancelled");
+  else await run;
+  expect(order).toEqual(["prepared", "start", refused ? "end" : "commit"]);
+});
+
 test("runVerifiedChild supports empty stream and rejects overflow or extra ack bytes", async () => {
   const emptyHash = digest(new Uint8Array(0));
   {

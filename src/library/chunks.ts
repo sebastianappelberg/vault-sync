@@ -26,7 +26,7 @@ export class Chunks {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const open = indexedDB.open("forge-vault-sync-ranges", 1);
       open.onupgradeneeded = () => open.result.createObjectStore("chunks");
-      open.onerror = () => reject(open.error ?? new SyncError("Cannot open library ranges. Check device storage and retry."));
+      open.onerror = () => reject(new SyncError("Cannot open library ranges. Check device storage and retry."));
       open.onsuccess = () => resolve(open.result);
     });
     try {

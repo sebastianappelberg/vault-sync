@@ -26,6 +26,8 @@ export interface ChildCommitOptions {
   stream?: VerifiedStream;
   casMissExitCode?: number;
   caseInsensitiveHash?: boolean;
+  /** Can refuse right before the commit is sent. */
+  start?: () => void;
 }
 
 export async function runVerifiedChild(
@@ -36,7 +38,7 @@ export async function runVerifiedChild(
   // Wait for the exclusive stage (when streaming) before sending bytes and for
   // flushed readback / locked verification (ack 2) before journaling. A pipe
   // write callback only confirms acceptance by Node.
-  const { header, stream, casMissExitCode, caseInsensitiveHash = false } = options;
+  const { header, stream, casMissExitCode, caseInsensitiveHash = false, start } = options;
   const protocolFailed = new Error("Protocol failed");
   let ready!: () => void, verified!: () => void;
   const opened = new Promise<void>(resolve => { ready = resolve; });
@@ -130,6 +132,7 @@ export async function runVerifiedChild(
       throw error;
     }
     checkFailed();
+    start?.();
   } catch (error) {
     child.stdin.end();
     await closed;
@@ -146,6 +149,6 @@ export async function runVerifiedChild(
 }
 
 export async function sendVerified(child: Child, size: number, hash: string, transfer: Transfer,
-  prepare: () => Promise<void>, header?: Uint8Array) {
-  await runVerifiedChild(child, prepare, { header, stream: { size, hash, transfer } });
+  prepare: () => Promise<void>, header?: Uint8Array, start?: () => void) {
+  await runVerifiedChild(child, prepare, { header, start, stream: { size, hash, transfer } });
 }

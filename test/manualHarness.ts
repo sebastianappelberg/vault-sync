@@ -6,7 +6,7 @@ import type { Vault } from "obsidian";
 import { blobSha, type Outcome } from "../src/engine";
 import type { Http, HttpResponse } from "../src/github/http";
 import { digest } from "../src/library/assets";
-import type { LibraryReview, Selection } from "../src/library/sync";
+import type { Library, LibraryReview, Selection } from "../src/library/sync";
 import { Manual } from "../src/sync/manual";
 import { Notes } from "../src/sync/vault";
 import { respond } from "./fakeHttp";
@@ -304,12 +304,12 @@ export async function desktop(s: Server, root: string, platform: string, configD
       }
     } } };
   const vault = new Notes(host as unknown as Vault, fs, platform);
-  const run = async (approve = false, library = false) => {
+  const run = async (approve = false, library = false, extra: Partial<Library> = {}) => {
     let result!: Outcome;
     const pending: string[] = [];
     await new Manual(d.app, s.http).run(vault, "fake", "Computer", r => { result = r; }, async () => approve,
       library ? { vault, selection: { mode: "all", folders: [] }, pending: m => pending.push(m),
-        progress() {}, remove: async () => false } : undefined);
+        progress() {}, remove: async () => false, ...extra } : undefined);
     return { ...result, pending };
   };
   return { ...d, vault, run };

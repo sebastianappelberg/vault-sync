@@ -11,15 +11,42 @@ export const REPOSITORY = "me/test";
 export const KEY = "fake-key";
 
 interface Hold { method: string; path: RegExp; answered: boolean; when: () => boolean; reached: () => void }
+interface Gate { method: string; path: RegExp; when: (req: IncomingMessage) => boolean; reached: () => void; release: Promise<void> }
+interface ReleaseRecord { id: number; tag_name: string; draft: boolean }
+interface AssetRecord { id: number; releaseId: number; name: string; data: Uint8Array; sha256: string }
 
 /** The fake GitHub of the other tests, behind HTTPS and with GitHub's caching headers. */
+// GitHub lets these answers be reused for a minute.
+const CACHED = { "Cache-Control": "private, max-age=60, s-maxage=60" };
+
 export async function startGitHub() {
   const repo = await server();
   const requests: string[] = [];
   const errors: string[] = [];
-  const libraryAssets: { id: number; name: string; sha256: string; data: Uint8Array }[] = [];
+  const releases: ReleaseRecord[] = [];
+  const assets: AssetRecord[] = [];
+  let nextReleaseId = 1;
+  let nextAssetId = 1;
   const libraryIndex: Record<string, { sha256: string; size: number; asset: string }> = {};
   let hold: Hold | undefined;
+  const gates: Gate[] = [];
+
+  function ensureRelease(tag = "library-0001"): ReleaseRecord {
+    const existing = releases.find(r => r.tag_name === tag);
+    if (existing) return existing;
+    const created: ReleaseRecord = { id: nextReleaseId++, tag_name: tag, draft: false };
+    releases.push(created);
+    return created;
+  }
+
+  function seedAsset(name: string, data: Uint8Array, tag = "library-0001") {
+    const release = ensureRelease(tag);
+    const sha256 = createHash("sha256").update(data).digest("hex");
+    // A copy, as slicing a Buffer would keep pointing into its larger memory.
+    const record: AssetRecord = { id: nextAssetId++, releaseId: release.id, name, data: new Uint8Array(data), sha256 };
+    assets.push(record);
+    return { id: record.id, tag: release.tag_name, name, size: data.length, sha256, asset: release.tag_name + "/" + name };
+  }
 
   // The plugin checks that every file's folders are listed, as GitHub does.
   function withFolders(tree: Entry[]) {
@@ -34,20 +61,58 @@ export async function startGitHub() {
     return [...all.values()];
   }
 
-  async function answer(req: IncomingMessage, body: string) {
+  async function answer(req: IncomingMessage, rawBody: Buffer) {
     if (req.headers.authorization !== "Bearer " + KEY) return respond(401);
-    const pathname = new URL(req.url!, "https://api.github.com").pathname;
-    if (req.method === "GET" && pathname === "/repos/me/test/releases") {
-      const text = JSON.stringify(libraryAssets.length ? [{ id: 1, tag_name: "library-0001", draft: false }] : []);
-      return respond(200, text, { "Cache-Control": "private, max-age=60, s-maxage=60", "Content-Type": "application/json; charset=utf-8" });
+    const url = new URL("https://" + req.headers.host + req.url);
+    const path = url.pathname;
+    if (path.endsWith("/releases")) {
+      if (req.method === "POST") {
+        const parsed = JSON.parse(rawBody.toString() || "{}") as { tag_name: string };
+        const created = ensureRelease(parsed.tag_name);
+        return respond(201, created, { "Content-Type": "application/json; charset=utf-8" });
+      }
+      return respond(200, releases, { ...CACHED, "Content-Type": "application/json; charset=utf-8" });
     }
-    if (req.method === "GET" && pathname === "/repos/me/test/releases/1/assets") {
-      const text = JSON.stringify(libraryAssets.map(a => ({
-        id: a.id, name: a.name, state: "uploaded", size: a.data.length, digest: "sha256:" + a.sha256,
-      })));
-      return respond(200, text, { "Cache-Control": "private, max-age=60, s-maxage=60", "Content-Type": "application/json; charset=utf-8" });
+    const releaseAssets = /\/releases\/(\d+)\/assets$/.exec(path);
+    if (releaseAssets) {
+      const releaseId = Number(releaseAssets[1]);
+      if (req.method === "POST") {
+        const name = url.searchParams.get("name") ?? "";
+        const data = new Uint8Array(rawBody);
+        const sha256 = createHash("sha256").update(data).digest("hex");
+        const record: AssetRecord = { id: nextAssetId++, releaseId, name, data, sha256 };
+        assets.push(record);
+        return respond(201, {
+          id: record.id, name: record.name, state: "uploaded",
+          size: data.length, digest: "sha256:" + sha256,
+        }, { "Content-Type": "application/json; charset=utf-8" });
+      }
+      const list = assets.filter(a => a.releaseId === releaseId).map(a => ({
+        id: a.id, name: a.name, state: "uploaded",
+        size: a.data.length, digest: "sha256:" + a.sha256,
+      }));
+      return respond(200, list, { ...CACHED, "Content-Type": "application/json; charset=utf-8" });
     }
-    const response = await repo.http({ url: "https://" + req.headers.host + req.url, method: req.method, body: body || undefined });
+    const singleAsset = /\/releases\/assets\/(\d+)$/.exec(path);
+    if (singleAsset) {
+      const asset = assets.find(a => a.id === Number(singleAsset[1]));
+      if (!asset) return respond(404);
+      const range = req.headers.range;
+      if (typeof range === "string" && range.startsWith("bytes=")) {
+        const [start, end] = range.slice(6).split("-").map(Number);
+        const slice = asset.data.slice(start, end! + 1);
+        return respond(206, slice, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(slice.length),
+          "Content-Range": `bytes ${start}-${end}/${asset.data.length}`,
+        });
+      }
+      return respond(200, asset.data, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(asset.data.length),
+      });
+    }
+    const response = await repo.http({ url: "https://" + req.headers.host + req.url, method: req.method, body: rawBody.length ? rawBody.toString() : undefined });
     if (req.method !== "GET" || response.status !== 200) return response;
     let text = response.text;
     if (req.url!.includes("/git/trees/")) {
@@ -62,40 +127,31 @@ export async function startGitHub() {
   }
 
   // Made for each run, so no private key is ever committed.
-  const pem = await generate([{ name: "commonName", value: "api.github.com" }]);
+  const pem = await generate([{ name: "commonName", value: "api.github.com" }], {
+    extensions: [{ name: "subjectAltName", altNames: [
+      { type: 2, value: "api.github.com" },
+      { type: 2, value: "uploads.github.com" },
+    ] }],
+  });
   const https = createServer({ key: pem.private, cert: pem.cert }, (req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", chunk => chunks.push(chunk));
     req.on("end", async () => {
       requests.push(req.method + " " + req.url);
       await sleep(fake.delay);
+      const gateIdx = gates.findIndex(g => g.method === req.method && g.path.test(req.url!) && g.when(req));
+      if (gateIdx !== -1) {
+        const [gate] = gates.splice(gateIdx, 1);
+        gate!.reached();
+        await gate!.release;
+      }
       const held = hold && hold.method === req.method && hold.path.test(req.url!) && hold.when() ? hold : undefined;
       if (held) {
         hold = undefined;
         if (!held.answered) return held.reached();
       }
       try {
-        const assetMatch = req.method === "GET" && /^\/repos\/me\/test\/releases\/assets\/(\d+)(?:\?|$)/.exec(req.url!);
-        if (assetMatch) {
-          if (req.headers.authorization !== "Bearer " + KEY) { res.writeHead(401).end(); return; }
-          const asset = libraryAssets.find(a => a.id === Number(assetMatch[1]));
-          if (!asset) { res.writeHead(404).end(); return; }
-          const range = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range ?? ""));
-          if (range) {
-            const start = Number(range[1]), end = Math.min(Number(range[2]), asset.data.length - 1);
-            const slice = Buffer.from(asset.data.buffer, asset.data.byteOffset + start, end - start + 1);
-            res.writeHead(206, {
-              "Content-Type": "application/octet-stream",
-              "Content-Length": String(slice.length),
-              "Content-Range": `bytes ${start}-${end}/${asset.data.length}`,
-            }).end(slice);
-            return;
-          }
-          const full = Buffer.from(asset.data.buffer, asset.data.byteOffset, asset.data.length);
-          res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(full.length) }).end(full);
-          return;
-        }
-        const response = await answer(req, Buffer.concat(chunks).toString());
+        const response = await answer(req, Buffer.concat(chunks));
         if (held) return held.reached();
         res.writeHead(response.status, response.headers).end(Buffer.from(response.arrayBuffer));
       } catch (error) {
@@ -107,7 +163,7 @@ export async function startGitHub() {
   await new Promise<void>(resolve => https.listen(0, "127.0.0.1", resolve));
 
   const fake = {
-    repo, requests, errors,
+    repo, requests, errors, assets, releases, seedAsset,
     /** How long every answer takes, in milliseconds. */
     delay: 0,
     /** The one certificate Obsidian has to accept, as Chromium names it. */
@@ -118,9 +174,7 @@ export async function startGitHub() {
       const sha256 = createHash("sha256").update(data).digest("hex");
       const ext = path.includes(".") ? path.slice(path.lastIndexOf(".") + 1).toLowerCase() : "bin";
       const name = sha256 + "." + ext;
-      if (!libraryAssets.some(a => a.name === name)) {
-        libraryAssets.push({ id: libraryAssets.length + 1, name, sha256, data });
-      }
+      if (!assets.some(a => a.name === name)) seedAsset(name, data);
       libraryIndex[path] = { sha256, size: data.length, asset: "library-0001/" + name };
       await repo.put(".library/index.json", JSON.stringify(libraryIndex, null, 2) + "\n");
     },
@@ -130,6 +184,17 @@ export async function startGitHub() {
      */
     hold: (method: string, path: RegExp, answered = false, when = () => true) =>
       new Promise<void>(reached => { hold = { method, path, answered, when, reached }; }),
+    /**
+     * Pauses the next matching request until `release()` is called.
+     */
+    gate: (method: string, path: RegExp, when: (req: IncomingMessage) => boolean = () => true) => {
+      let reached!: () => void;
+      let release!: () => void;
+      const reachedPromise = new Promise<void>(resolve => { reached = resolve; });
+      const releasePromise = new Promise<void>(resolve => { release = resolve; });
+      gates.push({ method, path, when, reached, release: releasePromise });
+      return { reached: reachedPromise, release };
+    },
     close: () => new Promise<void>(resolve => { https.close(() => resolve()); https.closeAllConnections(); }),
   };
   return fake;

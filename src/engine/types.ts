@@ -71,7 +71,9 @@ export interface Git {
   tree(): Promise<Tree>; // complete main, including unmanaged entries
   blob(sha: SHA): Promise<Uint8Array>;
   prepare(parent: SHA, changes: Change[], message: string): Promise<SHA>; // immutable commit
-  publish(commit: SHA): Promise<boolean>; // fast-forward only, false on definite refusal
+  /** Fast-forward only, false on definite refusal. `start` can refuse right before main is changed. */
+  publish(commit: SHA, start?: () => void): Promise<boolean>;
+  refusal?: string; // GitHub's answer to the last refused publish
   contains(head: SHA, commit: SHA): Promise<boolean>; // inclusive ancestry, throw if unknown
 }
 /** Missing record = untracked. Missing base = tracked but unknown. null = known absent. */

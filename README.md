@@ -4,7 +4,7 @@ An Obsidian plugin for syncing notes and optional library files through a privat
 
 **Keep an independent backup** of your vault, made before you connect an existing vault and before you approve any removals. Sync is not a backup.
 
-Note sync includes visible notes, small attachments and deletions. Paths that start with a dot and the vault's Obsidian configuration folder (`.obsidian` or a custom one) stay out. **Automatic note sync on this device** starts off. Enable it for startup, reconnect, settled edits and periodic checks. Desktop keeps syncing while Obsidian is in the background; Android and iOS pause in the background and resume on return. **Show sync status** opens a live view on demand. Use **Sync now** for reviews and library transfers.
+Note sync includes visible notes, small attachments and deletions. Paths that start with a dot and the vault's Obsidian configuration folder (`.obsidian` or a custom one) stay out. **Automatic note sync on this device** starts off. Enable it for startup, reconnect, settled edits, selected library files and periodic checks. Desktop keeps syncing while Obsidian is in the background; Android and iOS pause in the background and resume on return. **Show sync status** opens a live view on demand. Use **Sync now** for reviews, manual placements and a full check.
 
 **If your configuration folder's name doesn't start with a dot,** such as `obsidian-config`, and you later switch Obsidian to another one, move the old folder out of the vault or delete it before the next sync. It is an ordinary visible folder from then on, so its contents, including plugin settings, would sync to GitHub.
 
@@ -41,7 +41,7 @@ Keep an independent backup before connecting an existing vault, upgrading or app
 
 ## Optional library sync
 
-**Library on this device** starts off for every new connection. Choosing **All files** or **Chosen folders** lets the next **Sync now** upload previously excluded books. Enter exact folder paths such as `Books/Work`, one per line. Selection applies in both directions. Annotation notes still sync separately.
+**Library on this device** starts off for every new connection. Choosing **All files** or **Chosen folders** uploads and downloads eligible PDFs, EPUBs and new files of at least 20 MiB in scope automatically when automatic sync is on, or on **Sync now**. Enter exact folder paths such as `Books/Work`, one per line. Selection applies in both directions. Annotation notes still sync separately. Removals, replacements, conflicts, changed protected downloads and paths needing manual placement wait for **Sync now** without blocking notes or other library files.
 
 PDFs, EPUBs and new attachments of at least 20 MiB go to private releases tagged `library-0001`, `library-0002` and so on. Already tracked notes stay in Git. The Git file `.library/index.json` maps each path to `{sha256, size, asset}`, where size is in bytes and asset is `library-0001/<sha256>.pdf` or similar. Identical bytes with the same extension share an asset. Moving a file normally changes just the index. Review missing paths before approving removals. **Assets remain on GitHub**, including after index removal.
 

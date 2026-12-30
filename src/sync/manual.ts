@@ -1,5 +1,6 @@
 import { KeyExpiry } from "../github/keyExpiry";
 import { Assets } from "../library/assets";
+import { LibraryCache } from "../library/auto";
 import { syncLibrary, type Library } from "../library/sync";
 import { due, reconcile, type Approval, type Outcome, type Vault } from "../engine";
 import { GitHub, type MainRef } from "../github/git";
@@ -11,7 +12,11 @@ import type { App } from "obsidian";
 
 export class Manual {
   expiry = new KeyExpiry();
+  readonly libraryCache = new LibraryCache();
   private checked?: { generation: string; ref: MainRef; due?: number };
+
+  resetLibraryCache() { this.libraryCache.reset(); }
+  clearLibraryBackoff() { this.libraryCache.clearBackoff(); }
 
   async unchanged(key: string) {
     const target = connection(this.app);
@@ -69,46 +74,74 @@ export class Manual {
   }
 
   async run(vault: Vault, key: string, device: string, report: (outcome: Outcome) => void,
-    approve: (repository: string, changes: Approval[]) => Promise<boolean>, library?: Library) {
+    approve: (repository: string, changes: Approval[]) => Promise<boolean>, library?: Library,
+    interleave?: (runNotes: () => Promise<Outcome>) => Promise<"continue" | "replan" | "stop">) {
     this.checked = undefined;
     const target = connection(this.app);
     if (!target || !key) throw new SyncError("Open Forge Vault Sync settings to connect a repository and enter your sync key.");
     const git = await GitHub.connect(this.expiry.observe(this.http), target.name, key, target.id);
     const store = new Journal(target);
-    if ("libraryPaths" in vault) {
-      const { library = [], libraryWrites = [] } = await store.load();
-      vault.libraryPaths = new Set([...library, ...libraryWrites].map(([path]) => path));
-    }
     const date = new Date().toISOString().slice(0, 10);
-    let approvals: Approval[] = [];
-    while (true) {
-      const started = vault.run && vault.clock?.();
-      const result = await reconcile({ git, vault, store }, { device, date, approvals, visibleOnly: true, configDir: vault.configDir,
+    // When the latest note pass began, for what can settle by time after it.
+    let started: ReturnType<NonNullable<Vault["clock"]>> | undefined;
+    const runReconcile = async (currentApprovals: Approval[], reportOutcome: (outcome: Outcome) => void) => {
+      if ("libraryPaths" in vault) {
+        const { library: lib = [], libraryWrites = [] } = await store.load();
+        vault.libraryPaths = new Set([...lib, ...libraryWrites].map(([path]) => path));
+      }
+      started = vault.run ? vault.clock?.() : undefined;
+      return reconcile({ git, vault, store }, {
+        device, date, approvals: currentApprovals, visibleOnly: true, configDir: vault.configDir,
         onConflict: async conflict => {
           // Deliver the notice even if storage fails. Reconcile awaits both
           // before acknowledging, and can replay after either interruption.
-          report({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] });
+          reportOutcome({ status: "retry", conflicts: [conflict], skipped: [], approvals: [] });
           await store.recordConflict(conflict);
         },
-        onLoss: path => report({ status: "retry", conflicts: [], losses: [path], skipped: [], approvals: [] }),
+        onLoss: path => reportOutcome({ status: "retry", conflicts: [], losses: [path], skipped: [], approvals: [] }),
       });
-      const verified = git.main;
+    };
+    let approvals: Approval[] = [];
+    while (true) {
+      const result = await runReconcile(approvals, report);
+      let latest = result;
+      let verified = git.main;
       report(result);
+      const canRunLibrary = result.status === "synced" ||
+        Boolean(library?.automatic && (onlyHeld(result) && !result.partial || result.retryReason === "open"));
       try {
-        if (result.status === "synced" && library && library.selection.mode !== "none") {
+        if (canRunLibrary && library && library.selection.mode !== "none") {
           const assets = new Assets(this.http, git.name, key, () => git.identity(), message => library.progress(message));
-          await syncLibrary(git, assets, await store.load(), (next: JournalState) => store.save(next), device, library, target, verified?.head);
+          const effective: Library = {
+            ...library,
+            progress: message => library.progress(message),
+            pending: message => library.pending(message),
+            remove: paths => library.remove(paths),
+            review: library.review ? change => library.review!(change) : undefined,
+            load: library.load ?? (() => store.load()),
+            cache: library.cache ?? this.libraryCache,
+            checkpoint: !library.automatic && interleave
+              ? () => interleave(async () => {
+                  const next = await runReconcile([], report);
+                  latest = next;
+                  verified = next.status === "synced" || onlyHeld(next) && !next.partial ? git.main : undefined;
+                  report(next);
+                  return next;
+                })
+              : library.checkpoint,
+          };
+          await syncLibrary(git, assets, await store.load(), (next: JournalState) => store.save(next), device, effective, target, verified?.head);
         }
       } finally {
-        if (result.status !== "approval" || onlyHeld(result)) await vault.tidy?.(() => store.load());
+        if (latest.status !== "approval" || onlyHeld(latest)) await vault.tidy?.(() => store.load());
       }
       // Use the ref verified by reconcile, never a later, unprocessed head.
-      if ((result.status === "synced" || onlyHeld(result) && !result.partial) && verified)
+      if ((latest.status === "synced" || onlyHeld(latest) && !latest.partial) && verified)
         this.checked = { generation: target.generation, ref: verified,
-          due: started ? due(vault, await store.load(), started, result.approvals.flatMap(a => a.paths)) : undefined };
-      if (result.status !== "approval") return;
-      if (!await approve(target.name, result.approvals)) return;
-      approvals = [...approvals, ...result.approvals];
+          due: started ? due(vault, await store.load(), started, latest.approvals.flatMap(a => a.paths)) : undefined };
+      if (latest.status !== "approval") return;
+      if (!await approve(target.name, latest.approvals)) return;
+      approvals = [...approvals, ...latest.approvals];
     }
   }
 }

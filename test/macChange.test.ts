@@ -413,6 +413,26 @@ describe.skipIf(process.platform === "win32")("macOS note updates and deletions"
       await append(value.slice().buffer);
     }, async () => {});
 
+  test("native Mac creation cancelled while the folders are checked for the last time places nothing", async () => {
+    let prepared = false, cancelled = false;
+    // On Linux the host already stands in for open.
+    const open = vi.mocked(disk.open).getMockImplementation?.() ?? disk.open;
+    const spy = vi.spyOn(disk, "open").mockImplementation((async (...args: unknown[]) => {
+      const file = await (open as (...args: unknown[]) => ReturnType<typeof open>)(...args);
+      if (prepared) cancelled = true;
+      return file;
+    }) as never);
+    const publish = () => mac.vault.publishBook("Book.pdf", v1.length, digest(v1), append => append(v1.slice().buffer),
+      async () => { prepared = true; }, () => { if (cancelled) throw new Error("cancelled"); });
+    await expect(publish()).rejects.toThrow();
+    expect(cancelled).toBe(true);
+    expect(await gone("Book.pdf")).toBe(true);
+    spy.mockImplementation(open as never);
+    prepared = cancelled = false;
+    await publish();
+    expect(await text("Book.pdf")).toBe("version 1");
+  }, 60000);
+
   test("native Mac creation, update and deletion create and use the folder in Application Support", async () => {
     await mac.clear(baseOf());
     expect(await fs.readdir(mac.library)).toEqual([]);

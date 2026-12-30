@@ -75,7 +75,10 @@ export class GitHub implements Git {
       headers: path ? apiHeaders(this.token) : freshHeaders(this.token),
       ...(data ? { body: JSON.stringify(data), contentType: "application/json" } : {}),
     });
-    if (method === "PATCH" && [409, 422].includes(response.status)) return null as T;
+    if (method === "PATCH" && [409, 422].includes(response.status)) {
+      this.refusal = `GitHub HTTP ${response.status}. GitHub refused to update main. Check branch protection and rules.`;
+      return null as T;
+    }
     if (response.status !== (method === "POST" ? 201 : 200))
       throw new SyncError(`GitHub HTTP ${response.status}. Check the repository, main, Contents write permission and rate limits.`);
     const value = JSON.parse(response.text) as T;
@@ -124,6 +127,7 @@ export class GitHub implements Git {
   }
 
   main?: MainRef;
+  refusal?: string;
 
   static async poll(http: Http, name: string, token: string, previous: MainRef) {
     const repo = parseRepository(name);
@@ -191,8 +195,9 @@ export class GitHub implements Git {
     return candidate.head;
   }
 
-  async publish(commit: string) {
+  async publish(commit: string, start?: () => void) {
     await this.identity();
+    start?.();
     const result = await this.request<Ref | null>("/git/refs/heads/main", "PATCH", { sha: sha(commit), force: false });
     if (!result) return false;
     check(result.ref === "refs/heads/main" && result.object?.sha === commit);

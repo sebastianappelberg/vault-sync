@@ -3,13 +3,13 @@ import { parseRepository } from "../github/http";
 import { syncKeyUrl } from "../github/keyTemplate";
 import { replaceSyncKey } from "./connectionKey";
 import type VaultSyncPlugin from "../main";
-import type { Approval, PullReview } from "../engine";
+import type { Approval, Outcome, PullReview } from "../engine";
 import { SyncError } from "./error";
 import { node } from "./node";
 import { connection, Journal, MissingJournal } from "./store";
-import type { LibraryReview, Selection } from "../library/sync";
+import type { Library, LibraryReview, LibraryStepResult, Selection } from "../library/sync";
 import { same } from "../engine/content";
-import { historyMessage, names, onlyHeld, syncResult, type NoteReport, type Result, type RunResult } from "./scheduler";
+import { historyMessage, names, onlyHeld, syncResult, type LibraryReport, type NoteReport, type Result, type RunResult } from "./scheduler";
 import { conflictSetting } from "./conflicts";
 import { Editors } from "./editors";
 import { Notes } from "./vault";
@@ -190,6 +190,8 @@ function confirmRemoval(plugin: VaultSyncPlugin, paths: string[]) {
   }, "Keep entries");
 }
 
+const lastWakes = new WeakMap<VaultSyncPlugin, number>();
+
 export function syncNow(plugin: VaultSyncPlugin, manualPulls = false) {
   plugin.refreshVisibility?.();
   return plugin.scheduler.manual(() => runSync(plugin, manualPulls));
@@ -201,11 +203,17 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
   let reason: string | undefined;
   let paths: string[] = [], partial: true | undefined;
   let review: PullReview | undefined;
+  const lib: { result?: LibraryStepResult } = {};
   const lines = new Set<string>();
   let status = "Changes not approved. Run Sync now to review again.";
   try {
     await plugin.manual.exclusive(async () => {
       const key = plugin.getSecret("syncKey") ?? "";
+      const wakes = plugin.scheduler?.wakes;
+      if (wakes !== undefined && lastWakes.get(plugin) !== wakes) {
+        lastWakes.set(plugin, wakes);
+        plugin.manual.clearLibraryBackoff?.();
+      }
       if (automatic) {
         if (!plugin.autoEnabled()) { outcome = "cancelled"; return; }
         if (!key) { outcome = "key"; return; }
@@ -218,54 +226,122 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
       if (!(Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp)) throw new SyncError("Desktop, Android and iOS only.");
       const platform = Platform.isDesktopApp ? manualPulls ? "manual" : undefined : Platform.isIosApp ? "ios" : "android";
       const vault = new Notes(plugin.app.vault, Platform.isDesktopApp ? desktop.fs().promises : null, platform, new Editors(plugin.app));
+      const generation = typeof plugin.app.loadLocalStorage === "function" ? connection(plugin.app)?.generation : undefined;
+      const chosen = (): Selection => typeof plugin.app.loadLocalStorage === "function"
+        ? preferences(plugin, generation).selection
+        : { mode: "none", folders: [] };
+      const selection = chosen();
+      const settling = automatic && plugin.scheduler?.librarySettling?.();
+      const cancelled = () => {
+        if (plugin.scheduler?.wantsStop?.(Boolean(automatic))) return true;
+        if (JSON.stringify(chosen()) === JSON.stringify(selection)) return false;
+        if (!automatic) lines.add("Library selection changed during this sync. " + (plugin.autoEnabled()
+          ? "Automatic sync goes on with the new selection." : "Run Sync now again for the new selection."));
+        return true;
+      };
+      let lastNotePassAt = Date.now();
+      const emitOutcome = (result: Outcome) => {
+        review = result.review;
+        outcome = syncResult(result);
+        paths = onlyHeld(result) || review ? [...new Set(result.approvals.flatMap(a => a.paths))] : [];
+        partial = result.partial;
+        if (paths.length) status = partial
+          ? "Changes not approved. Some other changes are waiting too. Run Sync now to review again."
+          : "Other notes synced. These files wait for your review. Run Sync now to review again.";
+        else if (result.status === "approval") status = "Changes not approved. Run Sync now to review again.";
+        notes = !automatic && (outcome === "done" || outcome === "skipped")
+          ? { result: outcome, at: Date.now() }
+          : undefined;
+        for (const { path, copy, publishedFirst } of result.conflicts) {
+          const message = publishedFirst
+            ? `Conflict at ${path} saved on GitHub as ${copy}. Local placement may still be pending.`
+            : `Conflict at ${path} saved as ${copy}`;
+          // Deliver immediately, before the journal acknowledges the report.
+          if (!lines.has(message)) new Notice(message, 0);
+          lines.add(message);
+        }
+        for (const path of result.losses ?? []) {
+          const message = `A sync of ${path} was interrupted and its private copy has since been cleared. Any edit made to ${path} at that moment could not be recovered. Compare the note with GitHub and your backups.`;
+          if (!lines.has(message)) new Notice(message, 0);
+          lines.add(message);
+        }
+        for (const path of result.skipped) lines.add("Skipped obstructed path " + path);
+        if (result.status === "synced") status = result.skipped.length
+          ? "Some paths were skipped. Check for conflicting names, file types or folder spelling on both sides. " +
+            "Back up before making changes, then run Sync now again."
+          : "Notes synced.";
+        if (result.status === "retry") status = result.retryReason === "history"
+          ? historyMessage + " Retry Sync now shortly. If this continues, check the history of main."
+          : result.open ? `The change from GitHub waits for ${names(result.open)}, which is open and still being edited or saved, or in a view that can't show it. Pause typing, click outside a canvas card or close the file. Everything else synced.`
+          : "Sync incomplete. Check for changes or branch protection and retry.";
+        reason = result.status === "retry" && !result.review ? status : undefined;
+      };
 
       let notice: Notice | undefined;
       try {
+        const library: Library | undefined = selection.mode === "none" || settling ? undefined : automatic
+          ? {
+              selection,
+              vault,
+              automatic: true,
+              progress: message => plugin.scheduler?.setActivityDetail?.(message),
+              pending: () => {},
+              review: () => Promise.resolve(false),
+              remove: () => Promise.resolve(false),
+              cancelled,
+              checkpoint: () => Promise.resolve(
+                cancelled() || plugin.scheduler?.notesDue?.(lastNotePassAt)
+                  ? "stop" : "continue",
+              ),
+              onResult: res => { lib.result = res; },
+            }
+          : {
+              selection,
+              vault,
+              review: change => reviewLibraryChange(plugin, change),
+              remove: paths => confirmRemoval(plugin, paths),
+              progress: message => {
+                notice ??= new Notice("Library", 0);
+                notice.setMessage(message);
+                plugin.scheduler?.setActivityDetail?.(message);
+              },
+              cancelled,
+              pending: message => lines.add(message),
+              onResult: res => { lib.result = res; },
+            };
         await plugin.manual.run(vault, key, plugin.settings.deviceName || "Device", result => {
-          review = result.review;
-          outcome = syncResult(result);
-          paths = onlyHeld(result) || review ? [...new Set(result.approvals.flatMap(a => a.paths))] : [];
-          partial = result.partial;
-          if (paths.length) status = partial
-            ? "Changes not approved. Some other changes are waiting too. Run Sync now to review again."
-            : "Other notes synced. These files wait for your review. Run Sync now to review again.";
-          else if (result.status === "approval") status = "Changes not approved. Run Sync now to review again.";
-          if (!automatic && (outcome === "done" || outcome === "skipped"))
-            notes = { result: outcome, at: Date.now() };
-          for (const { path, copy, publishedFirst } of result.conflicts) {
-            const message = publishedFirst
-              ? `Conflict at ${path} saved on GitHub as ${copy}. Local placement may still be pending.`
-              : `Conflict at ${path} saved as ${copy}`;
-            // Deliver immediately, before the journal acknowledges the report.
-            if (!lines.has(message)) new Notice(message, 0);
-            lines.add(message);
+          if (result.status !== "retry" || result.conflicts.length === 0 && !result.losses?.length) {
+            lastNotePassAt = Date.now();
           }
-          for (const path of result.losses ?? []) {
-            const message = `A sync of ${path} was interrupted and its private copy has since been cleared. Any edit made to ${path} at that moment could not be recovered. Compare the note with GitHub and your backups.`;
-            if (!lines.has(message)) new Notice(message, 0);
-            lines.add(message);
-          }
-          for (const path of result.skipped) lines.add("Skipped obstructed path " + path);
-          if (result.status === "synced") status = result.skipped.length
-            ? "Some paths were skipped. Check for conflicting names, file types or folder spelling on both sides. " +
-              "Back up before making changes, then run Sync now again."
-            : "Notes synced.";
-          if (result.status === "retry") status = result.retryReason === "history"
-            ? historyMessage + " Retry Sync now shortly. If this continues, check the history of main."
-            : result.open ? `The change from GitHub waits for ${names(result.open)}, which is open and still being edited or saved, or in a view that can't show it. Pause typing, click outside a canvas card or close the file. Everything else synced.`
-            : "Sync incomplete. Check for changes or branch protection and retry.";
-          reason = result.status === "retry" && !result.review ? status : undefined;
-        }, (repo, changes) => automatic ? Promise.resolve(false) : confirmChanges(plugin, repo, changes), automatic ? undefined : {
-          selection: preferences(plugin, connection(plugin.app)?.generation).selection, vault, review: change => reviewLibraryChange(plugin, change),
-          remove: paths => confirmRemoval(plugin, paths),
-          progress: message => {
-            notice ??= new Notice("Library", 0);
-            notice.setMessage(message);
-          },
-          pending: message => lines.add(message),
+          emitOutcome(result);
+        }, (repo, changes) => automatic ? Promise.resolve(false) : confirmChanges(plugin, repo, changes), library,
+        automatic ? undefined : async runNotes => {
+          if (cancelled()) return "stop";
+          if (!plugin.scheduler?.notesDue?.(lastNotePassAt, true)) return "continue";
+          plugin.scheduler.clearDue();
+          notes = undefined;
+          const next = await runNotes();
+          lastNotePassAt = Date.now();
+          const nextSchedule = syncResult(next);
+          const nextPaths = onlyHeld(next) || next.review ? [...new Set(next.approvals.flatMap(a => a.paths))] : [];
+          const nextReason = next.status === "retry" && !next.review
+            ? next.retryReason === "history"
+              ? historyMessage
+              : next.open ? `The change from GitHub waits for ${names(next.open)}, which is open and still being edited or saved, or in a view that can't show it. Pause typing, click outside a canvas card or close the file. Everything else synced.`
+              : "Sync incomplete. Check for changes or branch protection and retry."
+            : undefined;
+          plugin.scheduler.recordNotePass(
+            nextPaths.length && !next.review
+              ? { schedule: nextSchedule, paths: nextPaths, partial: next.partial }
+              : nextReason ? { schedule: nextSchedule, reason: nextReason } : nextSchedule,
+          );
+          return "replan";
         });
-        if (notice) status = lines.size ? "Review sync results and pending library files." : "Notes and library synced.";
-      } finally { notice?.hide(); }
+        if (notice && outcome === "done") status = lines.size ? "Review sync results and pending library files." : "Notes and library synced.";
+      } finally {
+        notice?.hide();
+        plugin.scheduler?.setActivityDetail?.("");
+      }
     });
   } catch (error) {
     status = failure(error);
@@ -277,9 +353,22 @@ export async function runSync(plugin: VaultSyncPlugin, manualPulls: boolean, aut
   if (warning) new Notice(warning, 10000);
   // Assigned in callbacks, which the compiler does not follow.
   const schedule = outcome as Result;
-  const report: RunResult = notes ? { notes, schedule }
-    : (schedule === "retry" || schedule === "open") && reason ? { schedule, reason }
-    : paths.length && !review ? { schedule, paths, partial } : schedule;
+  const captured = lib.result;
+  const libraryReport: LibraryReport | undefined = captured
+    ? {
+        attention: captured.attention,
+        failed: captured.failed,
+        retryReason: captured.retryReason,
+        ok: !captured.retrying && !captured.yielded,
+        more: captured.yielded,
+        nextAt: captured.nextAt,
+        retrying: captured.retrying,
+      }
+    : undefined;
+  const report: RunResult = notes ? { notes, schedule, ...(reason ? { reason } : {}), ...(libraryReport ? { library: libraryReport } : {}) }
+    : (schedule === "retry" || schedule === "open") && reason ? { schedule, reason, ...(libraryReport ? { library: libraryReport } : {}) }
+    : paths.length && !review ? { schedule, paths, partial, ...(libraryReport ? { library: libraryReport } : {}) }
+    : libraryReport ? { schedule, library: libraryReport } : schedule;
   if (automatic) return report;
   for (const path of paths) lines.add("Waiting for review: " + path);
   if (!lines.size && status === "Notes synced.") new Notice(status);
@@ -366,7 +455,7 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
   if (existing) {
     if (Platform.isDesktopApp || Platform.isAndroidApp || Platform.isIosApp) {
       new Setting(container).setName("Automatic note sync on this device")
-        .setDesc("Starts immediately. Includes attachments and deletions. Use Sync now below to review held files and paused changes, see skipped paths or transfer library files. Automatic sync resumes once reviews are resolved.")
+        .setDesc("Starts immediately. Includes attachments, deletions and selected library files. Use Sync now below to review held files, paused changes and library items needing approval, see skipped paths or run a full check. Automatic sync resumes once reviews are resolved.")
         .addToggle(toggle => toggle.setValue(plugin.autoEnabled()).onChange(value => {
           plugin.setAuto(existing.generation, value);
           toggle.setValue(plugin.autoEnabled());
@@ -374,14 +463,24 @@ export function setup(container: HTMLElement, plugin: VaultSyncPlugin) {
     }
     const { selection, save } = preferences(plugin, existing.generation);
     new Setting(container).setName("Library on this device")
-      .setDesc("Opting in uploads existing PDFs, EPUBs and new files ≥20 MiB in scope to private GitHub releases on Sync now. Assets are retained after deletion. Android and iOS upload books up to 20 MiB.")
+      .setDesc("Opting in uploads existing PDFs, EPUBs and new files ≥20 MiB in scope to private GitHub releases automatically when automatic sync is on, or on Sync now. Assets are retained after deletion. Android and iOS upload books up to 20 MiB.")
       .addDropdown(d => d.addOptions({ none: "Off", chosen: "Chosen folders", all: "All files" })
-        .setValue(selection.mode).onChange(mode => { selection.mode = mode as Selection["mode"]; save(); }));
+        .setValue(selection.mode).onChange(mode => {
+          selection.mode = mode as Selection["mode"];
+          save();
+          plugin.manual.resetLibraryCache?.();
+          if (selection.mode === "none" || selection.mode === "chosen" && !selection.folders.length)
+            plugin.scheduler?.clearLibrary?.();
+          else if (plugin.autoEnabled())
+            plugin.scheduler?.libraryChanged?.(0);
+        }));
     new Setting(container).setName("Chosen folders")
       .setDesc("One exact vault-relative folder per line, including subfolders. Example: Books/Work")
       .addTextArea(t => t.setValue(selection.folders.join("\n")).onChange(value => {
         selection.folders = value.split("\n").map(v => v.trim()).filter(Boolean);
         save();
+        plugin.manual.resetLibraryCache?.();
+        if (selection.mode === "chosen" && plugin.autoEnabled()) plugin.scheduler?.libraryChanged?.(2000);
       }));
   }
   if (existing) conflictSetting(container, plugin.app, existing, path => recovery(plugin, path));
@@ -405,8 +504,12 @@ export function showSyncStatus(plugin: VaultSyncPlugin) {
   const state = summary.createEl("strong");
   const detail = summary.createEl("p");
   const attention = summary.createEl("p");
+  const libraryPaths = content.createEl("p", { cls: "forge-vault-sync-list" });
+  const libraryFailures = content.createEl("p", { cls: "forge-vault-sync-list" });
   const retry = content.createEl("p");
   const lastRetry = content.createEl("p");
+  const libraryNextRetry = content.createEl("p");
+  const libraryRetry = content.createEl("p");
   const success = content.createEl("p");
   const button = content.createEl("button", { text: "Sync now", cls: "mod-cta" });
   button.onclick = () => {
@@ -425,11 +528,21 @@ export function showSyncStatus(plugin: VaultSyncPlugin) {
     update(state, status.state);
     update(detail, status.detail);
     update(attention, status.attention);
+    update(libraryPaths, status.libraryPaths.length
+      ? ["Library files waiting for Sync now", ...status.libraryPaths].join("\n") : "");
+    update(libraryFailures, status.libraryFailures.length
+      ? ["Library files that will be tried again", ...status.libraryFailures.map(f => f.path + " · " + f.reason)].join("\n") : "");
     update(retry, status.nextRetry === undefined ? "" :
       "Next retry · " + new Date(status.nextRetry).toLocaleString());
     update(lastRetry, status.lastRetry
       ? "Last retry reason this session · " + new Date(status.lastRetry.at).toLocaleString() + " · " + status.lastRetry.reason +
         (status.lastRetry.resolved ? " Resolved by a later sync." : "")
+      : "");
+    update(libraryNextRetry, status.libraryNextRetry === undefined ? "" :
+      "Next library retry · " + new Date(status.libraryNextRetry).toLocaleString());
+    update(libraryRetry, status.libraryRetry
+      ? "Last library retry reason this session · " + new Date(status.libraryRetry.at).toLocaleString() + " · " + status.libraryRetry.reason +
+        (status.libraryRetry.resolved ? " Resolved by a later sync." : "")
       : "");
     update(success, "Last successful full note sync this session · " +
       (status.lastSuccess === undefined ? "None yet" : new Date(status.lastSuccess).toLocaleString()));

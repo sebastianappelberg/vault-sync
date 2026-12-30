@@ -42,9 +42,9 @@ interface Disk {
   lstat(path: string, options: { bigint: true }): Promise<Identity>;
   realpath?(path: string): Promise<string>;
   readdir(path: string): Promise<string[]>;
-  lstat(path: string): Promise<{ isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean; size: number; nlink: number }>;
+  lstat(path: string): Promise<{ isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean; size: number; nlink: number; mtimeMs?: number }>;
 }
-interface Item { path: string; kind: "file" | "folder" | "symlink"; size: number }
+interface Item { path: string; kind: "file" | "folder" | "symlink"; size: number; mtime?: number }
 
 // Obsidian's adapters have it on desktop and on mobile, but only the desktop one declares it.
 function hasFullPath(adapter: DataAdapter): adapter is DataAdapter & { getFullPath(path: string): string } {
@@ -417,7 +417,7 @@ export class Notes implements Vault {
         const stat = await this.disk.lstat(this.absolute(path));
         const kind = stat.isSymbolicLink() ? "symlink" : stat.isDirectory() ? "folder"
           : stat.isFile() && stat.nlink === 1 ? "file" : "symlink";
-        items.push({ path, kind, size: stat.size });
+        items.push({ path, kind, size: stat.size, mtime: stat.mtimeMs });
       }
     } else {
       const { files, folders } = await this.host.adapter.list(dir || "/");
@@ -425,7 +425,7 @@ export class Notes implements Vault {
         if (!safe(path) || !path.startsWith(prefix) || path.slice(prefix.length).includes("/")) throw incomplete();
         const stat = await this.host.adapter.stat(path);
         if (!stat || stat.type !== (folders.includes(path) ? "folder" : "file")) throw incomplete();
-        items.push({ path, kind: stat.type, size: stat.size });
+        items.push({ path, kind: stat.type, size: stat.size, mtime: stat.mtime });
       }
     }
     if (new Set(items.map(i => i.path)).size !== items.length) throw incomplete();
@@ -493,10 +493,26 @@ export class Notes implements Vault {
     return bytes;
   }
 
-  async createLibrary(path: string, bytes: Uint8Array) {
+  async libraryStat(path: string) {
+    if (this.disk) {
+      const { size, mtimeMs } = await this.disk.lstat(this.absolute(path));
+      return { size, mtime: mtimeMs };
+    }
+    const stat = await this.host.adapter.stat(path);
+    if (!stat) throw incomplete();
+    return { size: stat.size, mtime: stat.mtime };
+  }
+
+  /** `start` can refuse right before anything is created. */
+  async createLibrary(path: string, bytes: Uint8Array, start?: () => void) {
     if (this.disk || !safe(path) || this.obstructsConfig(path) || !await this.absent(path)) throw incomplete();
-    for (const dir of parents(path)) if (!await this.host.adapter.exists(dir, true)) await this.host.createFolder(dir);
+    for (const dir of parents(path)) {
+      if (await this.host.adapter.exists(dir, true)) continue;
+      start?.();
+      await this.host.createFolder(dir);
+    }
     if (!await this.absent(path)) throw incomplete();
+    start?.();
     await this.host.createBinary(path, bytes.slice().buffer);
     if (!same(await this.read(path), bytes)) throw incomplete();
   }
@@ -594,12 +610,14 @@ export class Notes implements Vault {
     if (await this.localHash(path, size) !== sha256) throw incomplete();
   }
 
+  /** `start` can refuse right before anything is created or moved. */
   async placeStage(
     temp: string,
     path: string,
     size: number,
     sha256: string,
     beforeMove: () => Promise<void>,
+    start?: () => void,
   ): Promise<"placed" | "occupied" | "unlisted"> {
     if (this.disk || !safe(path) || this.obstructsConfig(path) ||
         !/^\.forge-vault-sync-[a-f0-9-]+\.part$/.test(temp)) throw incomplete();
@@ -607,6 +625,7 @@ export class Notes implements Vault {
     if (!await this.absent(path)) return "occupied";
     for (const dir of parents(path)) {
       if (await this.host.adapter.exists(dir, true)) continue;
+      start?.();
       try {
         await this.host.createFolder(dir);
       } catch (error) {
@@ -624,6 +643,7 @@ export class Notes implements Vault {
     if (!await this.absent(path)) return "occupied";
     const now = await this.host.adapter.stat(temp);
     if (now?.type !== "file" || now.size !== size || now.mtime !== before?.mtime || now.ctime !== before.ctime) throw incomplete();
+    start?.();
     try {
       await this.host.adapter.rename(temp, path);
     } catch (error) {
@@ -649,20 +669,21 @@ export class Notes implements Vault {
     return bytesToHex(hash.digest());
   }
 
+  /** `start` can refuse right before the book is asked to appear at its path. */
   async publishBook(path: string, size: number, hash: string,
     transfer: (append: (chunk: ArrayBuffer) => Promise<void>) => Promise<void>,
-    beforeLink: () => Promise<void>) {
+    beforeLink: () => Promise<void>, start?: () => void) {
     if (!this.canPublish(path) || !/\.(pdf|epub)$/i.test(path)) throw incomplete();
     if (this.producer) {
       await this.producer(this.root, path, size, hash, transfer, async () => {
         if (!await this.absent(path)) throw incomplete();
         await beforeLink();
-      });
+      }, start);
     } else await publishLinux(this.root, path, this.disk!, async file => {
       await transfer(chunk => file.writeFile(new Uint8Array(chunk)));
       if (await this.hashFile(file, size) !== hash || !await this.absent(path)) throw incomplete();
       await beforeLink();
-    });
+    }, start);
     if (await this.localHash(path, size) !== hash) throw incomplete();
   }
 

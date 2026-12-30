@@ -18,9 +18,25 @@ const pauses = {
 export type Result = keyof typeof pauses;
 // Manual library work can finish or fail long after notes have reconciled.
 export type NoteReport = { result: "done" | "skipped"; at: number };
+export interface LibraryReport {
+  attention?: string[];
+  failed?: { path: string; reason: string }[];
+  retryReason?: string;
+  ok?: boolean;
+  more?: boolean;
+  nextAt?: number;
+  retrying?: boolean;
+}
 /** Reason must be a controlled message. Paths are the files held for review.
  * Partial means other work is waiting as well. */
-export type RunResult = Result | { schedule: Result; notes?: NoteReport; reason?: string; paths?: string[]; partial?: boolean };
+export type RunResult = Result | {
+  schedule: Result;
+  notes?: NoteReport;
+  reason?: string;
+  paths?: string[];
+  partial?: boolean;
+  library?: LibraryReport;
+};
 
 // These hold back only the files they name, so automatic sync goes on.
 const held = new Set<Result>(["rollback", "missing", "placement"]);
@@ -72,11 +88,22 @@ export class Scheduler {
   private delay = 0;
 
   private connectionId?: string;
-  private attention = "";
+  private noteAttention = "";
+  // Shown in full, one per line. The notes line is shortened.
+  private libraryPaths: string[] = [];
+  private libraryFailures: { path: string; reason: string }[] = [];
+  private libraryDue = 0;
+  private librarySelection = 0;
+  private librarySettlesAt = 0;
+  private libraryRetry?: { at: number; reason: string; resolved?: true };
+  private libraryNextRetry?: number;
   private activity = "";
+  private activityDetail = "";
   private lastSuccess?: number;
+  private lastNotePassAt = 0;
   private detail = "";
   private lastRetry?: { at: number; reason: string; resolved?: true };
+  wakes = 0;
 
   private nextRetry?: number;
   private readonly listeners = new Set<() => void>();
@@ -95,6 +122,10 @@ export class Scheduler {
     }
   }
 
+  private combinedAttention() {
+    return [this.noteAttention, this.libraryPaths.length ? "Library needs Sync now" : ""].filter(Boolean).join(" · ");
+  }
+
   snapshot() {
     const state = this.stopped ? "Stopped" : this.activity || (this.manualPending ? "Manual sync queued" :
       !this.enabled ? "Automatic sync off" : this.paused ? "Needs attention" :
@@ -103,10 +134,85 @@ export class Scheduler {
     return {
       state, lastSuccess: this.lastSuccess, manualPending: this.manualPending,
       nextRetry: this.nextRetry, stopped: this.stopped,
-      attention: this.attention,
+      attention: this.combinedAttention(),
       lastRetry: this.lastRetry,
-      detail: this.detail,
+      detail: this.activity && this.activityDetail ? this.activityDetail : this.detail,
+      libraryPaths: this.libraryPaths,
+      libraryFailures: this.libraryFailures,
+      libraryRetry: this.libraryRetry,
+      libraryNextRetry: this.libraryNextRetry,
     };
+  }
+
+  setActivityDetail(text: string) {
+    if (this.activityDetail === text) return;
+    this.activityDetail = text;
+    this.notify();
+  }
+
+  wantsStop(automatic: boolean) {
+    return this.stopped || automatic && (!this.enabled || !this.online || !this.active || this.manualPending);
+  }
+
+  /** Sync now makes way for notes too when automatic sync is off or paused. */
+  notesDue(since = this.lastNotePassAt, manual = false) {
+    return !this.stopped && (manual || this.enabled && this.online && this.active && !this.paused) &&
+      (this.due > 0 || Date.now() - since >= 20000);
+  }
+
+  clearDue() {
+    this.due = 0;
+    this.lastNotePassAt = Date.now();
+  }
+
+  libraryChanged(delayMs: number) {
+    this.librarySelection++;
+    this.libraryNextRetry = undefined;
+    this.librarySettlesAt = Date.now() + Math.max(0, delayMs);
+    if (!this.enabled || this.stopped) return;
+    this.libraryDue = this.librarySettlesAt;
+    this.schedule();
+  }
+
+  /** The folders are still being typed. Automatic runs leave the library to the pass that follows. */
+  librarySettling() {
+    return Date.now() < this.librarySettlesAt;
+  }
+
+  clearLibrary() {
+    this.librarySelection++;
+    this.libraryDue = this.librarySettlesAt = 0;
+    this.libraryPaths = [];
+    this.libraryFailures = [];
+    this.libraryRetry = undefined;
+    this.libraryNextRetry = undefined;
+    this.notify();
+  }
+
+  recordNotePass(run: RunResult) {
+    if (this.stopped) return;
+    const schedule = typeof run === "string" ? run : run.schedule;
+    if (schedule === "cancelled" || schedule === "unchanged") return;
+    const finished = Date.now();
+    this.lastNotePassAt = finished;
+    if (schedule === "done") this.lastSuccess = finished;
+    this.noteAttention = [pauses[schedule],
+      typeof run === "string" ? "" : names(run.paths),
+      typeof run !== "string" && run.partial ? "Other changes blocked" : "",
+      schedule === "skipped" ? skippedMessage : ""]
+      .filter(Boolean).join(" · ");
+    if (schedule === "retry" || schedule === "history" || schedule === "open") {
+      this.lastRetry = {
+        at: finished,
+        reason: schedule === "history"
+          ? historyMessage
+          : typeof run !== "string" && run.reason || "Sync did not finish. The cause is unknown.",
+      };
+    } else if (this.lastRetry && (schedule === "done" || schedule === "skipped" ||
+        held.has(schedule) && !(typeof run !== "string" && run.partial))) {
+      this.lastRetry = { ...this.lastRetry, resolved: true };
+    }
+    this.notify();
   }
 
   enable(value: boolean, connectionId?: string) {
@@ -115,7 +221,13 @@ export class Scheduler {
       this.lastSuccess = undefined;
       this.lastRun = undefined;
       this.lastRetry = undefined;
-      this.attention = "";
+      this.noteAttention = "";
+      this.libraryPaths = [];
+      this.libraryFailures = [];
+      this.libraryDue = this.librarySettlesAt = 0;
+      this.libraryRetry = undefined;
+      this.libraryNextRetry = undefined;
+      this.activityDetail = "";
       this.detail = "";
     }
     this.enabled = value;
@@ -144,7 +256,10 @@ export class Scheduler {
   }
 
   private wake() {
+    this.wakes++;
     this.retryAt = this.delay = 0;
+    this.libraryDue = this.librarySettling() ? this.librarySettlesAt : 0;
+    this.libraryNextRetry = undefined;
     this.checkNow = false;
     this.due = Date.now();
     this.schedule();
@@ -174,11 +289,17 @@ export class Scheduler {
     this.cancelTimer();
     if (!this.stopped && this.enabled && !this.running && !this.manualPending &&
         !this.paused && this.online && this.active) {
-      const at = Math.max(this.retryAt, this.due || (this.checkNow ? Date.now() : Date.now() + 20000));
+      const noteAt = Math.max(this.retryAt, this.due || (this.checkNow ? Date.now() : Date.now() + 20000));
+      const at = this.retryAt ? noteAt : this.libraryDue ? Math.min(noteAt, this.libraryDue) : noteAt;
       if (this.retryAt) this.nextRetry = at;
       this.timer = window.setTimeout(() => {
         this.nextRetry = undefined;
-        const poll = !this.due;
+        const libReady = this.libraryDue > 0 && Date.now() >= this.libraryDue;
+        const poll = !this.due && !libReady;
+        if (libReady) {
+          this.libraryDue = 0;
+          this.libraryNextRetry = undefined;
+        }
         let done!: () => void;
         const active = new Promise<void>(resolve => { done = resolve; });
         this.running = active;
@@ -209,6 +330,7 @@ export class Scheduler {
   private async execute(task: () => Promise<RunResult>, poll: boolean) {
     const generation = this.generation;
     const connectionId = this.connectionId;
+    const librarySelection = this.librarySelection;
     this.due = 0;
     this.checkNow = false;
     this.activity = poll ? "Checking GitHub" : "Syncing";
@@ -223,20 +345,25 @@ export class Scheduler {
     catch { run = "retry"; }
     const schedule = typeof run === "string" ? run : run.schedule;
     const notes = typeof run === "string" ? undefined : run.notes;
+    // After a change of selection, this result is about the old one. Keep the pass the change asked for.
+    const sameSelection = librarySelection === this.librarySelection;
+    const library = typeof run === "string" || !sameSelection ? undefined : run.library;
     const result = notes?.result ?? schedule;
     this.activity = "";
+    this.activityDetail = "";
     try {
       if (this.stopped || connectionId !== this.connectionId || result === "cancelled") return;
 
       // A scheduling change can cancel future work while this pass finishes.
       const finished = Date.now();
       this.lastRun = finished;
+      if (result !== "unchanged") this.lastNotePassAt = finished;
       this.detail = result === "unchanged" ? "Last check found no change on main. No full sync ran."
-        : schedule === "retry" && notes ? "Manual sync stopped after checking notes. Automatic retries exclude library transfers."
+        : schedule === "retry" && notes ? "Notes synced. Library transfer did not finish."
         : "";
       if (result === "done") this.lastSuccess = notes?.at ?? finished;
       // A ref-only poll cannot tell whether a local obstruction cleared.
-      if (result !== "unchanged") this.attention = [pauses[schedule],
+      if (result !== "unchanged") this.noteAttention = [pauses[schedule],
         typeof run === "string" ? "" : names(run.paths),
         typeof run !== "string" && run.partial ? "Other changes blocked" : "", result === "skipped" ? skippedMessage : ""]
         .filter(Boolean).join(" · ");
@@ -251,17 +378,54 @@ export class Scheduler {
           held.has(result) && !(typeof run !== "string" && run.partial)))
         this.lastRetry = { ...this.lastRetry, resolved: true };
 
+      if (library) {
+        this.libraryPaths = library.attention ?? this.libraryPaths;
+        this.libraryFailures = library.failed ?? this.libraryFailures;
+        if (library.retryReason) {
+          this.libraryRetry = { at: finished, reason: library.retryReason };
+          this.libraryNextRetry = library.nextAt;
+        } else if (library.ok && this.libraryRetry) {
+          this.libraryRetry = { ...this.libraryRetry, resolved: true };
+          this.libraryNextRetry = undefined;
+        } else if (!library.retrying) {
+          this.libraryNextRetry = undefined;
+        }
+      } else if (sameSelection && schedule === "retry" && notes) {
+        this.libraryRetry = {
+          at: finished,
+          reason: typeof run !== "string" && run.reason || "Library sync did not finish.",
+        };
+        this.libraryNextRetry = generation === this.generation && this.enabled ? finished + 5000 : undefined;
+      }
+
       if (generation !== this.generation) return;
-      this.paused = !!pauses[schedule] && !held.has(schedule);
-      if (schedule === "retry" || schedule === "history") {
-        this.delay = Math.min(300000, this.delay * 2 || 5000);
-        this.retryAt = finished + this.delay;
-        this.due ||= this.retryAt;
-      } else {
+      if (library) {
+        if (library.more) {
+          this.libraryDue = finished;
+          if (this.due > finished) this.due = finished;
+        } else if (library.nextAt) {
+          this.libraryDue = library.nextAt;
+        } else {
+          this.libraryDue = 0;
+        }
+      } else if (sameSelection && schedule === "retry" && notes && this.enabled) {
+        this.libraryDue = finished + 5000;
+      }
+      if (schedule === "retry" && notes) {
+        this.paused = false;
         this.retryAt = this.delay = 0;
-        // An open note waits for a pause in typing. The sync after the last edit brings it. Look
-        // again without an edit too, since a poll sees only GitHub.
-        if (schedule === "open") this.due ||= finished + 20000;
+      } else {
+        this.paused = !!pauses[schedule] && !held.has(schedule);
+        if (schedule === "retry" || schedule === "history") {
+          this.delay = Math.min(300000, this.delay * 2 || 5000);
+          this.retryAt = finished + this.delay;
+          this.due ||= this.retryAt;
+        } else {
+          this.retryAt = this.delay = 0;
+          // An open note waits for a pause in typing. The sync after the last edit brings it. Look
+          // again without an edit too, since a poll sees only GitHub.
+          if (schedule === "open") this.due ||= finished + 20000;
+        }
       }
     } finally {
       this.notify();

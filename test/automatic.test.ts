@@ -11,22 +11,44 @@ vi.mock("obsidian", () => ({
   Notice: class { constructor(text: string, duration: number) { notice(text, duration); } },
 }));
 
-test("automatic sync preserves warnings, refuses approval without a dialog and never starts the library", async () => {
-  const run = vi.fn<Manual["run"]>(async (_vault, _key, _device, report, approve) => {
+test("automatic sync preserves warnings, refuses approval without a dialog and passes library only when selected", async () => {
+  const run = vi.fn<Manual["run"]>(async (_vault, _key, _device, report, approve, library) => {
     report({ status: "approval", skipped: [], approvals: [], conflicts: [{ path: "note", copy: "copy" }], losses: ["lost"] });
+    await library?.review?.({ path: "book.pdf", head: "h", intended: "a", local: "b", remote: "a" });
+    await library?.remove(["book.pdf"]);
     return await approve("me/test", []).then(() => {});
   });
-  const plugin = {
+  const basePlugin = {
     manual: { exclusive: (task: () => Promise<void>) => task(), run },
     getSecret: () => "fake", autoEnabled: () => true, settings: { deviceName: "Tablet" },
     app: { vault: { configDir: ".obsidian", adapter: { getFullPath: () => "/storage/emulated/0/test" } } },
   } as unknown as VaultSyncPlugin;
-  expect(await runSync(plugin, false, { poll: false })).toBe("approval");
+  expect(await runSync(basePlugin, false, { poll: false })).toBe("approval");
   expect(run.mock.calls[0]![5]).toBeUndefined();
   expect(await run.mock.calls[0]![4]("me/test", [])).toBe(false);
   expect(modal).not.toHaveBeenCalled();
   expect(notice).toHaveBeenCalledWith(expect.stringContaining("saved as copy"), 0);
   expect(notice).toHaveBeenCalledWith(expect.stringContaining("lost was interrupted"), 0);
+
+  notice.mockClear();
+  const selectedPlugin = {
+    ...basePlugin,
+    app: {
+      loadLocalStorage: (slot: string) => slot.includes("library") ? { mode: "all", folders: [] } : { id: 1, generation: "g", name: "me/test" },
+      vault: basePlugin.app.vault,
+    },
+  } as unknown as VaultSyncPlugin;
+  expect(await runSync(selectedPlugin, false, { poll: false })).toBe("approval");
+  const lib = run.mock.calls[1]![5];
+  expect(lib?.automatic).toBe(true);
+  expect(lib?.selection).toEqual({ mode: "all", folders: [] });
+  expect(await lib?.review?.({ path: "book.pdf", head: "h", intended: "a", local: "b", remote: "a" })).toBe(false);
+  expect(await lib?.remove(["book.pdf"])).toBe(false);
+  lib?.progress("Downloading book.pdf");
+  lib?.pending("Waiting");
+  expect(modal).not.toHaveBeenCalled();
+  // Only conflict and loss notices fire; library progress/pending never emit notices in automatic mode.
+  expect(notice).toHaveBeenCalledTimes(2);
 });
 
 test("automatic sync names held files and passes on only controlled failure messages", async () => {

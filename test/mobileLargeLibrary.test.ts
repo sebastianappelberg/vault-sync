@@ -6,7 +6,8 @@ import { blobSha, type Git } from "../src/engine";
 import { Assets, CHUNK, digest } from "../src/library/assets";
 import { Chunks } from "../src/library/chunks";
 import { INDEX, LIMIT } from "../src/library/index";
-import { syncLibrary, type Selection } from "../src/library/sync";
+import { LibraryCache } from "../src/library/auto";
+import { syncLibrary, type Library, type LibraryStepResult, type Selection } from "../src/library/sync";
 import type { JournalState } from "../src/sync/store";
 import { Notes } from "../src/sync/vault";
 import { respond } from "./fakeHttp";
@@ -320,7 +321,7 @@ function createMobileHarness(platform: "android" | "ios", insensitive = true) {
 
   const runSync = async (
     remote: Awaited<ReturnType<typeof makeRemote>>,
-    opts: { failRangeAt?: number; selection?: Selection } = {},
+    opts: { failRangeAt?: number; selection?: Selection; library?: Partial<Library> } = {},
   ) => {
     pending.length = 0;
     progress.length = 0;
@@ -343,6 +344,7 @@ function createMobileHarness(platform: "android" | "ios", insensitive = true) {
         progress: m => progress.push(m),
         pending: m => pending.push(m),
         remove: async () => true,
+        ...opts.library,
       },
       target,
       state.noteHead,
@@ -733,7 +735,7 @@ test("crash recovery: mid-download resumes only remaining ranges and places auto
   const data = makeData(LIMIT + 2048, 41);
   const remote = await h.makeRemote({ [path]: data });
 
-  await expect(h.runSync(remote, { failRangeAt: 2 * CHUNK })).rejects.toThrow("network dropped");
+  await expect(h.runSync(remote, { failRangeAt: 2 * CHUNK })).rejects.toThrow("Could not reach GitHub");
   const before = [...remote.rangeRequests];
   expect(before).toHaveLength(3); // 0, 1*CHUNK, 2*CHUNK (failed)
 
@@ -1188,3 +1190,123 @@ test.each(["unchanged", "removed"] as const)(
   },
   20000,
 );
+
+/** Automatic passes that share a cache and a clock. */
+function automatic(h: ReturnType<typeof createMobileHarness>, remote: Awaited<ReturnType<ReturnType<typeof createMobileHarness>["makeRemote"]>>) {
+  const cache = new LibraryCache(), clock = { now: 10_000 };
+  let result!: LibraryStepResult;
+  const pass = async (library: Partial<Library> = {}) => {
+    await h.runSync(remote, { library: { automatic: true, cache, now: () => clock.now,
+      checkpoint: async () => "continue", onResult: r => { result = r; }, ...library } });
+    return result;
+  };
+  return { pass, clock };
+}
+
+test("an automatic pass places a large download, making way between its ranges without loading any twice", async () => {
+  const h = createMobileHarness("android");
+  const path = "Books/Auto.pdf", data = makeData(LIMIT + 2048, 61);
+  const remote = await h.makeRemote({ [path]: data });
+  const { pass } = automatic(h, remote);
+  expect(await pass({ checkpoint: async () => "stop" })).toMatchObject({ yielded: true });
+  expect(remote.rangeRequests).toHaveLength(1);
+  expect(h.parts()).toEqual([]);
+  expect(await pass()).toMatchObject({ yielded: false, attention: [], failed: [] });
+  expect(remote.rangeRequests).toHaveLength(5);
+  expect(h.getSha(path)).toBe(digest(data));
+  expect(h.getState()).toMatchObject({ library: [[path, digest(data)]], libraryWrites: [], stages: [] });
+}, 20000);
+
+test("main moving during an automatic placement starts it again at once, without another download", async () => {
+  const h = createMobileHarness("android");
+  const path = "Moved.pdf", data = makeData(LIMIT + 2048, 62);
+  const remote = await h.makeRemote({ [path]: data });
+  const { pass } = automatic(h, remote);
+  h.setHooks({ onAfterSave: s => { if (s.stages?.length) remote.setHead("h2"); } });
+  expect(await pass()).toMatchObject({ retrying: false, attention: [] });
+  expect(remote.rangeRequests).toHaveLength(5);
+  expect(h.getSha(path)).toBe(digest(data));
+}, 20000);
+
+test("an automatic placement Obsidian doesn't list yet backs off with its reason and finishes by itself", async () => {
+  const h = createMobileHarness("android");
+  const path = "Unlisted.pdf", data = makeData(LIMIT + 2048, 63);
+  const remote = await h.makeRemote({ [path]: data });
+  const { pass, clock } = automatic(h, remote);
+  const getFile = h.host.getFileByPath;
+  h.host.getFileByPath = () => null;
+  const failed = await pass();
+  expect(failed.failed).toEqual([{ path, reason: expect.stringContaining("Obsidian does not list it yet") }]);
+  expect(failed.nextAt).toBe(clock.now + 5000);
+  expect(h.getState().libraryWrites).toEqual([[path, digest(data)]]);
+  const appends = h.calls.appendBinary.length;
+  await pass();
+  expect(h.calls.appendBinary).toHaveLength(appends);
+  h.host.getFileByPath = getFile;
+  clock.now += 5000;
+  expect(await pass()).toMatchObject({ failed: [], attention: [] });
+  expect(h.getState()).toMatchObject({ library: [[path, digest(data)]], libraryWrites: [] });
+  expect(remote.rangeRequests).toHaveLength(5);
+}, 20000);
+
+test("automatic passes name a changed stage instead of adding another large file each time", async () => {
+  const h = createMobileHarness("android");
+  const path = "Changed.pdf", data = makeData(LIMIT + 2048, 64);
+  const remote = await h.makeRemote({ [path]: data });
+  // A new cache each time, so that no pass can skip its check.
+  const pass = () => automatic(h, remote).pass();
+  h.setReadable(false);
+  expect((await pass()).attention).toEqual([path]);
+  const [stage] = h.parts();
+  h.setReadable(true);
+  h.setFile(stage!, makeData(data.length, 65));
+  for (let i = 0; i < 2; i++) expect((await pass()).attention).toEqual([path]);
+  expect(h.parts()).toEqual([stage]);
+  await h.runSync(remote);
+  expect(h.getSha(path)).toBe(digest(data));
+}, 20000);
+
+test("a selection dropped before the move leaves the vault and the journal's intents alone", async () => {
+  const h = createMobileHarness("android");
+  const path = "Dropped.pdf", data = makeData(LIMIT + 2048, 66);
+  const remote = await h.makeRemote({ [path]: data });
+  const { pass } = automatic(h, remote);
+  expect(await pass({ cancelled: () => h.parts().length > 0 && Boolean(h.getState().stages?.length) })).toMatchObject({ yielded: true });
+  expect(h.files.has(path)).toBe(false);
+  expect(h.getState().libraryWrites ?? []).toEqual([]);
+  await pass();
+  expect(h.getSha(path)).toBe(digest(data));
+  expect(remote.rangeRequests).toHaveLength(5);
+}, 20000);
+
+test.each([
+  ["large", "the intent is saved", LIMIT + 2048],
+  ["large", "the stage is hashed for the last time", LIMIT + 2048],
+  ["large", "the first folder is made", LIMIT + 2048],
+  ["small", "the intent is saved", 2048],
+  ["small", "the first folder is made", 2048],
+] as const)("a %s download is not placed when the run is cancelled as %s", async (_size, when, size) => {
+  const h = createMobileHarness("android");
+  const path = "Books/Sub/Late.pdf", data = makeData(size, 67);
+  const remote = await h.makeRemote({ [path]: data });
+  const { pass } = automatic(h, remote);
+  let cancelled = false;
+  const intent = () => Boolean(h.getState().libraryWrites?.length);
+  h.setHooks({
+    onAfterSave: () => { if (when === "the intent is saved" && intent()) cancelled = true; },
+    onLocalHash: async () => { if (when.startsWith("the stage") && intent()) cancelled = true; return undefined; },
+    onCreateFolder: () => { if (when.startsWith("the first")) cancelled = true; },
+  });
+  expect(await pass({ cancelled: () => cancelled })).toMatchObject({ yielded: true });
+  expect(cancelled).toBe(true);
+  expect(h.files.has(path)).toBe(false);
+  expect(h.calls.rename).toEqual([]);
+  expect(h.calls.createBinary).toEqual([]);
+  expect(h.folders.has("Books/Sub")).toBe(size > LIMIT && !when.startsWith("the first"));
+  expect(h.getState().libraryWrites ?? []).toEqual([]);
+  expect(h.getState().libraryProtected ?? []).toEqual([]);
+  h.setHooks({});
+  await pass();
+  expect(h.getSha(path)).toBe(digest(data));
+  expect(remote.rangeRequests).toHaveLength(size > LIMIT ? 5 : 1);
+}, 20000);

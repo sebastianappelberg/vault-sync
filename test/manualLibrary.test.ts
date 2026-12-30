@@ -261,7 +261,7 @@ test("Android resumes after offline restart, preserves changed staging and place
   };
   const stages = () => [...d.files.keys()].filter(p => p.endsWith(".part"));
   try {
-    await expect(run()).rejects.toThrow("offline");
+    await expect(run()).rejects.toThrow("Could not reach GitHub");
     const partial = stages()[0]!;
     d.files.set(partial, bytes("owner edit"));
     offline = false;

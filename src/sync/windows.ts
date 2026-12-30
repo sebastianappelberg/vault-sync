@@ -483,13 +483,13 @@ export function runWindowsRmdir(child: Pick<Child, "once">): Promise<boolean> {
 }
 
 export async function publishWindows(root: string, path: string, size: number, hash: string,
-  transfer: Transfer, prepare: () => Promise<void>) {
+  transfer: Transfer, prepare: () => Promise<void>, start?: () => void) {
   try {
     if (!windowsPath(root, path) || !Number.isSafeInteger(size) || size < 0 || !HEX_SHA256.test(hash)) throw new Error();
     const child = spawnPowerShell(script, {
       FORGE_ROOT: root, FORGE_PATH: path, FORGE_SIZE: String(size), FORGE_HASH: hash,
     }, ["pipe", "pipe", "ignore"]);
-    await sendVerified(child, size, hash, transfer, prepare);
+    await sendVerified(child, size, hash, transfer, prepare, undefined, start);
   } catch (error) {
     if (error instanceof SyncError) throw error;
     throw new SyncError(`Windows creation of ${path} unconfirmed. Check the destination, local NTFS storage and Windows PowerShell access. Preserve any .part files and retry.`);

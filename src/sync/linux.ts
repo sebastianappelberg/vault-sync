@@ -118,8 +118,10 @@ function runLink(command: string, args: string[], fd: number): Promise<"ok" | "m
   });
 }
 
-export async function linkUnnamed(root: string, path: string, fd: number, helpers = linkHelpers(root, path)) {
+/** `start` can refuse right before each helper is run. A missing helper has linked nothing. */
+export async function linkUnnamed(root: string, path: string, fd: number, helpers = linkHelpers(root, path), start?: () => void) {
   for (const [command, args] of helpers) {
+    start?.();
     const outcome = await runLink(command, args, fd);
     if (outcome === "ok") return;
     if (outcome === "failed") throw new Error("Link failed");
@@ -145,6 +147,7 @@ export async function publishLinux<F extends LinuxFileHandle>(
   path: string,
   disk: LinuxDisk<F>,
   write: (file: F) => Promise<void>,
+  start?: () => void,
 ): Promise<void> {
   try {
     const { O_DIRECTORY, O_RDWR, O_NOFOLLOW } = desktop.fs().constants;
@@ -160,7 +163,7 @@ export async function publishLinux<F extends LinuxFileHandle>(
       // as fd 3. Prefer GNU ln or python3 os.link(follow_symlinks=True)
       // because Rust uutils ln canonicalizes -L sources and fails on O_TMPFILE.
       // No shell, force, or further writes after publication.
-      await linkUnnamed(root, path, file.fd);
+      await linkUnnamed(root, path, file.fd, undefined, start);
     } finally { await file.close(); }
     const dir = await disk.open(root, "r");
     try { await dir.sync(); } finally { await dir.close(); }

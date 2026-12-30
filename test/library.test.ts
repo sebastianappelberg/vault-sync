@@ -231,7 +231,7 @@ test.each([true, false])("identifies rejected library operation without leaking 
     return respond(200, create || req.url.includes("/assets") ? [] : [release]);
   }, "me/test", "", async () => {}, () => {});
   const result = assets.ensure("book.pdf", Uint8Array.of(1,2), hash);
-  await expect(result).rejects.toThrow(create ? /release creation.*book.pdf.*HTTP 403/ : /upload.*book.pdf.*HTTP 403/);
+  await expect(result).rejects.toThrow(create ? /release creation unconfirmed\. GitHub HTTP 403/ : /upload.*book.pdf.*HTTP 403/);
   await expect(result).rejects.not.toThrow(/private transport details/);
   expect(posts).toBe(1);
 });

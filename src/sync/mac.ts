@@ -754,7 +754,7 @@ export function validMacPath(path: string) {
 
 export async function produce(dir: Omit<Directory, "sync">, temp: Omit<Directory, "sync">, confirm: () => Promise<void>,
   path: string, size: number, hash: string, transfer: Transfer, prepare: () => Promise<void>,
-  vaultPhysical: string, tempPhysical: string) {
+  vaultPhysical: string, tempPhysical: string, start?: () => void) {
   if (desktop.process().platform !== "darwin" || !validMacPath(path) ||
       !vaultPhysical.startsWith("/") || vaultPhysical.length <= 1 || vaultPhysical.endsWith("/") ||
       !tempPhysical.startsWith("/") || tempPhysical.length <= 1 || tempPhysical.endsWith("/"))
@@ -779,7 +779,7 @@ export async function produce(dir: Omit<Directory, "sync">, temp: Omit<Directory
       await confirm();
       try { await prepare(); } catch (error) { journalError = error; throw error; }
       await confirm();
-    }, header);
+    }, header, start);
   } catch (error) {
     tracker.flush();
     if (error instanceof SyncError) throw error;
@@ -1043,10 +1043,10 @@ export async function rescueMac(quarantine: string, path: string, expected: Uint
 // Pin the actual vault and a fresh private directory for this publication.
 // Reopen the full physical paths at each boundary to catch ancestor swaps.
 export async function publishMac(root: string, path: string, size: number, hash: string,
-  transfer: Transfer, prepare: () => Promise<void>) {
+  transfer: Transfer, prepare: () => Promise<void>, start?: () => void) {
   try {
     await withPinnedMacDirs(root, null, ({ dir, temp, vaultPhysical, tempPhysical, confirm }) =>
-      produce(dir, temp, confirm, path, size, hash, transfer, prepare, vaultPhysical, tempPhysical), exclusiveLock);
+      produce(dir, temp, confirm, path, size, hash, transfer, prepare, vaultPhysical, tempPhysical, start), exclusiveLock);
   } catch (error) {
     if (error instanceof SyncError && !(error instanceof MacFailure)) throw error;
     const message = error instanceof MacFailure ? error.message : "Mac creation unconfirmed.";
